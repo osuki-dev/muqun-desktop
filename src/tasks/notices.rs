@@ -823,6 +823,9 @@ async fn partition_observed_files<'a>(
     if !toplevel.is_dir() {
         return (paths.to_vec(), Vec::new());
     }
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canon_cwd = canon_dir.to_string_lossy().into_owned();
+    let canon_top = std::fs::canonicalize(toplevel).unwrap_or_else(|_| toplevel.to_path_buf());
 
     let mut active: HashSet<String> = HashSet::new();
     let mut record_repo_rel = |rel: &str| {
@@ -830,8 +833,8 @@ async fn partition_observed_files<'a>(
         if trimmed.is_empty() {
             return;
         }
-        let abs = toplevel.join(trimmed);
-        let norm = crate::orchestration::normalize_changed_path(cwd_str, &abs.to_string_lossy());
+        let abs = canon_top.join(trimmed);
+        let norm = crate::orchestration::normalize_changed_path(&canon_cwd, &abs.to_string_lossy());
         if !norm.is_empty() {
             active.insert(norm);
         }
@@ -866,7 +869,28 @@ async fn partition_observed_files<'a>(
     let mut reverted = Vec::new();
     for &path in paths {
         let norm = crate::orchestration::normalize_changed_path(cwd_str, path);
-        if active.contains(path) || (!norm.is_empty() && active.contains(&norm)) {
+        let canon_norm = {
+            let candidate = Path::new(path);
+            let full = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                canon_dir.join(candidate)
+            };
+            let resolved = std::fs::canonicalize(&full).unwrap_or_else(|_| {
+                if let (Some(parent), Some(name)) = (full.parent(), full.file_name()) {
+                    std::fs::canonicalize(parent)
+                        .map(|p| p.join(name))
+                        .unwrap_or(full)
+                } else {
+                    full
+                }
+            });
+            crate::orchestration::normalize_changed_path(&canon_cwd, &resolved.to_string_lossy())
+        };
+        if active.contains(path)
+            || (!norm.is_empty() && active.contains(&norm))
+            || (!canon_norm.is_empty() && active.contains(&canon_norm))
+        {
             modified.push(path);
         } else {
             reverted.push(path);
@@ -1870,5 +1894,26 @@ mod tests {
                 .await;
         assert_eq!(modified, vec!["committed.ts", "dirty.ts"]);
         assert_eq!(reverted, vec!["reverted.ts"]);
+
+        #[cfg(unix)]
+        {
+            let link_parent = tempfile::tempdir().unwrap();
+            let symlink_cwd = link_parent.path().join("symlink-repo");
+            std::os::unix::fs::symlink(root, &symlink_cwd).unwrap();
+            let sym_dirty = symlink_cwd.join("dirty.ts").to_string_lossy().into_owned();
+            let sym_reverted = symlink_cwd
+                .join("reverted.ts")
+                .to_string_lossy()
+                .into_owned();
+            let sym_observed = ["committed.ts", sym_dirty.as_str(), sym_reverted.as_str()];
+            let (sym_mod, sym_rev) = partition_observed_files(
+                Some(&symlink_cwd.to_string_lossy()),
+                task_created_ms,
+                &sym_observed,
+            )
+            .await;
+            assert_eq!(sym_mod, vec!["committed.ts", sym_dirty.as_str()]);
+            assert_eq!(sym_rev, vec![sym_reverted.as_str()]);
+        }
     }
 }
