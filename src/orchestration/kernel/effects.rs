@@ -1024,7 +1024,8 @@ pub(crate) async fn verify_item(
     command: &str,
     limit: std::time::Duration,
 ) -> ActionOutcome {
-    let command = &gate_command(command);
+    let raw_command = command;
+    let command = &gate_command(raw_command);
     let reference = kernel_store::effect_ref(&run.id, key);
     let existing = match state
         .tasks
@@ -1037,12 +1038,13 @@ pub(crate) async fn verify_item(
     if let Err(error) = stop_earlier_copies(state, run, key).await {
         return failed(format!("an earlier check could not be stopped: {error}"));
     }
-    let place = feed::item_workspace(state, run, item).await;
+    let place = feed::verify_workspace(state, run, item, raw_command).await;
     // A command found already started ran on whatever the workspace was
     // before this try: its result belongs to no version.
     let reattached = existing.is_some();
     let before = match existing {
         Some(_) => None,
+        None if item.is_none() => feed::fingerprint_of(state, run).await,
         None => feed::fingerprint_at(state, run, &place).await,
     };
     // Armed before dispatch so an abort after the command task row is recorded
@@ -1149,7 +1151,11 @@ pub(crate) async fn verify_item(
     else {
         return failed("the verification ended without an exit code");
     };
-    let after = feed::fingerprint_at(state, run, &place).await;
+    let after = if item.is_none() {
+        feed::fingerprint_of(state, run).await
+    } else {
+        feed::fingerprint_at(state, run, &place).await
+    };
     let changed = reattached || before != after;
     ActionOutcome::Verified {
         exit_code,

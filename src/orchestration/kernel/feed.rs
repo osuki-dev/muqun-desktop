@@ -402,6 +402,7 @@ const MAX_REVIEW_READS: usize = 1024;
 
 /// Where run `run`'s Lead works: the computer (`None` for this one) and
 /// the directory there.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Workspace {
     pub machine: Option<String>,
     pub cwd: String,
@@ -493,13 +494,122 @@ pub(crate) async fn item_workspace(state: &AppState, run: &Run, item: Option<&st
     }
 }
 
-/// The version of run `run`'s workspace now, read where it is; `None`
-/// when it cannot be read within
-/// [`FINGERPRINT_BOUND`](crate::orchestration::FINGERPRINT_BOUND). A
-/// version read on another computer never equals one read here.
+/// Resolve the workspace where a verification `command` executes:
+/// - for a specific Bot item (`Some(task_id)`), that item's own workspace;
+/// - for the final gate (`None`), if every active item declaring `command` in
+///   `spec.verify` resolves to the same workspace, run `command` in that
+///   workspace (supporting cross-repo / worktree delegations); otherwise use
+///   the Lead's workspace.
+pub(crate) async fn verify_workspace(
+    state: &AppState,
+    run: &Run,
+    item: Option<&str>,
+    raw_command: &str,
+) -> Workspace {
+    if item.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return item_workspace(state, run, item).await;
+    }
+    let lead_place = workspace(state, run).await;
+    let needle = raw_command.trim();
+    if needle.is_empty() {
+        return lead_place;
+    }
+    let mut places: Vec<Workspace> = Vec::new();
+    for it in &run.state.items {
+        if matches!(
+            it.status,
+            super::types::ItemStatus::Skipped | super::types::ItemStatus::Failed { .. }
+        ) {
+            continue;
+        }
+        if it.spec.verify.iter().any(|c| c.trim() == needle) {
+            let place = if it.role == super::types::Role::Lead {
+                lead_place.clone()
+            } else {
+                item_workspace(state, run, Some(&it.task_id)).await
+            };
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
+    }
+    if places.len() == 1 {
+        places.remove(0)
+    } else {
+        lead_place
+    }
+}
+
+/// The version of run `run`'s workspace(s) now, read where they are; `None`
+/// when any cannot be read within
+/// [`FINGERPRINT_BOUND`](crate::orchestration::FINGERPRINT_BOUND). Single-repo
+/// runs return that workspace's exact fingerprint; multi-repo runs combine
+/// distinct verified workspaces deterministically so every final-gate command
+/// shares one consistent run fingerprint.
+fn local_git_root(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    path.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(std::path::Path::to_path_buf)
+}
+
 pub(crate) async fn fingerprint_of(state: &AppState, run: &Run) -> Option<String> {
-    let place = workspace(state, run).await;
-    fingerprint_at(state, run, &place).await
+    let lead_place = workspace(state, run).await;
+    let lead_fp = fingerprint_at(state, run, &lead_place).await?;
+    let lead_root = lead_place
+        .machine
+        .is_none()
+        .then(|| local_git_root(std::path::Path::new(&lead_place.cwd)))
+        .flatten();
+    let mut extra_places = Vec::new();
+    for it in &run.state.items {
+        if it.role == super::types::Role::Lead
+            || it.spec.verify.is_empty()
+            || matches!(
+                it.status,
+                super::types::ItemStatus::Skipped | super::types::ItemStatus::Failed { .. }
+            )
+        {
+            continue;
+        }
+        let place = item_workspace(state, run, Some(&it.task_id)).await;
+        if place == lead_place {
+            continue;
+        }
+        if place.machine.is_none() {
+            let Some(root) = local_git_root(std::path::Path::new(&place.cwd)) else {
+                continue;
+            };
+            if lead_root.as_ref() == Some(&root) {
+                continue;
+            }
+        }
+        if !extra_places.contains(&place) {
+            extra_places.push(place);
+        }
+    }
+    if extra_places.is_empty() {
+        return Some(lead_fp);
+    }
+    let mut extra_fps = Vec::new();
+    for place in extra_places {
+        if let Some(fp) = fingerprint_at(state, run, &place).await {
+            extra_fps.push((place, fp));
+        }
+    }
+    if extra_fps.is_empty() {
+        return Some(lead_fp);
+    }
+    let mut entries = Vec::with_capacity(1 + extra_fps.len());
+    entries.push((lead_place, lead_fp));
+    entries.extend(extra_fps);
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(
+        entries
+            .into_iter()
+            .map(|(place, fp)| format!("{}:{fp}", place.cwd))
+            .collect::<Vec<_>>()
+            .join("+"),
+    )
 }
 
 /// The version of `place` (`(machine, cwd)`) right now.
@@ -626,6 +736,7 @@ pub(crate) async fn workspace_turn(
 /// time: a second waits for the first to end, then reads afresh (a reading
 /// started earlier is not the version now).
 pub(crate) async fn fingerprint_within(cwd: &str, bound: Duration) -> Option<String> {
+    local_git_root(std::path::Path::new(cwd))?;
     let turn = workspace_turn(cwd, bound).await?;
     let cwd = cwd.to_owned();
     let deadline = std::time::Instant::now() + bound;
@@ -1154,4 +1265,124 @@ pub(crate) fn spawn(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::domain::{
+        PrincipalKind, Task, TaskBinding, TaskId, TaskKind, TaskOrigin, TaskPrincipal, TaskState,
+    };
+
+    #[tokio::test]
+    async fn verify_workspace_and_fingerprint_follow_cross_repo_subtasks() {
+        let repo_a = tempfile::tempdir().unwrap();
+        let repo_b = tempfile::tempdir().unwrap();
+        for dir in [repo_a.path(), repo_b.path()] {
+            for args in [
+                &["init"][..],
+                &["config", "user.email", "test@example.com"][..],
+                &["config", "user.name", "Test"][..],
+            ] {
+                assert!(std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            }
+            std::fs::write(dir.join("README.md"), "ok\n").unwrap();
+            assert!(std::process::Command::new("git")
+                .args(["add", "."])
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+            assert!(std::process::Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+
+        let state = crate::test_state("token", vec![]);
+        let now = crate::tasks::domain::now_ms();
+        let cwd_a = repo_a.path().to_string_lossy().into_owned();
+        let cwd_b = repo_b.path().to_string_lossy().into_owned();
+        let bot_id = state
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_cross_bot".into()),
+                kind: TaskKind::Delegation,
+                goal: "app fix".into(),
+                cwd: Some(cwd_b.clone()),
+                binding: TaskBinding::None,
+                state: TaskState::Done,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "dev".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+
+        let run: crate::orchestration::Run = serde_json::from_value(serde_json::json!({
+            "id": "o_cross",
+            "owner": "dev",
+            "request": {
+                "client_ref": "test-cross",
+                "goal": "fix both",
+                "cwd": cwd_a,
+                "coordinator": "claude",
+                "model": null,
+                "variant": null,
+            },
+            "created_ms": now,
+            "task_id": null,
+            "state": {
+                "items": [{
+                    "task_id": bot_id.0,
+                    "role": "bot",
+                    "title": "App Bot",
+                    "status": { "kind": "settled", "state": "done" },
+                    "attempt": 1,
+                    "spec": {
+                        "verify": ["npx tsc --noEmit"]
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+
+        let tsc_place = verify_workspace(&state, &run, None, "npx tsc --noEmit").await;
+        assert_eq!(tsc_place.cwd, cwd_b);
+
+        let cargo_place = verify_workspace(&state, &run, None, "cargo test").await;
+        assert_eq!(cargo_place.cwd, cwd_a);
+
+        let fp_initial = fingerprint_of(&state, &run).await.unwrap();
+        assert!(fp_initial.contains('+'), "{fp_initial}");
+
+        std::fs::write(repo_b.path().join("README.md"), "modified\n").unwrap();
+        let fp_dirty = fingerprint_of(&state, &run).await.unwrap();
+        assert_ne!(fp_initial, fp_dirty);
+    }
 }
