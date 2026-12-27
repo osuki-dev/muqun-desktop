@@ -92,10 +92,19 @@ fn decode_bot_prev_group_id(group_id: &str) -> Option<(String, String)> {
     Some((prior_asid, inner_id.to_owned()))
 }
 
-fn namespace_stitched_item(item: &mut TimelineItem, prior_asid: &str) {
+fn bot_prev_sort_prefix(seg_idx: usize) -> String {
+    // `'!'` (0x21) followed by a digit ('0'..='9') sorts lexicographically
+    // before every native adapter `message_id` ("0000...", "01a2...", "msg_...")
+    // AND before optimistic first-turn prompts ("!presented:..."), preserving
+    // chronological order in clients that sort timeline rows by `message_id`.
+    format!("!{:04}!0!", seg_idx.min(9999))
+}
+
+fn namespace_stitched_item(item: &mut TimelineItem, prior_asid: &str, seg_idx: usize) {
     let prefix = bot_prev_prefix(prior_asid);
-    if !item.message_id.starts_with(&prefix) {
-        item.message_id = format!("{prefix}{}", item.message_id);
+    let sort_prefix = bot_prev_sort_prefix(seg_idx);
+    if !item.message_id.starts_with(&sort_prefix) {
+        item.message_id = format!("{sort_prefix}{}", item.message_id);
     }
     // Historical stitched items must never exceed the active session's `seq`
     // so `if_seq` polling and `timeline?after=<active_seq>` stay sound.
@@ -115,13 +124,13 @@ fn namespace_stitched_item(item: &mut TimelineItem, prior_asid: &str) {
             }
         }
         if let Some(ref mut latest) = group.latest {
-            namespace_stitched_item(latest, prior_asid);
+            namespace_stitched_item(latest, prior_asid, seg_idx);
         }
         if let Some(ref mut single) = group.single_item {
-            namespace_stitched_item(single, prior_asid);
+            namespace_stitched_item(single, prior_asid, seg_idx);
         }
         for surfaced in &mut group.surfaced {
-            namespace_stitched_item(surfaced, prior_asid);
+            namespace_stitched_item(surfaced, prior_asid, seg_idx);
         }
     } else if !item.id.starts_with(&prefix) {
         item.id = format!("{prefix}{}", item.id);
@@ -134,14 +143,16 @@ fn agent_switched_divider(
     from_asid: &str,
     to_agent: &str,
     to_asid: &str,
+    seg_idx: usize,
     updated_ms: u64,
 ) -> TimelineItem {
     let from_enc = URL_SAFE_NO_PAD.encode(from_asid.as_bytes());
     let to_enc = URL_SAFE_NO_PAD.encode(to_asid.as_bytes());
     let id = format!("botswitch~{from_enc}~{to_enc}");
+    let message_id = format!("!{:04}!1!switch", seg_idx.min(9999));
     TimelineItem {
-        id: id.clone(),
-        message_id: id,
+        id,
+        message_id,
         role: TimelineRole::System,
         part: AgentPart::System {
             description: Some("Agent switched".to_owned()),
@@ -206,6 +217,7 @@ async fn load_preview_cache_items(
 async fn load_prior_home_full(
     state: &AppState,
     home: &BotHome,
+    seg_idx: usize,
     grouped: bool,
     retained: bool,
 ) -> Option<(Vec<TimelineItem>, u64)> {
@@ -247,7 +259,7 @@ async fn load_prior_home_full(
         .map(|i| i.updated_ms)
         .unwrap_or(home.updated_ms);
     for item in &mut items {
-        namespace_stitched_item(item, &home.asid);
+        namespace_stitched_item(item, &home.asid, seg_idx);
     }
     Some((items, last_updated_ms))
 }
@@ -257,6 +269,7 @@ async fn load_prior_home_full(
 async fn load_prior_home_tail(
     state: &AppState,
     home: &BotHome,
+    seg_idx: usize,
     budget: usize,
     grouped: bool,
     retained: bool,
@@ -316,7 +329,7 @@ async fn load_prior_home_tail(
             .map(|i| i.updated_ms)
             .unwrap_or(home.updated_ms);
         for item in &mut items {
-            namespace_stitched_item(item, &home.asid);
+            namespace_stitched_item(item, &home.asid, seg_idx);
         }
         return Some(PriorTail {
             items,
@@ -371,7 +384,7 @@ async fn load_prior_home_tail(
             .map(|i| i.updated_ms)
             .unwrap_or(home.updated_ms);
         for item in &mut win.snapshot.timeline {
-            namespace_stitched_item(item, &home.asid);
+            namespace_stitched_item(item, &home.asid, seg_idx);
         }
         return Some(PriorTail {
             items: win.snapshot.timeline,
@@ -405,7 +418,7 @@ async fn load_prior_home_tail(
         .map(|i| i.updated_ms)
         .unwrap_or(home.updated_ms);
     for item in &mut items {
-        namespace_stitched_item(item, &home.asid);
+        namespace_stitched_item(item, &home.asid, seg_idx);
     }
     Some(PriorTail {
         items,
@@ -424,12 +437,13 @@ pub(crate) async fn stitch_snapshot(
     let Some(ctx) = bot_stitch_context(state, asid).await else {
         return;
     };
-    let mut segments: Vec<(String, String, Vec<TimelineItem>, u64)> = Vec::new();
-    for prior in &ctx.prior_homes {
+    let mut segments: Vec<(usize, String, String, Vec<TimelineItem>, u64)> = Vec::new();
+    for (seg_idx, prior) in ctx.prior_homes.iter().enumerate() {
         if let Some((items, last_updated_ms)) =
-            load_prior_home_full(state, prior, false, false).await
+            load_prior_home_full(state, prior, seg_idx, false, false).await
         {
             segments.push((
+                seg_idx,
                 prior.agent_id.clone(),
                 prior.asid.clone(),
                 items,
@@ -443,11 +457,11 @@ pub(crate) async fn stitch_snapshot(
     let mut stitched = Vec::new();
     for idx in 0..segments.len() {
         let (next_agent, next_asid) = if idx + 1 < segments.len() {
-            (segments[idx + 1].0.clone(), segments[idx + 1].1.clone())
+            (segments[idx + 1].1.clone(), segments[idx + 1].2.clone())
         } else {
             (ctx.active_agent_id.clone(), ctx.active_asid.clone())
         };
-        let (from_agent, from_asid, items, updated_ms) = &segments[idx];
+        let (seg_idx, from_agent, from_asid, items, updated_ms) = &segments[idx];
         stitched.extend(items.iter().cloned());
         stitched.push(agent_switched_divider(
             &ctx.bot_name,
@@ -455,6 +469,7 @@ pub(crate) async fn stitch_snapshot(
             from_asid,
             &next_agent,
             &next_asid,
+            *seg_idx,
             *updated_ms,
         ));
     }
@@ -525,8 +540,8 @@ pub(crate) async fn stitch_history_window(
         if remaining == 0 {
             // Check whether any remaining prior home actually has content so we
             // only advertise a cursor when older history truly exists.
-            for earlier in ctx.prior_homes[..=idx].iter().rev() {
-                if load_prior_home_tail(state, earlier, 1, grouped, retained)
+            for (earlier_idx, earlier) in ctx.prior_homes[..=idx].iter().enumerate().rev() {
+                if load_prior_home_tail(state, earlier, earlier_idx, 1, grouped, retained)
                     .await
                     .is_some()
                 {
@@ -537,7 +552,8 @@ pub(crate) async fn stitch_history_window(
             break;
         }
         let budget = remaining.saturating_sub(1).max(1);
-        let Some(tail) = load_prior_home_tail(state, prior, budget, grouped, retained).await else {
+        let Some(tail) = load_prior_home_tail(state, prior, idx, budget, grouped, retained).await
+        else {
             continue;
         };
         let divider = agent_switched_divider(
@@ -546,6 +562,7 @@ pub(crate) async fn stitch_history_window(
             &prior.asid,
             &next_agent,
             &next_asid,
+            idx,
             tail.last_updated_ms.max(prior.updated_ms),
         );
         let added = tail.items.len().saturating_add(1);
@@ -679,23 +696,34 @@ pub(crate) async fn history_window_for_bot_prev_cursor(
     // Load `target_idx` starting from `inner`, plus every later prior home up
     // to the active session.
     let target_home = &ctx.prior_homes[target_idx];
-    let first_segment =
-        load_prior_home_from_cursor(state, target_home, inner, limit, grouped, retained).await?;
+    let first_segment = load_prior_home_from_cursor(
+        state,
+        target_home,
+        target_idx,
+        inner,
+        limit,
+        grouped,
+        retained,
+    )
+    .await?;
 
-    let mut segments: Vec<(String, String, Vec<TimelineItem>, u64)> = Vec::new();
+    let mut segments: Vec<(usize, String, String, Vec<TimelineItem>, u64)> = Vec::new();
     if let Some((items, last_updated_ms)) = first_segment {
         segments.push((
+            target_idx,
             target_home.agent_id.clone(),
             target_home.asid.clone(),
             items,
             last_updated_ms.max(target_home.updated_ms),
         ));
     }
-    for later in &ctx.prior_homes[(target_idx + 1)..] {
+    for (offset, later) in ctx.prior_homes[(target_idx + 1)..].iter().enumerate() {
+        let later_idx = target_idx + 1 + offset;
         if let Some((items, last_updated_ms)) =
-            load_prior_home_full(state, later, grouped, retained).await
+            load_prior_home_full(state, later, later_idx, grouped, retained).await
         {
             segments.push((
+                later_idx,
                 later.agent_id.clone(),
                 later.asid.clone(),
                 items,
@@ -708,11 +736,11 @@ pub(crate) async fn history_window_for_bot_prev_cursor(
         let mut combined = Vec::new();
         for idx in 0..segments.len() {
             let (next_agent, next_asid) = if idx + 1 < segments.len() {
-                (segments[idx + 1].0.clone(), segments[idx + 1].1.clone())
+                (segments[idx + 1].1.clone(), segments[idx + 1].2.clone())
             } else {
                 (ctx.active_agent_id.clone(), ctx.active_asid.clone())
             };
-            let (from_agent, from_asid, items, updated_ms) = &segments[idx];
+            let (seg_idx, from_agent, from_asid, items, updated_ms) = &segments[idx];
             combined.extend(items.iter().cloned());
             combined.push(agent_switched_divider(
                 &ctx.bot_name,
@@ -720,6 +748,7 @@ pub(crate) async fn history_window_for_bot_prev_cursor(
                 from_asid,
                 &next_agent,
                 &next_asid,
+                *seg_idx,
                 *updated_ms,
             ));
         }
@@ -739,20 +768,21 @@ pub(crate) async fn history_window_for_bot_prev_cursor(
 async fn load_prior_home_from_cursor(
     state: &AppState,
     home: &BotHome,
+    seg_idx: usize,
     inner: &str,
     limit: usize,
     grouped: bool,
     retained: bool,
 ) -> ApiResult<Option<(Vec<TimelineItem>, u64)>> {
     if inner.is_empty() || inner == BOT_PREV_DONE_CURSOR {
-        return Ok(load_prior_home_full(state, home, grouped, retained).await);
+        return Ok(load_prior_home_full(state, home, seg_idx, grouped, retained).await);
     }
     let plumbing = for_session(state, &home.asid).await;
     let sid = AgentSessionId(home.asid.clone());
 
     if let Some(anchor_id) = inner.strip_prefix(BOT_PREV_SNAP_CURSOR_PREFIX) {
         let Some((mut items, last_updated_ms)) =
-            load_prior_home_full(state, home, grouped, retained).await
+            load_prior_home_full(state, home, seg_idx, grouped, retained).await
         else {
             return Err(agent_error(AgentError::HistoryCursorLost));
         };
@@ -805,7 +835,7 @@ async fn load_prior_home_from_cursor(
             .map(|i| i.updated_ms)
             .unwrap_or(home.updated_ms);
         for item in &mut win.snapshot.timeline {
-            namespace_stitched_item(item, &home.asid);
+            namespace_stitched_item(item, &home.asid, seg_idx);
         }
         return Ok(Some((win.snapshot.timeline, last_ms)));
     }
@@ -840,7 +870,7 @@ async fn load_prior_home_from_cursor(
         .map(|i| i.updated_ms)
         .unwrap_or(home.updated_ms);
     for item in &mut win.snapshot.timeline {
-        namespace_stitched_item(item, &home.asid);
+        namespace_stitched_item(item, &home.asid, seg_idx);
     }
     Ok(Some((win.snapshot.timeline, last_ms)))
 }
@@ -855,7 +885,8 @@ async fn load_next_prior_segment_page(
 ) -> HistoryPage {
     for idx in (0..=start_idx).rev() {
         let prior = &ctx.prior_homes[idx];
-        let Some(mut tail) = load_prior_home_tail(state, prior, PAGE_ROWS, grouped, false).await
+        let Some(mut tail) =
+            load_prior_home_tail(state, prior, idx, PAGE_ROWS, grouped, false).await
         else {
             continue;
         };
@@ -865,6 +896,7 @@ async fn load_next_prior_segment_page(
             &prior.asid,
             next_agent,
             next_asid,
+            idx,
             tail.last_updated_ms.max(prior.updated_ms),
         );
         tail.items.push(divider);
@@ -1028,7 +1060,7 @@ pub(crate) async fn history_page_for_bot_prev_cursor(
         message_images::attach_to_items(state, &prior.asid, dir.as_deref(), &mut slice).await;
         dedupe_redundant_tool_content(&mut slice);
         for item in &mut slice {
-            namespace_stitched_item(item, &prior.asid);
+            namespace_stitched_item(item, &prior.asid, prior_idx);
         }
         return Ok(HistoryPage {
             items: slice,
@@ -1088,7 +1120,7 @@ pub(crate) async fn history_page_for_bot_prev_cursor(
     message_images::attach_to_items(state, &prior.asid, None, &mut page.items).await;
     dedupe_redundant_tool_content(&mut page.items);
     for item in &mut page.items {
-        namespace_stitched_item(item, &prior.asid);
+        namespace_stitched_item(item, &prior.asid, prior_idx);
     }
     let next_cursor = page
         .history_cursor
@@ -1118,7 +1150,12 @@ pub(crate) async fn maybe_timeline_group(
             )));
         }
     };
-    let Some(prior_home) = ctx.prior_homes.iter().find(|h| h.asid == prior_asid) else {
+    let Some((prior_idx, prior_home)) = ctx
+        .prior_homes
+        .iter()
+        .enumerate()
+        .find(|(_, h)| h.asid == prior_asid)
+    else {
         return Some(Err(api_error(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -1156,7 +1193,7 @@ pub(crate) async fn maybe_timeline_group(
     message_images::attach_to_items(state, &prior_asid, None, &mut items).await;
     dedupe_redundant_tool_content(&mut items);
     for item in &mut items {
-        namespace_stitched_item(item, &prior_asid);
+        namespace_stitched_item(item, &prior_asid, prior_idx);
     }
     let namespaced_group_id =
         tool_group_id(&format!("{}{first_item_id}", bot_prev_prefix(&prior_asid)));
@@ -1166,4 +1203,75 @@ pub(crate) async fn maybe_timeline_group(
     }));
     body["ok"] = json!(true);
     Some(Ok(Json(body)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item(id: &str, message_id: &str) -> TimelineItem {
+        TimelineItem {
+            id: id.to_owned(),
+            message_id: message_id.to_owned(),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: id.to_owned(),
+            },
+            seq: 5,
+            updated_ms: 1000,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn stitched_message_ids_sort_chronologically_before_numeric_and_presented_active_rows() {
+        // Segment 0: OpenCode ("msg_...")
+        let mut seg0_m1 = sample_item("p1", "msg_0001");
+        let mut seg0_m2 = sample_item("p2", "msg_0002");
+        namespace_stitched_item(&mut seg0_m1, "ses_open_1", 0);
+        namespace_stitched_item(&mut seg0_m2, "ses_open_1", 0);
+        let div0 = agent_switched_divider("woolen", "opencode", "ses_open_1", "codex", "c_1", 0, 1);
+
+        // Segment 1: Codex ("turn-1")
+        let mut seg1_m1 = sample_item("c1", "turn-0001");
+        namespace_stitched_item(&mut seg1_m1, "c_1", 1);
+        let div1 = agent_switched_divider("woolen", "codex", "c_1", "pi", "01a2", 1, 2);
+
+        // Active session: Pi ("00000017983600000000:a74ea61c") plus an un-anchored
+        // optimistic prompt ("!presented:00000000000000000001").
+        let active_optimistic = sample_item("opt", "!presented:00000000000000000001");
+        let active_pi = sample_item("pi1", "00000017983600000000:a74ea61c");
+
+        let expected_ids = vec![
+            seg0_m1.id.clone(),
+            seg0_m2.id.clone(),
+            div0.id.clone(),
+            seg1_m1.id.clone(),
+            div1.id.clone(),
+            active_optimistic.id.clone(),
+            active_pi.id.clone(),
+        ];
+
+        let mut shuffled = vec![
+            active_pi,
+            div1,
+            seg0_m2,
+            active_optimistic,
+            seg1_m1,
+            div0,
+            seg0_m1,
+        ];
+        // Mirror Mobile App `sortTimeline` (`timelineOrderKey(item) = item.message_id`).
+        shuffled.sort_by(|a, b| {
+            a.message_id
+                .cmp(&b.message_id)
+                .then_with(|| a.ordinal.cmp(&b.ordinal))
+        });
+        let actual_ids: Vec<String> = shuffled.into_iter().map(|i| i.id).collect();
+        assert_eq!(actual_ids, expected_ids);
+    }
 }
