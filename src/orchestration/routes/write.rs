@@ -221,6 +221,7 @@ async fn record_moved(state: &AppState) {
 /// move it, and on a 30 s fallback tick.
 pub(crate) fn spawn_reconciler(state: AppState) {
     crate::orchestration::bots::runtime::resume_queued_dispatches(state.clone());
+    crate::orchestration::bots::cwd_tracker::spawn(state.clone());
     let mut events = state.task_events.subscribe();
     tokio::spawn(async move {
         use crate::tasks::events::TaskDomainEvent;

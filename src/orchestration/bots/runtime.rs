@@ -105,7 +105,7 @@ fn active_bot_tasks_filter(asid: String) -> TaskFilter {
     }
 }
 
-fn bot_lock(generation: &str, bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn bot_lock(generation: &str, bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -294,18 +294,63 @@ async fn adopt_existing_home_locked(
     if info.status == AgentSessionStatus::Idle {
         if explicit_cwd {
             if let Some(dir) = target_cwd {
-                if info.directory.as_deref() != Some(dir)
-                    && manager
-                        .agent()
-                        .move_session(&info.asid.0, dir)
-                        .await
-                        .is_ok()
-                {
-                    effective_cwd = dir.to_owned();
-                    if let Ok(refreshed) = manager.sessions().get_session(&info.asid.0).await {
-                        info = refreshed;
-                        manager.publish_session_updated(info.clone()).await;
+                if info.directory.as_deref() != Some(dir) {
+                    match manager.agent().move_session(&info.asid.0, dir).await {
+                        Ok(()) => {
+                            effective_cwd = dir.to_owned();
+                            let native_matches = manager
+                                .agent()
+                                .get_session(&info.asid.0)
+                                .await
+                                .ok()
+                                .and_then(|n| n.directory)
+                                .as_deref()
+                                == Some(dir);
+                            super::cwd_tracker::note_explicit_move(
+                                &state.generation,
+                                &info.asid.0,
+                                dir,
+                                !native_matches,
+                            );
+                            crate::agents::routes::sync_session_cwd_bindings(
+                                state,
+                                &info.asid.0,
+                                dir,
+                            )
+                            .await;
+                            if let Ok(refreshed) =
+                                manager.sessions().get_session(&info.asid.0).await
+                            {
+                                info = refreshed;
+                                manager.publish_session_updated(info.clone()).await;
+                            }
+                        }
+                        Err(crate::agents::ports::agent::AgentError::Unsupported(_)) => {
+                            effective_cwd = dir.to_owned();
+                            super::cwd_tracker::set_active_cwd_override(&info.asid.0, dir);
+                            super::cwd_tracker::note_explicit_move(
+                                &state.generation,
+                                &info.asid.0,
+                                dir,
+                                true,
+                            );
+                            crate::agents::routes::sync_session_cwd_bindings(
+                                state,
+                                &info.asid.0,
+                                dir,
+                            )
+                            .await;
+                            if let Ok(refreshed) =
+                                manager.sessions().get_session(&info.asid.0).await
+                            {
+                                info = refreshed;
+                                manager.publish_session_updated(info.clone()).await;
+                            }
+                        }
+                        Err(_) => {}
                     }
+                } else {
+                    effective_cwd = dir.to_owned();
                 }
             }
         }
@@ -355,6 +400,14 @@ async fn adopt_existing_home_locked(
     .await
     .map_err(super::super::routes::internal)?
     .unwrap_or_else(|| bot.clone());
+    super::cwd_tracker::register_bot_home(
+        &state.generation,
+        &bot.id,
+        &agent_kind,
+        &info.asid.0,
+        &effective_cwd,
+        false,
+    );
     if let Some((from_agent, from_asid, ctx)) = pending_handoff_from {
         if !ctx.trim().is_empty() && from_asid != info.asid.0 {
             store::set_pending_handoff(
@@ -594,6 +647,14 @@ async fn ensure_home_locked(
             .await
             .map_err(super::super::routes::internal)?
             .unwrap_or_else(|| bot.clone());
+            super::cwd_tracker::register_bot_home(
+                &state.generation,
+                &bot.id,
+                &agent_kind,
+                &info.asid.0,
+                target_cwd.as_deref().unwrap_or(""),
+                false,
+            );
             if let (Some((from_agent, from_asid)), Some(ctx)) = (migration_from, migration_context)
             {
                 if !ctx.trim().is_empty() && from_asid != info.asid.0 {
@@ -906,6 +967,14 @@ async fn launch_bot_task_locked(
         )
         .await
         {
+            super::cwd_tracker::register_bot_home(
+                &state.generation,
+                &bot.id,
+                agent_kind,
+                &bound_asid,
+                cwd.as_deref().unwrap_or(""),
+                false,
+            );
             updated_bot = saved;
             publish_bot(state, &updated_bot);
         }

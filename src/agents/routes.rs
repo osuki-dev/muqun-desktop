@@ -2155,6 +2155,10 @@ async fn do_send_agent_prompt(
     let context = super::computer_context::context(state, &body.computer_ids)
         .await
         .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+    crate::orchestration::bots::cwd_tracker::prepare_direct_bot_prompt_workspace(
+        state, &manager, asid, &body.text,
+    )
+    .await;
     let text = if let Some(context) = context {
         let info = manager
             .sessions()
@@ -3443,6 +3447,27 @@ async fn do_list_agent_directories(
 pub(crate) fn agent_event_record(
     event: &super::domain::AgentDomainEvent,
 ) -> (&'static str, String) {
+    if let super::domain::AgentDomainEvent::SessionUpdated { asid, info, seq } = event {
+        if let Some(override_dir) =
+            crate::orchestration::bots::cwd_tracker::active_cwd_override(&asid.0)
+        {
+            if info.directory.as_deref() != Some(override_dir.as_str()) {
+                let mut overlaid = (**info).clone();
+                overlaid.directory = Some(override_dir.clone());
+                overlaid.git_info =
+                    crate::agents::domain::session::inspect_session_git_info(&override_dir);
+                let patched = super::domain::AgentDomainEvent::SessionUpdated {
+                    asid: asid.clone(),
+                    info: Box::new(overlaid),
+                    seq: *seq,
+                };
+                return (
+                    patched.event_name(),
+                    serde_json::to_string(&patched).unwrap_or_default(),
+                );
+            }
+        }
+    }
     (
         event.event_name(),
         serde_json::to_string(event).unwrap_or_default(),
@@ -4959,7 +4984,7 @@ pub(crate) async fn sync_session_cwd_bindings(state: &AppState, asid: &str, dire
     let asid_owned = asid.to_owned();
     let dir_owned = directory.to_owned();
     let now = crate::tasks::domain::now_ms() as i64;
-    let _ = state
+    let bot_home_changed = state
         .db
         .call(move |c| {
             c.execute(
@@ -4974,9 +4999,31 @@ pub(crate) async fn sync_session_cwd_bindings(state: &AppState, asid: &str, dire
                    AND COALESCE(json_extract(request, '$.cwd'), '') != ?1",
                 rusqlite::params![dir_owned, asid_owned],
             )?;
-            Ok(())
+            let homes_updated = c.execute(
+                "UPDATE bot_homes SET cwd = ?1, updated_ms = ?2 \
+                 WHERE asid = ?3 AND COALESCE(cwd, '') != ?1",
+                rusqlite::params![dir_owned, now, asid_owned],
+            )?;
+            let agent_homes_updated = c.execute(
+                "UPDATE bot_agent_homes SET cwd = ?1, updated_ms = ?2 \
+                 WHERE asid = ?3 AND COALESCE(cwd, '') != ?1",
+                rusqlite::params![dir_owned, now, asid_owned],
+            )?;
+            Ok(homes_updated > 0 || agent_homes_updated > 0)
         })
-        .await;
+        .await
+        .unwrap_or(false);
+    if bot_home_changed {
+        if let Ok(Some((bot, _))) =
+            crate::orchestration::bots::store::bot_for_home_asid(&state.db, asid).await
+        {
+            let _ = state.orchestration_events.send(
+                crate::orchestration::events::OrchestrationEvent::Bots(
+                    crate::orchestration::bots::BotsChange::Upsert(Box::new(bot)),
+                ),
+            );
+        }
+    }
 }
 
 async fn move_agent_session(
@@ -5001,6 +5048,12 @@ async fn move_agent_session(
         .move_session(&asid, directory)
         .await
         .map_err(agent_error)?;
+    crate::orchestration::bots::cwd_tracker::note_explicit_move(
+        &state.generation,
+        &asid,
+        directory,
+        false,
+    );
     sync_session_cwd_bindings(&state, &asid, directory).await;
     let info = manager
         .sessions()

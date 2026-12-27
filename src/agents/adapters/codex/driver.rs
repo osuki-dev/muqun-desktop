@@ -129,6 +129,12 @@ pub struct CodexDriver {
     /// override the next `turn/start` carries (Codex keeps a turn's override
     /// for the turns after it).
     policies: std::sync::Mutex<HashMap<String, ThreadPolicy>>,
+    /// Working directory overrides set via `move_session`, applied to projected
+    /// session info and `thread/resume`.
+    cwd_overrides: std::sync::Mutex<HashMap<String, String>>,
+    /// One-shot `cwd` override carried on the next `turn/start` (Codex keeps a
+    /// turn's `cwd` for subsequent turns once accepted).
+    next_cwds: std::sync::Mutex<HashMap<String, String>>,
 }
 
 /// Why a prompt did not reach Codex. `Unknown` means it may have: the request
@@ -413,6 +419,8 @@ impl CodexDriver {
             inbox_signals: None,
             prompt_submitted_signals: None,
             policies: std::sync::Mutex::new(HashMap::new()),
+            cwd_overrides: std::sync::Mutex::new(HashMap::new()),
+            next_cwds: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1557,12 +1565,26 @@ impl CodexDriver {
         tokio::time::Instant::now() + std::time::Duration::from_secs(2)
     }
 
+    fn apply_cwd_override(&self, info: &mut AgentSessionInfo) {
+        if let Some(override_dir) = self
+            .cwd_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&info.asid.0)
+            .cloned()
+        {
+            info.directory = Some(override_dir.clone());
+            info.git_info = crate::agents::domain::session::inspect_session_git_info(&override_dir);
+        }
+    }
+
     async fn project_session_until(
         &self,
         thread: &Value,
         deadline: tokio::time::Instant,
     ) -> Result<AgentSessionInfo, AgentError> {
         let mut info = mapper::session(thread)?;
+        self.apply_cwd_override(&mut info);
         if thread["name"].as_str().is_some() || tokio::time::Instant::now() >= deadline {
             return Ok(info);
         }
@@ -2338,6 +2360,15 @@ impl CodexDriver {
             params["approvalPolicy"] = approval.clone();
             params["sandboxPolicy"] = sandbox.clone();
         }
+        let next_cwd = self
+            .next_cwds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .cloned();
+        if let Some(cwd) = &next_cwd {
+            params["cwd"] = json!(cwd);
+        }
         if !self.client.is_ready() {
             return Err(SendFailure::NotSent(AgentError::NotAvailable(
                 "Codex is not connected; nothing was sent".into(),
@@ -2349,6 +2380,12 @@ impl CodexDriver {
             .await
             .map_err(SendFailure::after_write)?;
         mapper::string(&response["turn"], "id").map_err(SendFailure::Unknown)?;
+        if let Some(sent_cwd) = &next_cwd {
+            let mut next = self.next_cwds.lock().unwrap_or_else(|p| p.into_inner());
+            if next.get(id) == Some(sent_cwd) {
+                next.remove(id);
+            }
+        }
         if let Some((approval, sandbox)) = &policy {
             // Codex keeps the override for the turns after this one.
             if let Some(entry) = self
@@ -2393,10 +2430,17 @@ impl CodexDriver {
                     "Codex thread is already active; not taking it over".into(),
                 ));
             }
-            let resumed = self
-                .client
-                .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
-                .await?;
+            let mut resume_params = json!({"threadId":id,"excludeTurns":true});
+            if let Some(cwd) = self
+                .cwd_overrides
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(id)
+                .cloned()
+            {
+                resume_params["cwd"] = json!(cwd);
+            }
+            let resumed = self.client.call("thread/resume", resume_params).await?;
             if resumed["thread"]["id"] != id {
                 return Err(AgentError::Protocol(
                     "Codex resume identity mismatch".into(),
@@ -3097,6 +3141,43 @@ impl CodexDriver {
 }
 
 impl AgentPort for CodexDriver {
+    fn move_session<'a>(&'a self, id: &'a str, directory: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            validate_id(id)?;
+            let trimmed = directory.trim();
+            if trimmed.is_empty() || !std::path::Path::new(trimmed).is_absolute() {
+                return Err(AgentError::InvalidRequest(
+                    "Codex move_session directory must be an absolute path".into(),
+                ));
+            }
+            let path = std::path::Path::new(trimmed);
+            if !path.is_dir() {
+                return Err(AgentError::WorkspaceMissing(trimmed.to_owned()));
+            }
+            let normalized = std::fs::canonicalize(path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| trimmed.to_owned());
+            let _guard = self.mutations.lock().await;
+            let thread = self.read_thread(id).await?;
+            if mapper::status(&thread["status"]) == AgentSessionStatus::Busy
+                || self.client.active_turn(id).is_some()
+            {
+                return Err(AgentError::InvalidRequest(
+                    "cannot move a running Codex session".into(),
+                ));
+            }
+            self.cwd_overrides
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id.to_owned(), normalized.clone());
+            self.next_cwds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id.to_owned(), normalized);
+            Ok(())
+        })
+    }
+
     fn account_limits(
         &self,
     ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {

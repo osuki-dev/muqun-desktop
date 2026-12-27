@@ -4282,7 +4282,19 @@ impl UiState {
     ) -> Option<ResolvedSessionGit> {
         let asid = info.asid.0.as_str();
         let panel = self.git_panels.get(asid);
-        let overview = panel.and_then(|p| p.overview.as_ref());
+        let overview = panel.and_then(|p| p.overview.as_ref()).filter(|ov| {
+            if ov.is_repo {
+                match (info.directory.as_deref(), ov.toplevel.as_deref()) {
+                    (Some(dir), Some(top)) if !dir.trim().is_empty() && !top.trim().is_empty() => {
+                        std::path::Path::new(dir).starts_with(std::path::Path::new(top))
+                    }
+                    (None, Some(_)) => false,
+                    _ => true,
+                }
+            } else {
+                info.git_info.is_none()
+            }
+        });
         if let Some(ov) = overview {
             if !ov.is_repo {
                 return None;
@@ -7624,7 +7636,7 @@ impl UiState {
                 self.session_computers
                     .insert(info.asid.0.clone(), computer.clone());
             }
-            let mut moved_from_directory = None;
+            let mut directory_changed = false;
             let target = if is_current {
                 &mut self.sessions
             } else {
@@ -7637,13 +7649,13 @@ impl UiState {
             match target.iter_mut().find(|s| s.asid.0 == info.asid.0) {
                 Some(slot) => {
                     if slot.directory != info.directory {
-                        moved_from_directory = slot.directory.clone();
+                        directory_changed = true;
                     }
                     *slot = info.clone();
                 }
                 None => target.push(info.clone()),
             }
-            if moved_from_directory.is_some() {
+            if directory_changed {
                 self.on_session_directory_changed(&computer, &info);
             }
         }
@@ -7679,12 +7691,15 @@ impl UiState {
 
     fn on_session_directory_changed(&mut self, computer: &str, info: &AgentSessionInfo) {
         let asid = info.asid.0.as_str();
+        // Always drop any cached Git overview for the previous directory even
+        // when the session is not currently open, so selecting it later never
+        // displays the old repository's branch or PR badge.
+        self.git_panels.remove(asid);
         let open =
             self.session_open_on_computer(computer, asid) || self.selected.as_deref() == Some(asid);
         if !open {
             return;
         }
-        self.git_panels.remove(asid);
         self.refresh_git_panel_for(asid, false);
         self.refresh_activity_panel_for(asid);
         self.request_session_catalog(info);

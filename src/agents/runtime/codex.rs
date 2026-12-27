@@ -379,6 +379,7 @@ pub(super) fn features() -> crate::discovery::AgentFeatures {
                 serde_json::json!("producer_snapshot"),
             ),
             ("sessionRename".into(), serde_json::json!(true)),
+            ("sessionMove".into(), serde_json::json!(true)),
             ("sessionFork".into(), serde_json::json!(true)),
             ("sessionDelete".into(), serde_json::json!(true)),
             ("forms".into(), serde_json::json!(true)),

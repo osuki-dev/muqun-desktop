@@ -103,6 +103,11 @@ impl SessionService {
     async fn overlay_one(&self, session: &mut AgentSessionInfo) {
         use crate::agents::domain::AgentSessionStatus;
         self.stamp(session);
+        if let Some(override_dir) =
+            crate::orchestration::bots::cwd_tracker::active_cwd_override(&session.asid.0)
+        {
+            session.directory = Some(override_dir);
+        }
         self.overlay_git_info(session);
         self.observe_runtime(session).await;
         if let Some(memory) = &self.memory {

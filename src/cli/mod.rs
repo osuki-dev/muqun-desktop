@@ -1,6 +1,7 @@
 //! Command-line interface: arguments, subcommands, and dispatch.
 
 pub(crate) mod agent;
+mod bots;
 pub(crate) mod local_api;
 mod mcp;
 mod peers;
@@ -13,6 +14,7 @@ pub(crate) use agent::AgentCommand;
 pub(crate) use agent::{
     format_table, next_step as agent_next_step, rows_from_agents as agent_rows, AgentRow,
 };
+pub(crate) use bots::BotsCommand;
 pub(crate) use mcp::McpCommand;
 pub(crate) use peers::PeersCommand;
 
@@ -122,6 +124,11 @@ pub(crate) enum Command {
     Peers {
         #[command(subcommand)]
         command: PeersCommand,
+    },
+    /// Inspect or rebind Named Bots in the gateway store.
+    Bots {
+        #[command(subcommand)]
+        command: BotsCommand,
     },
 }
 
@@ -281,6 +288,7 @@ pub(crate) async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Mcp { command } => mcp::run_mcp_command(command).await?,
         Command::Peers { command } => peers::run(command).await?,
+        Command::Bots { command } => bots::run(command).await?,
     }
     Ok(())
 }
