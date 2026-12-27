@@ -20,7 +20,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use muqun_gateway::agents::{AgentDomainEvent, AgentSessionInfo, AgentSessionStatus};
+use muqun_gateway::agents::{
+    AgentDomainEvent, AgentSessionInfo, AgentSessionStatus, TimelineItem, TimelineRole,
+};
+use muqun_gateway::connectivity::push::summarize_completion_turn;
 use muqun_gateway::platform::i18n;
 
 use crate::config::Language;
@@ -34,6 +37,7 @@ pub const COMPLETION_COOLDOWN: Duration = Duration::from_secs(120);
 /// Forget everything past this many open requests or sessions; costs at most
 /// a repeated or a missed notification.
 const CAPACITY: usize = 1024;
+const MAX_TURN_ITEMS: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionKind {
@@ -47,6 +51,7 @@ pub enum AttentionKind {
 pub struct Attention {
     pub asid: String,
     pub kind: AttentionKind,
+    pub summary: Option<String>,
 }
 
 /// The gateway's `AgentPushGates`, keyed the same way.
@@ -57,6 +62,7 @@ pub struct Gate {
     statuses: HashMap<String, AgentSessionStatus>,
     idle_since: HashMap<String, Instant>,
     completed_at: HashMap<String, Instant>,
+    turn_items: HashMap<String, Vec<TimelineItem>>,
 }
 
 impl Gate {
@@ -76,6 +82,7 @@ impl Gate {
             Some(Attention {
                 asid: asid.to_string(),
                 kind,
+                summary: None,
             })
         };
         match event {
@@ -97,10 +104,42 @@ impl Gate {
             E::FormResolved { asid, form_id, .. } => {
                 self.forms.remove(&(asid.0.clone(), form_id.clone()));
             }
+            E::TimelineUpsert { asid, items, .. } => {
+                self.observe_timeline(&asid.0, items);
+            }
+            E::TimelineRemoved { asid, ids, .. } => {
+                if let Some(held) = self.turn_items.get_mut(&asid.0) {
+                    held.retain(|item| !ids.contains(&item.id));
+                }
+            }
             E::StatusChanged { asid, status, .. } => self.observe(&asid.0, *status, now),
             _ => {}
         }
         None
+    }
+
+    fn observe_timeline(&mut self, asid: &str, incoming: &[TimelineItem]) {
+        if incoming.is_empty() {
+            return;
+        }
+        if !self.turn_items.contains_key(asid) && self.turn_items.len() >= CAPACITY {
+            self.turn_items.clear();
+        }
+        let held = self.turn_items.entry(asid.to_string()).or_default();
+        for item in incoming {
+            if item.role == TimelineRole::User {
+                held.clear();
+            }
+            if let Some(existing) = held.iter_mut().find(|entry| entry.id == item.id) {
+                *existing = item.clone();
+            } else {
+                held.push(item.clone());
+                if held.len() > MAX_TURN_ITEMS {
+                    let excess = held.len() - MAX_TURN_ITEMS;
+                    held.drain(0..excess);
+                }
+            }
+        }
     }
 
     fn observe(&mut self, asid: &str, status: AgentSessionStatus, now: Instant) {
@@ -121,7 +160,16 @@ impl Gate {
     }
 
     /// Sessions whose turn end is confirmed by `now`; each is handed out once.
+    #[cfg(test)]
     pub fn finished(&mut self, now: Instant) -> Vec<String> {
+        self.finished_attentions(now)
+            .into_iter()
+            .map(|attention| attention.asid)
+            .collect()
+    }
+
+    /// Confirmed turn-end attentions with their cleaned outcome summaries.
+    pub fn finished_attentions(&mut self, now: Instant) -> Vec<Attention> {
         let ready: Vec<String> = self
             .idle_since
             .iter()
@@ -133,9 +181,15 @@ impl Gate {
         let mut confirmed = Vec::new();
         for asid in ready {
             self.idle_since.remove(&asid);
+            let turn = self.turn_items.remove(&asid);
             if !self.completed_at.contains_key(&asid) {
                 self.completed_at.insert(asid.clone(), now);
-                confirmed.push(asid);
+                let summary = turn.as_deref().and_then(summarize_completion_turn);
+                confirmed.push(Attention {
+                    asid,
+                    kind: AttentionKind::Finished,
+                    summary,
+                });
             }
         }
         confirmed
@@ -226,10 +280,20 @@ pub fn compose(
     let title = info
         .and_then(|i| session_title(&i.title, &attention.asid, agent_id))
         .unwrap_or_else(|| i18n::t(locale, heading).to_owned());
+    let rendered_body = if attention.kind == AttentionKind::Finished {
+        attention
+            .summary
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| i18n::t_slots(locale, body, &[("name", &name)]))
+    } else {
+        i18n::t_slots(locale, body, &[("name", &name)])
+    };
     Some(Notice {
         key: attention.asid.clone(),
         title,
-        body: i18n::t_slots(locale, body, &[("name", &name)]),
+        body: rendered_body,
         waiting: attention.kind != AttentionKind::Finished,
         action: crate::ui::copy::tr(language, "Open"),
     })
@@ -297,5 +361,45 @@ mod tests {
                 "{raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn finished_attention_carries_cleaned_turn_summary_into_notice_body() {
+        use muqun_gateway::agents::AgentPart;
+        let mut gate = Gate::default();
+        let t0 = Instant::now();
+        gate.admit(&status("s1", AgentSessionStatus::Busy), t0);
+        gate.admit(
+            &AgentDomainEvent::TimelineUpsert {
+                asid: AgentSessionId("s1".into()),
+                items: vec![TimelineItem {
+                    id: "m1".into(),
+                    message_id: "msg1".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Text {
+                        text: "**Build succeeded**: all 42 checks passed.".into(),
+                    },
+                    seq: 1,
+                    updated_ms: 1,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                }],
+                groups: vec![],
+                seq: 1,
+            },
+            t0,
+        );
+        gate.admit(&status("s1", AgentSessionStatus::Idle), t0);
+        let raised = gate.finished_attentions(t0 + COMPLETION_GRACE);
+        assert_eq!(raised.len(), 1);
+        assert_eq!(
+            raised[0].summary.as_deref(),
+            Some("Build succeeded: all 42 checks passed.")
+        );
+        let notice = compose(&raised[0], None, Some("Codex"), Language::En).unwrap();
+        assert_eq!(notice.body, "Build succeeded: all 42 checks passed.");
     }
 }

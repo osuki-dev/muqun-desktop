@@ -9436,6 +9436,7 @@ mod tests {
             raised: vec![Attention {
                 asid: "same".into(),
                 kind: AttentionKind::Question,
+                summary: None,
             }],
             info: HashMap::new(),
         }))]);

@@ -1228,6 +1228,7 @@ fn form_notification(
             .rich_agent_pushes
             .then(|| PushDetail::from_question(&request.title))
             .flatten(),
+        completion_summary: None,
     }
 }
 
@@ -1253,6 +1254,7 @@ fn permission_notification(
             .rich_agent_pushes
             .then(|| PushDetail::from_question(&request.prompt))
             .flatten(),
+        completion_summary: None,
     }
 }
 
@@ -1292,15 +1294,17 @@ async fn deliver_agent_form_notice(state: &AppState, asid: &str, request: &agent
     deliver_agent_notification(state, notice).await;
 }
 
-/// The push a native session's finished turn sends: the pane completion's
-/// words ("{agent} finished running."), routed to the agent session by
-/// `asid` and `agent_id`, titled with the session's title when it has one.
+/// The push a native session's finished turn sends: a concise summary of the
+/// turn's final outcome (falling back to "{agent} finished running." when the
+/// device opted out of previews or the turn emitted no text), routed by `asid`
+/// and `agent_id`, titled with the session's title when it has one.
 fn completion_notification(
     server_id: &str,
     server_label: &str,
     agent_id: &str,
     asid: &str,
     session_title: Option<String>,
+    completion_summary: Option<String>,
 ) -> AgentPushNotice {
     let mut data = serde_json::Map::new();
     data.insert("type".into(), json!("agent.completed"));
@@ -1315,7 +1319,30 @@ fn completion_notification(
         data,
         choices: Vec::new(),
         detail: None,
+        completion_summary,
     }
+}
+
+/// Read the latest snapshot for a completed turn without waking an idle agent
+/// process whenever retained mirror or native disk preview already holds it.
+async fn read_completion_snapshot(
+    manager: &crate::agents::manager::AgentManager,
+    asid: &str,
+) -> Option<crate::agents::ports::AgentSessionSnapshot> {
+    let session_id = agents::AgentSessionId(asid.to_owned());
+    if let Some(snapshot) = manager.sessions().retained_snapshot(&session_id).await {
+        return Some(snapshot);
+    }
+    if let Some(snapshot) = manager.sessions().preview_snapshot(&session_id).await {
+        return Some(snapshot);
+    }
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        manager.sessions().get_snapshot(&session_id),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
 }
 
 /// Push a native session's confirmed turn end, unless the session is a child
@@ -1325,10 +1352,14 @@ async fn deliver_agent_completion(state: &AppState, asid: &str) {
     let Some(manager) = state.agent_runtime.manager_for_session(asid).await else {
         return;
     };
-    let info = tokio::time::timeout(Duration::from_secs(3), manager.sessions().get_session(asid))
-        .await
-        .ok()
-        .and_then(Result::ok);
+    let snapshot = read_completion_snapshot(&manager, asid).await;
+    let info = match &snapshot {
+        Some(snap) => Some(snap.info.clone()),
+        None => tokio::time::timeout(Duration::from_secs(3), manager.sessions().get_session(asid))
+            .await
+            .ok()
+            .and_then(Result::ok),
+    };
     if info.as_ref().is_some_and(|info| info.parent_id.is_some())
         || state.tasks.is_subtask_session(asid).await
     {
@@ -1338,12 +1369,16 @@ async fn deliver_agent_completion(state: &AppState, asid: &str) {
     let title = info.and_then(|info| {
         crate::connectivity::push::push_session_title(&info.title, asid, agent_id)
     });
+    let summary = snapshot
+        .as_ref()
+        .and_then(|snap| crate::connectivity::push::summarize_completion_turn(&snap.timeline));
     let notice = completion_notification(
         &state.config.server_id,
         &current_server_label(&state.config.label),
         agent_id,
         asid,
         title,
+        summary,
     );
     deliver_agent_notification(state, notice).await;
 }
@@ -1354,13 +1389,13 @@ pub(crate) const COMPLETION_GRACE: Duration = Duration::from_secs(30);
 /// The least time between two turn-end pushes for one session.
 pub(crate) const COMPLETION_COOLDOWN: Duration = Duration::from_secs(120);
 
-/// Send one notice to every registered device, each in its own language.
+/// Send one notice to every registered device, each in its own language and
+/// preview preference.
 ///
-/// Devices are grouped by the locale they registered with and the notice is
-/// worded once per group, so a household with an English phone and a Chinese
-/// phone gets one Expo batch each rather than one batch in whichever language
-/// happened to be asked for last. In the ordinary case every device shares a
-/// locale and this is exactly the single request it always was.
+/// Devices are grouped by `(locale, allows_completion_summary)` and the notice
+/// is worded once per group, so a household with an English phone and a Chinese
+/// phone -- or one device with lock-screen previews turned off -- gets its own
+/// exact Expo batch.
 pub(crate) async fn deliver_agent_notification(state: &AppState, notice: AgentPushNotice) {
     let tokens = match crate::connectivity::push::registered_recipients(state) {
         Ok(tokens) => tokens,
@@ -1369,12 +1404,15 @@ pub(crate) async fn deliver_agent_notification(state: &AppState, notice: AgentPu
             return;
         }
     };
-    let mut by_locale: BTreeMap<Locale, Vec<PushTokenRecord>> = BTreeMap::new();
+    let mut by_variant: BTreeMap<(Locale, bool), Vec<PushTokenRecord>> = BTreeMap::new();
     for token in tokens {
-        by_locale.entry(token.locale()).or_default().push(token);
+        by_variant
+            .entry((token.locale(), token.allows_completion_summary()))
+            .or_default()
+            .push(token);
     }
-    for (locale, tokens) in by_locale {
-        let notification = notice.render(locale);
+    for ((locale, rich_completion), tokens) in by_variant {
+        let notification = notice.render_for(locale, rich_completion);
         if let Err(err) = crate::connectivity::push::send_registered_push_notifications(
             state,
             &tokens,
@@ -3157,7 +3195,8 @@ mod tests {
             }))
             .unwrap();
             let approval = super::permission_notification(&state, agent, &asid, None, &request);
-            let completion = super::completion_notification("server-1", &label, agent, &asid, None);
+            let completion =
+                super::completion_notification("server-1", &label, agent, &asid, None, None);
             for (notice, english) in [
                 (&approval, format!("{name} is waiting for your approval.")),
                 (&completion, format!("{name} finished running.")),

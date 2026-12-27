@@ -198,6 +198,7 @@ impl Ledger {
                 raised.push(Attention {
                     asid: asid.clone(),
                     kind,
+                    summary: None,
                 });
             }
             self.pending.insert(
@@ -635,7 +636,7 @@ async fn watch(
                         ephemeral.clone(),
                     ));
                 }
-                let raised: Vec<_> = ledger.gate.finished(Instant::now()).into_iter().map(|asid| Attention { asid, kind: AttentionKind::Finished }).collect();
+                let raised = ledger.gate.finished_attentions(Instant::now());
                 if !raised.is_empty() { ledger.publish(&computer, raised, &inbox); }
             }
         }
