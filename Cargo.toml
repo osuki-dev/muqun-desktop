@@ -109,3 +109,10 @@ debug = false
 opt-level = 3
 
 # Rune is pinned directly to upstream; its current native backends need no crates.io patches.
+
+# Local compile fixes for anomalyco/rune rev 580a9f3 (see patches/README.md).
+# Remove once upstream ships fixed crates or the pin moves to a fixed revision.
+[patch."https://github.com/anomalyco/rune"]
+rune-dbus = { path = "patches/rune-dbus" }
+rune-media-av = { path = "patches/rune-media-av" }
+rune-kit-core = { path = "patches/rune-kit-core" }

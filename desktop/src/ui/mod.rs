@@ -1010,6 +1010,8 @@ pub struct UiState {
     pub dock_plugin_drag: Option<tiles::DockPluginDrag>,
     /// The saved split was put back once sessions were listed.
     tiles_restored: bool,
+    /// Native Markdown LaTeX math renderer (`rune-kit`'s `math` feature).
+    pub math: rune_kit::math::Client,
     /// Registered desktop plugins.
     pub plugins: crate::plugin::PluginRegistry,
     /// Active plugin opened in the full-screen Page slot (`PluginSlot::Page`).
@@ -1270,6 +1272,7 @@ impl UiState {
             toasts: Vec::new(),
             toast_seq: 0,
             images: None,
+            math: rune_kit::math::Client::default(),
             splash: None,
             last_selected: None,
             prompt_history,
@@ -1372,6 +1375,7 @@ impl UiState {
     /// Install the image cache once the window can wake it.
     pub fn install_images(&mut self, waker: rune::Waker) {
         self.term.waker = Some(waker.clone());
+        self.math.set_waker(waker.clone());
         let cache = ImageCache::new(waker);
         let scheme = self.scheme();
         // Start decoding what the first frames draw, keeping handles warm in
@@ -1420,6 +1424,7 @@ impl UiState {
         let search = self.poll_search(tx);
         let echoes = self.poll_echoes(tx);
         let sign_in = settings::mcp_hub::poll_sign_in(self, tx);
+        let math = self.math.changed();
         orchestration::poll_unanswered(self, tx);
         self.poll_local_invite(tx)
             | self.poll_splash(t, tx)
@@ -1430,6 +1435,7 @@ impl UiState {
             | search
             | echoes
             | sign_in
+            | math
             | plugins
     }
 

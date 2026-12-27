@@ -89,7 +89,7 @@ export interface PluginStatusBadgeContribution {
 
 export interface PluginMarkdownFenceContribution {
   readonly id: string;
-  /** Fence language tags handled inline in timeline messages (e.g. `["mermaid", "flowchart"]`). */
+  /** Fence language tags handled inline in timeline messages for custom DSLs (e.g. `["d2", "plantuml"]`). Desktop natively renders `mermaid` diagrams and LaTeX math via `rune-kit`. */
   readonly languages: readonly string[];
   readonly label?: string;
   /** Optional relative script override when not handled by `workerEntry`. */

@@ -2,7 +2,7 @@
 //!
 //! Pre-normalizes modern CSS custom properties (`--var: val`, `var(--var, fallback)`),
 //! CSS `font: <size>px <family>` shorthands, and SVG 2 `<rect style="rx:...">` declarations
-//! so zero-DOM TypeScript libraries like `pele` (Mermaid -> SVG), D3, Vega, and KaTeX
+//! so zero-DOM TypeScript libraries that emit SVG (D3, Vega, PlantUML, KaTeX, and similar)
 //! render crisply on Rune GPU across Linux, macOS, and Windows with zero native JS addons.
 
 use std::collections::HashMap;
