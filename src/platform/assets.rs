@@ -2726,4 +2726,54 @@ mod tests {
         assert_eq!(index.roots.len(), before);
         assert_eq!(index.roots.len(), index.roots_order.len());
     }
+    #[tokio::test]
+    async fn peer_gateway_asset_content_respects_delegation_and_missing_assets() {
+        let root = asset_test_dir("peer-trust");
+        let path = root.join("report.md");
+        std::fs::write(&path, b"# report\n").unwrap();
+        let entry = test_asset_entry(&path, &root, 1_000);
+        let state = asset_listing_state(vec![entry.clone()]);
+        state
+            .devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("peer-1", "peer-token"));
+
+        assert!(state.peers.accepts_delegations());
+        let response = asset_content(
+            State(state.clone()),
+            Path(entry.id.clone()),
+            bearer_headers("peer-token"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"# report\n");
+
+        state.peers.set_accepts_delegations(false).unwrap();
+        let denied = asset_content(
+            State(state.clone()),
+            Path(entry.id.clone()),
+            bearer_headers("peer-token"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+        assert_eq!(denied.1["error"]["code"], "peer_forbidden");
+
+        state.peers.set_accepts_delegations(true).unwrap();
+        let missing = asset_content(
+            State(state),
+            Path("as_unknown_asset".into()),
+            bearer_headers("peer-token"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

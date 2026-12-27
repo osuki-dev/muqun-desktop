@@ -1333,16 +1333,7 @@ async fn read_completion_snapshot(
     if let Some(snapshot) = manager.sessions().retained_snapshot(&session_id).await {
         return Some(snapshot);
     }
-    if let Some(snapshot) = manager.sessions().preview_snapshot(&session_id).await {
-        return Some(snapshot);
-    }
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        manager.sessions().get_snapshot(&session_id),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
+    manager.sessions().preview_snapshot(&session_id).await
 }
 
 /// Push a native session's confirmed turn end, unless the session is a child
@@ -1352,16 +1343,20 @@ async fn deliver_agent_completion(state: &AppState, asid: &str) {
     let Some(manager) = state.agent_runtime.manager_for_session(asid).await else {
         return;
     };
+    if state.tasks.is_subtask_session(asid).await {
+        return;
+    }
+    let info = tokio::time::timeout(Duration::from_secs(3), manager.sessions().get_session(asid))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    if info.as_ref().is_some_and(|info| info.parent_id.is_some()) {
+        return;
+    }
     let snapshot = read_completion_snapshot(&manager, asid).await;
-    let info = match &snapshot {
-        Some(snap) => Some(snap.info.clone()),
-        None => tokio::time::timeout(Duration::from_secs(3), manager.sessions().get_session(asid))
-            .await
-            .ok()
-            .and_then(Result::ok),
-    };
-    if info.as_ref().is_some_and(|info| info.parent_id.is_some())
-        || state.tasks.is_subtask_session(asid).await
+    if snapshot
+        .as_ref()
+        .is_some_and(|snap| snap.info.parent_id.is_some())
     {
         return;
     }
@@ -4060,5 +4055,17 @@ mod tests {
         let served = read_output(&state, 240).await;
 
         assert_eq!(served, screens.last().unwrap().as_str());
+    }
+    #[tokio::test]
+    async fn completion_snapshot_read_never_wakes_the_agent() {
+        let preparation_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut agent = crate::test_support::FakeAgent::new("codex").with_sessions(&[("s1", 1)]);
+        agent.preparation_log = Some(preparation_log.clone());
+        let manager = agent.manager();
+        let _ = super::read_completion_snapshot(&manager, "s1").await;
+        assert!(
+            preparation_log.lock().unwrap().is_empty(),
+            "completion snapshot reads must not call get_snapshot / prepare_observed_session"
+        );
     }
 }

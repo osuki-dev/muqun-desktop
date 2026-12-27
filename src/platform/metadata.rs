@@ -178,6 +178,9 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "push_token_revocation",
     // Push delivery requires an authenticated registration owned by a paired app.
     "push_token_owner_binding_v1",
+    // Completion notifications may include a cleaned assistant reply summary,
+    // strictly opt-in per registered device (`rich_pushes: true`).
+    "push_completion_summary_v1",
     "recent_cwds",
     // `GET /api/sessions/{id}/snapshot`, whose `agents` array is the same one
     // `GET .../agents` answers with -- `instance_id` and `target` included --

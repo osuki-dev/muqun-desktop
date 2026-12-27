@@ -32,8 +32,9 @@ pub(crate) struct PushTokenRecord {
     #[serde(default)]
     pub(crate) locale: Option<String>,
     /// Whether this device asked for reply previews in completion notifications.
-    /// Absent on registrations from older clients, which default to showing
-    /// completion summaries until the device explicitly opts out (`Some(false)`).
+    /// Strictly opt-in: absent on registrations from older clients, which never
+    /// receive agent reply text through Expo/FCM/APNs until they register with
+    /// `rich_pushes: true` (the App's Reply previews setting).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rich_pushes: Option<bool>,
     pub(crate) updated_unix_ms: u128,
@@ -141,8 +142,9 @@ impl PushTokenRecord {
 
     /// Whether completion notifications sent to this device include the
     /// assistant's cleaned outcome summary instead of a generic status line.
+    /// Reply previews are strictly opt-in per registered device.
     pub(crate) fn allows_completion_summary(&self) -> bool {
-        self.rich_pushes.unwrap_or(true)
+        self.rich_pushes == Some(true)
     }
 }
 
@@ -404,7 +406,6 @@ pub fn summarize_completion_turn(items: &[crate::agents::TimelineItem]) -> Optio
 struct SummaryLine {
     text: String,
     is_bullet: bool,
-    is_heading: bool,
 }
 
 /// Convert Markdown assistant output into a concise, notification-ready summary
@@ -480,24 +481,17 @@ pub fn summarize_completion_text(raw: &str) -> Option<String> {
         }
 
         let (s, is_heading) = strip_markdown_heading(s);
-        let (s, is_bullet) = if is_heading {
-            (s, false)
-        } else {
-            strip_list_marker(s)
-        };
+        if is_heading {
+            continue;
+        }
+        let (s, is_bullet) = strip_list_marker(s);
         let cleaned = clean_inline_markdown(s);
         if !cleaned.is_empty() {
             parsed.push(SummaryLine {
                 text: cleaned,
                 is_bullet,
-                is_heading,
             });
         }
-    }
-
-    // Drop a bare section heading (e.g. "### Summary") when real outcome lines follow.
-    while parsed.len() > 1 && parsed[0].is_heading && is_bare_section_heading(&parsed[0].text) {
-        parsed.remove(0);
     }
 
     if parsed.is_empty() {
@@ -597,13 +591,6 @@ fn strip_list_marker(s: &str) -> (&str, bool) {
     (s, false)
 }
 
-fn is_bare_section_heading(text: &str) -> bool {
-    grapheme_count(text) <= 24
-        && !text.contains([
-            '.', '!', '?', ':', ';', '\u{3002}', '\u{ff01}', '\u{ff1f}', '\u{ff1a}',
-        ])
-}
-
 fn clean_inline_markdown(input: &str) -> String {
     let unlinked = strip_markdown_links(input);
     let mut plain = String::with_capacity(unlinked.len());
@@ -662,81 +649,119 @@ fn strip_markdown_links(input: &str) -> String {
 }
 
 fn compact_noisy_tokens(input: &str) -> String {
-    let mut words = Vec::new();
-    for token in input.split(' ') {
-        if token.is_empty() {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if let Some((short, consumed)) = match_inline_uuid(&chars, i) {
+            out.push_str(&short);
+            i += consumed;
             continue;
         }
-        words.push(compact_single_token(token));
+        if let Some((short, consumed)) = match_inline_hex_hash(&chars, i) {
+            out.push_str(&short);
+            i += consumed;
+            continue;
+        }
+        if let Some((short, consumed)) = match_inline_path(&chars, i) {
+            out.push_str(&short);
+            i += consumed;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
     }
-    words.join(" ")
+    out.trim().to_owned()
 }
 
-fn compact_single_token(token: &str) -> String {
-    let start = token
-        .find(|c: char| {
-            !matches!(
-                c,
-                '(' | '[' | '{' | '"' | '\'' | '\u{ff08}' | '\u{3010}' | '\u{201c}'
-            )
-        })
-        .unwrap_or(token.len());
-    let end = token
-        .rfind(|c: char| {
-            !matches!(
-                c,
-                ')' | ']'
-                    | '}'
-                    | '"'
-                    | '\''
-                    | ','
-                    | '.'
-                    | ':'
-                    | ';'
-                    | '\u{ff09}'
-                    | '\u{3011}'
-                    | '\u{ff1a}'
-                    | '\u{3002}'
-                    | '\u{ff0c}'
-                    | '\u{201d}'
-            )
-        })
-        .map_or(start, |idx| {
-            idx + token[idx..].chars().next().map_or(0, char::len_utf8)
-        });
-    if start >= end {
-        return token.to_owned();
+fn uuid_boundary(ch: char) -> bool {
+    !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
+fn match_inline_uuid(chars: &[char], i: usize) -> Option<(String, usize)> {
+    if i + 36 > chars.len() {
+        return None;
     }
-    let prefix = &token[..start];
-    let core = &token[start..end];
-    let suffix = &token[end..];
-
-    let shortened = if is_uuid_v4_or_v7(core) || is_long_hex_hash(core) {
-        core[..8].to_owned()
-    } else if let Some(short_path) = shorten_long_path(core) {
-        short_path
-    } else {
-        return token.to_owned();
-    };
-    format!("{prefix}{shortened}{suffix}")
+    if i > 0 && !uuid_boundary(chars[i - 1]) {
+        return None;
+    }
+    if i + 36 < chars.len() && !uuid_boundary(chars[i + 36]) {
+        return None;
+    }
+    for (offset, ch) in chars[i..i + 36].iter().enumerate() {
+        if matches!(offset, 8 | 13 | 18 | 23) {
+            if *ch != '-' {
+                return None;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return None;
+        }
+    }
+    let short = format!("{}…", chars[i..i + 8].iter().collect::<String>());
+    Some((short, 36))
 }
 
-fn is_uuid_v4_or_v7(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('-').collect();
-    parts.len() == 5
-        && [8, 4, 4, 4, 12]
-            .into_iter()
-            .zip(parts)
-            .all(|(len, part)| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit()))
+fn match_inline_hex_hash(chars: &[char], i: usize) -> Option<(String, usize)> {
+    if !chars[i].is_ascii_hexdigit() {
+        return None;
+    }
+    if i > 0 {
+        let prev = chars[i - 1];
+        if prev.is_ascii_alphanumeric() || prev == '_' || prev == '-' {
+            return None;
+        }
+    }
+    let mut j = i;
+    while j < chars.len() && chars[j].is_ascii_hexdigit() {
+        j += 1;
+    }
+    let len = j - i;
+    if !(32..=64).contains(&len) {
+        return None;
+    }
+    if j < chars.len() {
+        let next = chars[j];
+        if next.is_ascii_alphanumeric() || next == '_' || next == '-' {
+            return None;
+        }
+    }
+    let short = format!("{}…", chars[i..i + 8].iter().collect::<String>());
+    Some((short, len))
 }
 
-fn is_long_hex_hash(s: &str) -> bool {
-    (32..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+fn path_char(ch: char) -> bool {
+    ch.is_ascii_graphic()
+        && !matches!(
+            ch,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>' | '\\' | '`'
+        )
 }
 
-fn shorten_long_path(s: &str) -> Option<String> {
-    let path = s.strip_prefix("file://").unwrap_or(s);
-    if !(path.starts_with('/') || path.starts_with("~/")) || grapheme_count(path) <= 28 {
+fn match_inline_path(chars: &[char], i: usize) -> Option<(String, usize)> {
+    let file_prefix: String = chars[i..(i + 7).min(chars.len())].iter().collect();
+    let starts_file = file_prefix.eq_ignore_ascii_case("file://");
+    let starts_tilde = chars[i] == '~' && chars.get(i + 1) == Some(&'/');
+    let starts_slash = chars[i] == '/';
+    if !(starts_file || starts_tilde || starts_slash) {
+        return None;
+    }
+    if starts_slash && !starts_file && i > 0 {
+        let prev = chars[i - 1];
+        if prev.is_ascii_alphanumeric() || matches!(prev, ':' | '/' | '\\' | '.' | '_' | '-') {
+            return None;
+        }
+    }
+    let mut j = i;
+    while j < chars.len() && path_char(chars[j]) {
+        j += 1;
+    }
+    let mut end = j;
+    while end > i && matches!(chars[end - 1], '.' | ',' | ';' | ':' | '!' | '?') {
+        end -= 1;
+    }
+    let raw: String = chars[i..end].iter().collect();
+    let path = raw.strip_prefix("file://").unwrap_or(&raw);
+    if !(path.starts_with('/') || path.starts_with("~/")) || path.chars().count() <= 28 {
         return None;
     }
     let clean = path.split('#').next().unwrap_or(path);
@@ -745,7 +770,7 @@ fn shorten_long_path(s: &str) -> Option<String> {
         return None;
     }
     let tail = &segments[segments.len() - 2..];
-    Some(format!("…/{}/{}", tail[0], tail[1]))
+    Some((format!("…/{}/{}", tail[0], tail[1]), end - i))
 }
 
 fn grapheme_count(s: &str) -> usize {
@@ -1002,10 +1027,10 @@ mod tests {
             cargo test --locked\n\
             ```";
         let summary = summarize_completion_text(raw).expect("non-empty summary");
-        assert!(summary.starts_with("Preview OTA release is live (ID: 01a2b5ec):"));
+        assert!(summary.starts_with("Preview OTA release is live (ID: 01a2b5ec…):"));
         assert!(summary.contains("• Mobile update ready: agent-protocol.ts"));
         assert!(summary.contains("…/bin/muqun-gateway"));
-        assert!(summary.contains("3da6715f"));
+        assert!(summary.contains("3da6715f…"));
         assert!(!summary.contains("01a2b5ec-8254"));
         assert!(!summary.contains("```"));
         assert!(!summary.contains("file://"));
@@ -1112,5 +1137,32 @@ mod tests {
             1,
             "every terminal and agent push goes through deliver_agent_notification"
         );
+    }
+    #[test]
+    fn completion_summaries_are_opt_in_per_registered_device() {
+        let mut record = registration("ExpoPushToken[opt-in]", Some("app"));
+        assert!(!record.allows_completion_summary());
+        record.rich_pushes = Some(false);
+        assert!(!record.allows_completion_summary());
+        record.rich_pushes = Some(true);
+        assert!(record.allows_completion_summary());
+    }
+
+    #[test]
+    fn chinese_multi_section_reply_skips_headings_and_shortens_inline_ids() {
+        let raw = "## 已完成\n\n\
+            ### 1. 做了什么\n\
+            - 修复了构建脚本并补了测试。\n\n\
+            ### 2. 验证\n\
+            （版本 ID：01a2b5ec-8254-7ea0-b013-bc144d4db1b9）\n\
+            提交 3da6715f2549a8d3919798d617b44f521072ecfa 已推送。\n\
+            路径 /home/someone/very/deep/install/bin/muqun-gateway 已更新。";
+        let summary = summarize_completion_text(raw).expect("summary");
+        assert!(!summary.contains("做了什么"));
+        assert!(!summary.contains("###"));
+        assert!(summary.contains("01a2b5ec…"), "{summary}");
+        assert!(summary.contains("3da6715f…"), "{summary}");
+        assert!(summary.contains("…/bin/muqun-gateway"), "{summary}");
+        assert!(summary.contains("（版本 ID：01a2b5ec…）"), "{summary}");
     }
 }
