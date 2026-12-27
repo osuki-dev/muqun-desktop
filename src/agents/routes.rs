@@ -1258,6 +1258,7 @@ async fn socket_read_agent_session(
     dedupe_redundant_tool_content(&mut snapshot.timeline);
     message_images::attach_to_inbox(state, asid, &mut snapshot.inbox).await;
     state.preview_cache.maybe_save(&state.db, &snapshot);
+    super::bot_stitch::stitch_snapshot(state, asid, &mut snapshot).await;
 
     // A session the reader is sitting on is polled and mostly unchanged; the
     // whole snapshot is the expensive thing to send twice.
@@ -1423,6 +1424,14 @@ async fn socket_history_window_grouped(
     grouped: bool,
 ) -> ApiResult<Json<Value>> {
     validate_history_cursor(cursor)?;
+    if let Some(bot_cursor) = cursor.filter(|c| super::bot_stitch::is_bot_prev_cursor(c)) {
+        let mut window = super::bot_stitch::history_window_for_bot_prev_cursor(
+            state, asid, bot_cursor, refresh, limit, if_seq, grouped, false,
+        )
+        .await?;
+        apply_session_parent_links(state, std::slice::from_mut(&mut window.snapshot.info)).await;
+        return finalize_history_window_json(window);
+    }
     let manager = session_manager_or_err(state, asid).await?;
     if !manager.agent().supports_earlier_timeline() {
         // Providers without older paging must retain the complete cached
@@ -1450,17 +1459,30 @@ async fn socket_history_window_grouped(
         hide_in_inbox_with_plumbing(&mut snapshot.inbox, plumbing);
         snapshot.timeline =
             super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
-        let window = super::adapters::memory_mirror::history_window::HistoryWindow {
+        let mut window = super::adapters::memory_mirror::history_window::HistoryWindow {
             snapshot,
             history_cursor: None,
             unchanged: false,
             omit_cursor: false,
         };
-        return project_history_window(state, asid, window, true).await;
+        prepare_active_history_window(state, asid, &mut window, true).await;
+        if cursor.is_none() {
+            super::bot_stitch::stitch_history_window(
+                state,
+                asid,
+                Some(&manager),
+                &mut window,
+                limit,
+                true,
+                false,
+            )
+            .await;
+        }
+        return finalize_history_window_json(window);
     }
     let plumbing = for_session(state, asid).await;
     let session_id = AgentSessionId(asid.to_owned());
-    let window = manager
+    let mut window = manager
         .sessions()
         .history_window_with_options(
             &session_id,
@@ -1480,7 +1502,20 @@ async fn socket_history_window_grouped(
     } else {
         state.preview_cache.maybe_save(&state.db, &window.snapshot);
     }
-    project_history_window(state, asid, window, grouped).await
+    prepare_active_history_window(state, asid, &mut window, grouped).await;
+    if cursor.is_none() && !window.unchanged {
+        super::bot_stitch::stitch_history_window(
+            state,
+            asid,
+            Some(&manager),
+            &mut window,
+            limit,
+            grouped,
+            false,
+        )
+        .await;
+    }
+    finalize_history_window_json(window)
 }
 
 /// A peek at what the Gateway already retains for a session. A session the
@@ -1506,6 +1541,14 @@ async fn retained_history_window_grouped(
     grouped: bool,
 ) -> ApiResult<Json<Value>> {
     validate_history_cursor(cursor)?;
+    if let Some(bot_cursor) = cursor.filter(|c| super::bot_stitch::is_bot_prev_cursor(c)) {
+        let mut window = super::bot_stitch::history_window_for_bot_prev_cursor(
+            state, asid, bot_cursor, false, limit, if_seq, grouped, true,
+        )
+        .await?;
+        apply_session_parent_links(state, std::slice::from_mut(&mut window.snapshot.info)).await;
+        return finalize_history_window_json(window);
+    }
     let not_retained = || {
         api_error(
             StatusCode::NOT_FOUND,
@@ -1515,84 +1558,97 @@ async fn retained_history_window_grouped(
     };
     let plumbing = for_session(state, asid).await;
     let session_id = AgentSessionId(asid.to_owned());
-    let (window, already_filtered) =
-        if let Some(manager) = state.agent_runtime.retained_manager(asid).await {
-            let pageable = manager.agent().supports_earlier_timeline();
-            let limit = if pageable { limit } else { usize::MAX };
-            match manager
-                .sessions()
-                .retained_window_with_options(&session_id, cursor, limit, if_seq, grouped, plumbing)
-                .await
-                .map_err(agent_error)?
-            {
-                Some(mut window) => {
-                    if !pageable {
-                        window.history_cursor = None;
-                    }
-                    (window, grouped)
+    let retained_manager = state.agent_runtime.retained_manager(asid).await;
+    let (mut window, already_filtered) = if let Some(ref manager) = retained_manager {
+        let pageable = manager.agent().supports_earlier_timeline();
+        let eff_limit = if pageable { limit } else { usize::MAX };
+        match manager
+            .sessions()
+            .retained_window_with_options(&session_id, cursor, eff_limit, if_seq, grouped, plumbing)
+            .await
+            .map_err(agent_error)?
+        {
+            Some(mut window) => {
+                if !pageable {
+                    window.history_cursor = None;
                 }
-                None if cursor.is_none() => {
-                    let mut snapshot = match state.preview_cache.load(&state.db, asid).await {
-                        Some(snapshot) => snapshot,
-                        None => manager
-                            .sessions()
-                            .preview_snapshot(&session_id)
-                            .await
-                            .ok_or_else(not_retained)?,
-                    };
-                    if grouped {
-                        hide_in_items(&mut snapshot.timeline, plumbing);
-                        snapshot.timeline = super::domain::group_timeline_items(
-                            &snapshot.timeline,
-                            &snapshot.permissions,
-                        );
-                    }
-                    let omit_cursor = pageable && !snapshot.timeline.is_empty();
-                    (
-                        super::adapters::memory_mirror::history_window::HistoryWindow {
-                            snapshot,
-                            history_cursor: None,
-                            unchanged: false,
-                            omit_cursor,
-                        },
-                        grouped,
-                    )
+                (window, grouped)
+            }
+            None if cursor.is_none() => {
+                let mut snapshot = match state.preview_cache.load(&state.db, asid).await {
+                    Some(snapshot) => snapshot,
+                    None => manager
+                        .sessions()
+                        .preview_snapshot(&session_id)
+                        .await
+                        .ok_or_else(not_retained)?,
+                };
+                if grouped {
+                    hide_in_items(&mut snapshot.timeline, plumbing);
+                    snapshot.timeline = super::domain::group_timeline_items(
+                        &snapshot.timeline,
+                        &snapshot.permissions,
+                    );
                 }
-                None => return Err(not_retained()),
+                let omit_cursor = pageable && !snapshot.timeline.is_empty();
+                (
+                    super::adapters::memory_mirror::history_window::HistoryWindow {
+                        snapshot,
+                        history_cursor: None,
+                        unchanged: false,
+                        omit_cursor,
+                    },
+                    grouped,
+                )
             }
-        } else if cursor.is_none() {
-            let mut snapshot = state
-                .preview_cache
-                .load(&state.db, asid)
-                .await
-                .ok_or_else(not_retained)?;
-            if grouped {
-                hide_in_items(&mut snapshot.timeline, plumbing);
-                snapshot.timeline =
-                    super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
-            }
-            let omit_cursor = !snapshot.timeline.is_empty();
-            (
-                super::adapters::memory_mirror::history_window::HistoryWindow {
-                    snapshot,
-                    history_cursor: None,
-                    unchanged: false,
-                    omit_cursor,
-                },
-                grouped,
-            )
-        } else {
-            return Err(not_retained());
-        };
-    project_history_window(state, asid, window, already_filtered).await
+            None => return Err(not_retained()),
+        }
+    } else if cursor.is_none() {
+        let mut snapshot = state
+            .preview_cache
+            .load(&state.db, asid)
+            .await
+            .ok_or_else(not_retained)?;
+        if grouped {
+            hide_in_items(&mut snapshot.timeline, plumbing);
+            snapshot.timeline =
+                super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
+        }
+        let omit_cursor = !snapshot.timeline.is_empty();
+        (
+            super::adapters::memory_mirror::history_window::HistoryWindow {
+                snapshot,
+                history_cursor: None,
+                unchanged: false,
+                omit_cursor,
+            },
+            grouped,
+        )
+    } else {
+        return Err(not_retained());
+    };
+    prepare_active_history_window(state, asid, &mut window, already_filtered).await;
+    if cursor.is_none() && !window.unchanged {
+        super::bot_stitch::stitch_history_window(
+            state,
+            asid,
+            retained_manager.as_ref(),
+            &mut window,
+            limit,
+            grouped,
+            true,
+        )
+        .await;
+    }
+    finalize_history_window_json(window)
 }
 
-async fn project_history_window(
+async fn prepare_active_history_window(
     state: &AppState,
     asid: &str,
-    mut window: super::adapters::memory_mirror::history_window::HistoryWindow,
+    window: &mut super::adapters::memory_mirror::history_window::HistoryWindow,
     already_filtered: bool,
-) -> ApiResult<Json<Value>> {
+) {
     let snapshot = &mut window.snapshot;
     apply_session_parent_links(state, std::slice::from_mut(&mut snapshot.info)).await;
     let plumbing = for_session(state, asid).await;
@@ -1602,6 +1658,11 @@ async fn project_history_window(
     hide_in_inbox_with_plumbing(&mut snapshot.inbox, plumbing);
     message_images::attach_window(state, asid, snapshot).await;
     dedupe_redundant_tool_content(&mut snapshot.timeline);
+}
+
+fn finalize_history_window_json(
+    window: super::adapters::memory_mirror::history_window::HistoryWindow,
+) -> ApiResult<Json<Value>> {
     let mut data = json!(window);
     if window.omit_cursor {
         data.as_object_mut().unwrap().remove("history_cursor");
@@ -1636,6 +1697,12 @@ async fn socket_history_page_grouped(
             "A history cursor is required",
         )
     })?;
+    if super::bot_stitch::is_bot_prev_cursor(cursor) {
+        let page =
+            super::bot_stitch::history_page_for_bot_prev_cursor(state, asid, cursor, grouped)
+                .await?;
+        return Ok(Json(content_envelope(json!(page))));
+    }
     let manager = session_manager_or_err(state, asid).await?;
     let plumbing = for_session(state, asid).await;
     let mut page = manager
@@ -1645,6 +1712,13 @@ async fn socket_history_page_grouped(
         .map_err(agent_error)?;
     if !grouped {
         hide_in_items(&mut page.items, plumbing);
+    }
+    if page.items.is_empty() && page.exhausted {
+        if let Some(bridged) =
+            super::bot_stitch::bridge_exhausted_active_page(state, asid, grouped).await
+        {
+            return Ok(Json(content_envelope(json!(bridged))));
+        }
     }
     message_images::attach_to_items(state, asid, None, &mut page.items).await;
     dedupe_redundant_tool_content(&mut page.items);
@@ -1662,6 +1736,9 @@ async fn socket_timeline_group(
             "invalid_group_id",
             "Invalid timeline group identifier",
         ));
+    }
+    if let Some(stitched) = super::bot_stitch::maybe_timeline_group(state, asid, group_id).await {
+        return stitched;
     }
     let manager = session_manager_or_err(state, asid).await?;
     let plumbing = for_session(state, asid).await;
@@ -1690,7 +1767,7 @@ async fn socket_timeline_group(
 /// Drop `ToolCall.content` on the wire when it is an exact pure-text duplicate
 /// of `ToolCall.output`. Any content array carrying files, images, diffs, or
 /// non-text structured blocks is preserved verbatim.
-fn dedupe_redundant_tool_content(items: &mut [super::domain::TimelineItem]) {
+pub(super) fn dedupe_redundant_tool_content(items: &mut [super::domain::TimelineItem]) {
     for item in items {
         match &mut item.part {
             super::domain::AgentPart::Tool(call) => dedupe_single_tool_call(call),
@@ -2096,6 +2173,15 @@ async fn do_send_agent_prompt(
     } else {
         body.text.clone()
     };
+    let bot_injection =
+        crate::orchestration::bots::runtime::prepare_direct_bot_prompt(state, &manager, asid).await;
+    if bot_injection.is_some() {
+        state.tasks.mark_task_session(asid);
+    }
+    let text = match bot_injection.as_ref() {
+        Some(inj) if !inj.appendix.is_empty() => format!("{text}\n\n{}", inj.appendix),
+        _ => text,
+    };
     let text = if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
         let ready = if body.computer_ids.is_empty() {
             let info = manager
@@ -2160,6 +2246,9 @@ async fn do_send_agent_prompt(
             | super::ports::agent::AgentError::OpenRequired(_) => agent_error(e),
             _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
         })?;
+    if let Some(inj) = bot_injection {
+        crate::orchestration::bots::runtime::finish_direct_bot_prompt(state, inj).await;
+    }
 
     crate::orchestration::kernel::observe_lead_prompt(
         state,
@@ -2378,6 +2467,19 @@ async fn do_handoff_agent_session(
         handoff_context.as_deref(),
         comp_context.as_deref(),
     );
+    let bot_injection = crate::orchestration::bots::runtime::prepare_direct_bot_prompt(
+        state,
+        &target_manager,
+        &target_info.asid.0,
+    )
+    .await;
+    if bot_injection.is_some() {
+        state.tasks.mark_task_session(&target_info.asid.0);
+    }
+    let wire_text = match bot_injection.as_ref() {
+        Some(inj) if !inj.appendix.is_empty() => format!("{wire_text}\n\n{}", inj.appendix),
+        _ => wire_text,
+    };
     let wire_text = if discover_tools {
         crate::mcp::inject::brief_session(
             target_manager.agent().as_ref(),
@@ -2422,6 +2524,9 @@ async fn do_handoff_agent_session(
             | super::ports::agent::AgentError::OpenRequired(_) => agent_error(e),
             _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
         })?;
+    if let Some(inj) = bot_injection {
+        crate::orchestration::bots::runtime::finish_direct_bot_prompt(state, inj).await;
+    }
 
     let origin = super::domain::MessageOrigin {
         device_id: caller.device_id,
@@ -4108,7 +4213,7 @@ macro_rules! session_manager_or_err {
 /// retries. Only an id no route and no attached agent knows is 404, which
 /// the app takes as the session being gone, so a session id from before a
 /// restart is never handed to an agent that will not recognise it either.
-async fn session_manager_or_err(
+pub(super) async fn session_manager_or_err(
     state: &AppState,
     asid: &str,
 ) -> ApiResult<std::sync::Arc<super::manager::AgentManager>> {
@@ -4145,7 +4250,7 @@ async fn session_manager_or_err(
     }
 }
 
-fn agent_error(err: super::ports::agent::AgentError) -> (StatusCode, Json<Value>) {
+pub(super) fn agent_error(err: super::ports::agent::AgentError) -> (StatusCode, Json<Value>) {
     // A folder that is gone is not an agent fault, and answering 502 for it
     // told the user their agent had broken when their directory had simply
     // been deleted. It is a 404 that names the folder, and it carries the path
@@ -8725,10 +8830,18 @@ mod tests {
 
     impl PagedHeavyHistoryAgent {
         fn new(asid: &str, full_timeline: Vec<crate::agents::domain::TimelineItem>) -> Self {
+            Self::with_kind("opencode", asid, full_timeline)
+        }
+
+        fn with_kind(
+            kind: &'static str,
+            asid: &str,
+            full_timeline: Vec<crate::agents::domain::TimelineItem>,
+        ) -> Self {
             let total = full_timeline.len();
             let initial_start = total.saturating_sub(80);
             Self {
-                inner: FakeAgent::new("opencode").with_sessions(&[(asid, 1)]),
+                inner: FakeAgent::new(kind).with_sessions(&[(asid, 1)]),
                 full_timeline,
                 cursor: std::sync::Mutex::new(initial_start),
             }
@@ -9513,5 +9626,176 @@ mod tests {
         let after = state.tasks.task(&bot_id).await.unwrap().unwrap();
         assert_eq!(after.state, TaskState::Done);
         assert_eq!(after.reopen_count, 0);
+    }
+
+    #[tokio::test]
+    async fn bot_cross_agent_paged_history_bridges_active_and_prior_pageable_sessions_and_honors_if_seq(
+    ) {
+        use crate::agents::domain::{AgentPart, TimelineItem, TimelineRole};
+        use crate::orchestration::bots::store::{self as bot_store, Wrote};
+        use crate::orchestration::bots::NewBot;
+        use crate::orchestration::ReviewerSpec;
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        let make_messages = |prefix: &str, count: usize, base_ms: u64| -> Vec<TimelineItem> {
+            (0..count)
+                .map(|i| TimelineItem {
+                    id: format!("{prefix}-item-{i:03}"),
+                    message_id: format!("{prefix}-msg-{i:03}"),
+                    role: if i % 2 == 0 {
+                        TimelineRole::User
+                    } else {
+                        TimelineRole::Assistant
+                    },
+                    part: AgentPart::Text {
+                        text: format!("{prefix} message {i}"),
+                    },
+                    seq: (i + 1) as u64,
+                    updated_ms: base_ms + i as u64,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                })
+                .collect()
+        };
+
+        let pi_items = make_messages("pi", 90, 100);
+        let oc_items = make_messages("oc", 100, 500);
+
+        let state = state_with(vec![]).await;
+        let pi_mgr = Arc::new(crate::agents::manager::AgentManager::for_test(Arc::new(
+            PagedHeavyHistoryAgent::with_kind("pi", "pi-paged", pi_items),
+        )));
+        let oc_mgr = Arc::new(crate::agents::manager::AgentManager::for_test(Arc::new(
+            PagedHeavyHistoryAgent::with_kind("opencode", "oc-paged", oc_items),
+        )));
+        state.agent_runtime.attach_for_test(pi_mgr).await;
+        state.agent_runtime.attach_for_test(oc_mgr).await;
+        state
+            .agent_runtime
+            .record_session_route("pi-paged", "pi")
+            .await;
+        state
+            .agent_runtime
+            .record_session_route("oc-paged", "opencode")
+            .await;
+
+        let Wrote::Created(bot) = bot_store::create(
+            &state.db,
+            NewBot {
+                name: "PagedBot".into(),
+                role: String::new(),
+                spec: ReviewerSpec {
+                    agent: "opencode".into(),
+                    model: None,
+                    variant: None,
+                    machine: None,
+                },
+                fallback: Vec::new(),
+            },
+            "owner",
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Created");
+        };
+        bot_store::set_bot_home(&state.db, &bot.id, "pi", "pi-paged", "", 1)
+            .await
+            .unwrap();
+        bot_store::set_bot_home(&state.db, &bot.id, "opencode", "oc-paged", "", 1)
+            .await
+            .unwrap();
+
+        // Active `oc-paged` has 40 items > limit=25, so initial window serves active's newest 25 items.
+        let Json(win) = history_window_global(
+            State(state.clone()),
+            Path("oc-paged".into()),
+            Query(HistoryWindowQuery {
+                limit: Some(25),
+                grouped: true,
+                ..Default::default()
+            }),
+            device_headers(),
+        )
+        .await
+        .unwrap();
+        let win_rows = win["data"]["timeline"].as_array().unwrap();
+        assert_eq!(win_rows.len(), 25);
+        let mut cursor = win["data"]["history_cursor"].as_str().unwrap().to_owned();
+        assert!(
+            !cursor.starts_with("botprev:"),
+            "while active session still has older pages, cursor stays on active: {cursor}"
+        );
+
+        // `if_seq` unchanged check on the active cursor returns unchanged immediately.
+        let seq = win["data"]["seq"].as_u64().unwrap();
+        let Json(unchanged) = history_window_global(
+            State(state.clone()),
+            Path("oc-paged".into()),
+            Query(HistoryWindowQuery {
+                limit: Some(25),
+                cursor: Some(cursor.clone()),
+                if_seq: Some(seq),
+                grouped: true,
+                ..Default::default()
+            }),
+            device_headers(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unchanged["data"]["unchanged"], true);
+
+        // Page all the way up: must cross from `oc-paged` (100 items) -> divider (1) -> `pi-paged` (90 items) = 191 unique items!
+        let mut all_ids: HashSet<String> = win_rows
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect();
+        let mut saw_divider = false;
+        let mut saw_pi_item = false;
+        loop {
+            let Json(page) = history_page_global(
+                State(state.clone()),
+                Path("oc-paged".into()),
+                device_headers(),
+                Json(HistoryWindowQuery {
+                    cursor: Some(cursor.clone()),
+                    grouped: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let items = page["data"]["items"].as_array().unwrap();
+            if items.is_empty() {
+                assert_eq!(page["data"]["exhausted"], true);
+                break;
+            }
+            for item in items {
+                let id = item["id"].as_str().unwrap().to_owned();
+                if item["part"]["description"] == "Agent switched" {
+                    saw_divider = true;
+                }
+                if item["part"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("pi message "))
+                {
+                    saw_pi_item = true;
+                }
+                assert!(
+                    all_ids.insert(id),
+                    "duplicate item across active->prior page"
+                );
+            }
+            cursor = page["data"]["history_cursor"].as_str().unwrap().to_owned();
+        }
+        assert!(saw_divider, "expected Agent switched divider when bridging");
+        assert!(
+            saw_pi_item,
+            "expected pi-paged items after active exhausted"
+        );
+        assert_eq!(all_ids.len(), 191, "100 active + 1 divider + 90 prior");
     }
 }

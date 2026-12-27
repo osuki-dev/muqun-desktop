@@ -53,7 +53,8 @@ use crate::AppState;
 pub(crate) async fn for_session(state: &AppState, asid: &str) -> Plumbing {
     Plumbing {
         streaming: Streaming(state.tasks.is_busy(asid)),
-        task: state.tasks.is_task_session(asid).await,
+        task: state.tasks.is_task_session(asid).await
+            || crate::orchestration::bots::store::is_bot_session(&state.db, asid).await,
     }
 }
 
@@ -451,15 +452,28 @@ fn strip_trailing_orchestration_appendix(text: &str) -> Option<&str> {
     None
 }
 
+/// Strip a trailing `<handoff_context>…</handoff_context>` block appended by
+/// the Gateway for cross-agent Bot migration or `@Bot` dispatches so native
+/// echoes never leak internal context into the user's visible chat bubble.
+fn strip_trailing_handoff_context(text: &str) -> Option<&str> {
+    if !text.ends_with("</handoff_context>") {
+        return None;
+    }
+    let at = text.rfind("\n\n<handoff_context>")?;
+    Some(text[..at].trim_end())
+}
+
 /// `text` without the completion instruction it ends with, if it ends with
 /// one: a wording this gateway once sent, or the task sentence that goes
 /// at the end of the goal for an agent without a per-session instruction
 /// (`mcp::inject::with_task_sentence`), the fleet line and any injected
-/// orchestration appendix after it included.
+/// orchestration appendix or handoff context after it included.
 fn without_request_core(body: &str, stripped_discovery: bool) -> Option<String> {
     let mut trimmed = body.trim_end();
     let mut stripped_appendix = stripped_discovery;
-    while let Some(before) = strip_trailing_orchestration_appendix(trimmed) {
+    while let Some(before) = strip_trailing_orchestration_appendix(trimmed)
+        .or_else(|| strip_trailing_handoff_context(trimmed))
+    {
         trimmed = before;
         stripped_appendix = true;
     }
@@ -467,7 +481,13 @@ fn without_request_core(body: &str, stripped_discovery: bool) -> Option<String> 
         let (before, sentence) = trimmed.split_at(at);
         if (before.is_empty() || before.ends_with(char::is_whitespace)) && !sentence.contains('\n')
         {
-            return Some(before.trim_end().to_owned());
+            trimmed = before.trim_end();
+            while let Some(prev) = strip_trailing_orchestration_appendix(trimmed)
+                .or_else(|| strip_trailing_handoff_context(trimmed))
+            {
+                trimmed = prev;
+            }
+            return Some(trimmed.to_owned());
         }
     }
     let closes = [

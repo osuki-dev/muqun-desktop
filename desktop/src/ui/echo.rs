@@ -97,6 +97,9 @@ fn words(text: &str) -> &str {
         .split_once("\n\nAvailable agents in your pool:")
         .map_or(body, |(head, _)| head.trim());
     let body = body
+        .split_once("\n\nBot role — ")
+        .map_or(body, |(head, _)| head.trim());
+    let body = body
         .split_once("<handoff_context>")
         .map_or(body, |(head, _)| head.trim());
     if body.starts_with("Implement and verify the user goal carefully.") {
