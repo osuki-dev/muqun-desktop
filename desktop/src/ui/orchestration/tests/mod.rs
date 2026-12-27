@@ -951,6 +951,7 @@ fn coder_read(
         forms: vec![],
         inbox: vec![],
         seq,
+        earlier_exhausted: None,
     });
     if refresh {
         crate::model::inbox::Update::SnapshotRefresh(snapshot)

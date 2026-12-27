@@ -410,7 +410,7 @@ mod tests {
         use tower::ServiceExt;
 
         let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
-        let home = std::env::var("HOME").unwrap();
+        let home = dirs::home_dir().expect("home directory");
         let scratch = tempfile::Builder::new()
             .prefix("muqun-peer-img-")
             .tempdir_in(&home)

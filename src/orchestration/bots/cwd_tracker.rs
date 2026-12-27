@@ -52,7 +52,18 @@ const IGNORED_COMPONENTS: &[&str] = &[
 /// OS libraries that must never become a Bot's active workspace.
 const IGNORED_HOME_SUBDIRS: &[&str] = &[
     ".config", ".cache", ".local", ".ssh", ".npm", ".bun", ".cargo", ".rustup", ".mozilla",
-    "Library",
+    "Library", "AppData",
+];
+
+/// Top-level Windows drive directories that hold OS or installed program files
+/// and must never become a Bot's workspace.
+const IGNORED_WINDOWS_ROOT_DIRS: &[&str] = &[
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "$recycle.bin",
+    "system volume information",
 ];
 
 /// System and temporary root prefixes that must never become a Bot's workspace.
@@ -277,12 +288,86 @@ fn normalize_path_str(raw: &str) -> String {
             return canon.to_string_lossy().into_owned();
         }
     }
-    let stripped = trimmed.trim_end_matches('/');
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
     if stripped.is_empty() {
-        "/".to_owned()
+        trimmed
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "/".to_owned())
+    } else if stripped.len() == 2 && stripped.ends_with(':') {
+        format!("{stripped}\\")
     } else {
         stripped.to_owned()
     }
+}
+
+/// Whether `path` has no normal path segments (for example `/`, `C:\`, or `\\?\C:\`).
+fn is_filesystem_root(path: &Path) -> bool {
+    !path
+        .components()
+        .any(|comp| matches!(comp, Component::Normal(_)))
+}
+
+fn strip_verbatim(path: &Path) -> &Path {
+    if let Some(raw) = path.to_str() {
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return Path::new(stripped);
+        }
+    }
+    path
+}
+
+fn component_eq(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn path_starts_with_dir(path: &Path, dir: &Path) -> bool {
+    let path = strip_verbatim(path);
+    let dir = strip_verbatim(dir);
+    if !cfg!(windows) {
+        return path.starts_with(dir);
+    }
+    let mut p_comps = path.components();
+    for d_comp in dir.components() {
+        let Some(p_comp) = p_comps.next() else {
+            return false;
+        };
+        match (p_comp, d_comp) {
+            (Component::Normal(a), Component::Normal(b)) => {
+                if !a
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy())
+                {
+                    return false;
+                }
+            }
+            (Component::Prefix(a), Component::Prefix(b)) => {
+                if !a
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+                {
+                    return false;
+                }
+            }
+            (a, b) if a == b => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
 }
 
 fn same_dir(a: &str, b: &str) -> bool {
@@ -302,15 +387,18 @@ fn is_ignored_with_config(path: &Path, cfg: &FilterConfig) -> bool {
     if !path.is_absolute() {
         return true;
     }
-    // Reject filesystem root `/`.
-    if path == Path::new("/") || path.components().count() <= 1 {
+    // Reject filesystem root (`/` on Unix, `C:\` / `\\?\C:\` on Windows).
+    if is_filesystem_root(path) {
         return true;
     }
     // Reject skill, agent runtime, dependency, build artifact, and VCS dirs.
     for comp in path.components() {
         if let Component::Normal(seg) = comp {
             if let Some(name) = seg.to_str() {
-                if IGNORED_COMPONENTS.contains(&name) {
+                if IGNORED_COMPONENTS
+                    .iter()
+                    .any(|ignored| component_eq(name, ignored))
+                {
                     return true;
                 }
             }
@@ -318,21 +406,21 @@ fn is_ignored_with_config(path: &Path, cfg: &FilterConfig) -> bool {
     }
     // Reject Gateway's own config/state directories (including uploads & message-images).
     for ignored in &cfg.extra_ignored {
-        if path.starts_with(ignored) {
+        if path_starts_with_dir(path, ignored) {
             return true;
         }
     }
     // Reject home dotfile config/state/cache directories.
     if let Some(home) = cfg.home.as_deref() {
         for sub in IGNORED_HOME_SUBDIRS {
-            if path.starts_with(home.join(sub)) {
+            if path_starts_with_dir(path, &home.join(sub)) {
                 return true;
             }
         }
         if let Ok(canon_home) = std::fs::canonicalize(home) {
             if canon_home != home {
                 for sub in IGNORED_HOME_SUBDIRS {
-                    if path.starts_with(canon_home.join(sub)) {
+                    if path_starts_with_dir(path, &canon_home.join(sub)) {
                         return true;
                     }
                 }
@@ -342,8 +430,32 @@ fn is_ignored_with_config(path: &Path, cfg: &FilterConfig) -> bool {
     // Reject system and temp roots.
     if cfg.ignore_system_roots {
         for root in IGNORED_SYSTEM_ROOTS {
-            if path.starts_with(Path::new(root)) {
+            if path_starts_with_dir(path, Path::new(root)) {
                 return true;
+            }
+        }
+        let temp = std::env::temp_dir();
+        if path_starts_with_dir(path, &temp) {
+            return true;
+        }
+        if let Ok(canon_temp) = std::fs::canonicalize(&temp) {
+            if canon_temp != temp && path_starts_with_dir(path, &canon_temp) {
+                return true;
+            }
+        }
+        let mut comps = strip_verbatim(path).components();
+        if matches!(comps.next(), Some(Component::Prefix(_))) {
+            let first_normal = comps.find_map(|c| match c {
+                Component::Normal(seg) => seg.to_str(),
+                _ => None,
+            });
+            if let Some(top) = first_normal {
+                if IGNORED_WINDOWS_ROOT_DIRS
+                    .iter()
+                    .any(|dir| top.eq_ignore_ascii_case(dir))
+                {
+                    return true;
+                }
             }
         }
     }
@@ -411,11 +523,11 @@ fn infer_workspace_root_with_config(
         .as_deref()
         .map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
 
-    // Walk ancestors upward, stopping BEFORE `home` and `/`, looking for a Git
-    // repository or linked worktree (`.git` dir or `.git` file).
+    // Walk ancestors upward, stopping BEFORE `home` and filesystem root, looking
+    // for a Git repository or linked worktree (`.git` dir or `.git` file).
     let mut cursor: Option<&Path> = Some(canon_dir.as_path());
     while let Some(dir) = cursor {
-        if dir == Path::new("/") {
+        if is_filesystem_root(dir) {
             break;
         }
         if canon_home.as_deref() == Some(dir) {
@@ -458,9 +570,15 @@ fn infer_workspace_root_with_config(
             return Some(home.join(comps[0]).join(comps[1]));
         }
     }
-    // Non-home absolute path (for example `/Volumes/SSD/project`): accept only
-    // explicit directory targets with at least two path segments.
-    if kind == WorkspaceSignalKind::ExplicitDir && canon_dir.components().count() >= 3 {
+    // Non-home absolute path (for example `/Volumes/SSD/project` or `D:\Work\project`):
+    // accept only explicit directory targets with at least two normal path segments.
+    if kind == WorkspaceSignalKind::ExplicitDir
+        && canon_dir
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .count()
+            >= 2
+    {
         return Some(canon_dir);
     }
     None
@@ -474,8 +592,15 @@ fn expand_tilde_with_home(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
     if trimmed == "~" {
         return home.map(Path::to_path_buf);
     }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return home.map(|h| h.join(rest));
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return home.map(|h| {
+            rest.split(['/', '\\'])
+                .filter(|seg| !seg.is_empty())
+                .fold(h.to_path_buf(), |path, seg| path.join(seg))
+        });
     }
     Some(PathBuf::from(trimmed))
 }
@@ -557,7 +682,9 @@ fn trim_prompt_path_token(raw: &str) -> Option<&str> {
     let looks_like_project_path = s.starts_with("/home/")
         || s.starts_with("/Users/")
         || s.starts_with("/Volumes/")
-        || s.starts_with("~/");
+        || s.starts_with("~/")
+        || s.starts_with("~\\")
+        || is_windows_drive_path(s);
     looks_like_project_path.then_some(s)
 }
 
@@ -642,8 +769,19 @@ fn shell_split_tokens(command: &str) -> Vec<String> {
     while let Some(c) = chars.next() {
         if let Some(q) = quote {
             if c == '\\' && q == '"' {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
+                let next = chars.peek().copied();
+                let is_escape = if cfg!(windows) {
+                    matches!(next, Some('"'))
+                } else {
+                    matches!(next, Some('"' | '$' | '`' | '\n'))
+                        || (matches!(next, Some('\\')) && !cur.is_empty())
+                };
+                if is_escape {
+                    if let Some(escaped) = chars.next() {
+                        cur.push(escaped);
+                    }
+                } else {
+                    cur.push(c);
                 }
             } else if c == q {
                 quote = None;
@@ -654,7 +792,7 @@ fn shell_split_tokens(command: &str) -> Vec<String> {
         }
         match c {
             '\'' | '"' => quote = Some(c),
-            '\\' => {
+            '\\' if !cfg!(windows) => {
                 if let Some(next) = chars.next() {
                     cur.push(next);
                 }
@@ -1441,52 +1579,105 @@ mod tests {
 
     #[test]
     fn auxiliary_path_filter_rejects_skills_config_temp_and_root() {
-        let home = Path::new("/home/ryu");
-        assert!(is_ignored_auxiliary_path(Path::new("/"), Some(home)));
+        #[cfg(windows)]
+        let (fs_root, home) = (PathBuf::from(r"C:\"), PathBuf::from(r"C:\Users\ryu"));
+        #[cfg(not(windows))]
+        let (fs_root, home) = (PathBuf::from("/"), PathBuf::from("/home/ryu"));
+
+        assert!(is_ignored_auxiliary_path(&fs_root, Some(&home)));
         assert!(is_ignored_auxiliary_path(
-            Path::new("/home/ryu/.agents/skills/weekend-homework/SKILL.md"),
-            Some(home)
+            &home
+                .join(".agents")
+                .join("skills")
+                .join("weekend-homework")
+                .join("SKILL.md"),
+            Some(&home)
         ));
         assert!(is_ignored_auxiliary_path(
-            Path::new("/home/ryu/.claude/settings.json"),
-            Some(home)
+            &home.join(".claude").join("settings.json"),
+            Some(&home)
         ));
         assert!(is_ignored_auxiliary_path(
-            Path::new("/home/ryu/.config/muqun/config.toml"),
-            Some(home)
+            &home.join(".config").join("muqun").join("config.toml"),
+            Some(&home)
         ));
         assert!(is_ignored_auxiliary_path(
-            Path::new("/home/ryu/.cache/muqun-wt/src/lib.rs"),
-            Some(home)
+            &home
+                .join(".cache")
+                .join("muqun-wt")
+                .join("src")
+                .join("lib.rs"),
+            Some(&home)
         ));
         assert!(is_ignored_auxiliary_path(
-            Path::new("/home/ryu/.local/share/muqun/uploads/img.png"),
-            Some(home)
+            &home
+                .join(".local")
+                .join("share")
+                .join("muqun")
+                .join("uploads")
+                .join("img.png"),
+            Some(&home)
         ));
         assert!(is_ignored_auxiliary_path(
-            Path::new("/home/ryu/Work/app/node_modules/pkg/index.js"),
-            Some(home)
+            &home
+                .join("Work")
+                .join("app")
+                .join("node_modules")
+                .join("pkg")
+                .join("index.js"),
+            Some(&home)
         ));
         assert!(is_ignored_auxiliary_path(
-            Path::new("/home/ryu/Work/app/target/debug/bin"),
-            Some(home)
+            &home
+                .join("Work")
+                .join("app")
+                .join("target")
+                .join("debug")
+                .join("bin"),
+            Some(&home)
         ));
         assert!(is_ignored_auxiliary_path(
-            Path::new("/tmp/scratch/foo.rs"),
-            Some(home)
+            &std::env::temp_dir().join("scratch").join("foo.rs"),
+            Some(&home)
         ));
-        assert!(is_ignored_auxiliary_path(
-            Path::new("/var/tmp/foo"),
-            Some(home)
-        ));
-        assert!(is_ignored_auxiliary_path(
-            Path::new("/etc/hosts"),
-            Some(home)
-        ));
+        #[cfg(windows)]
+        {
+            assert!(is_ignored_auxiliary_path(
+                &home.join("AppData").join("Local").join("Temp").join("foo"),
+                Some(&home)
+            ));
+            assert!(is_ignored_auxiliary_path(
+                Path::new(r"C:\Windows\System32\drivers\etc\hosts"),
+                Some(&home)
+            ));
+            assert!(is_ignored_auxiliary_path(
+                Path::new(r"C:\Program Files\Git\bin\git.exe"),
+                Some(&home)
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(is_ignored_auxiliary_path(
+                Path::new("/tmp/scratch/foo.rs"),
+                Some(&home)
+            ));
+            assert!(is_ignored_auxiliary_path(
+                Path::new("/var/tmp/foo"),
+                Some(&home)
+            ));
+            assert!(is_ignored_auxiliary_path(
+                Path::new("/etc/hosts"),
+                Some(&home)
+            ));
+        }
         // Real project path is NOT ignored.
         assert!(!is_ignored_auxiliary_path(
-            Path::new("/home/ryu/Work/weekend-plan/src/index.ts"),
-            Some(home)
+            &home
+                .join("Work")
+                .join("weekend-plan")
+                .join("src")
+                .join("index.ts"),
+            Some(&home)
         ));
     }
 

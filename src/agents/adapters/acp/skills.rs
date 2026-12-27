@@ -72,6 +72,13 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Plugins read from `installed_plugins.json`.
 const MAX_PLUGINS: usize = 256;
 
+/// Join a `/`-separated relative path using the host's native path separator.
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|part| !part.is_empty())
+        .fold(base.to_path_buf(), |path, part| path.join(part))
+}
+
 /// Every skill `layout` finds for a session in `cwd`, mapped from the name
 /// the agent lists (`name`, `plugin:name`) to its `SKILL.md` manifest path.
 /// Blocking filesystem work: call it off the async runtime.
@@ -87,7 +94,7 @@ pub(crate) fn skill_names(
     let mut names = HashMap::new();
     for base in &bases {
         for container in layout.containers {
-            collect(&base.join(container), "", &mut budget, &mut names);
+            collect(&join_rel(base, container), "", &mut budget, &mut names);
         }
     }
     if !layout.claude_config {
@@ -101,7 +108,8 @@ pub(crate) fn skill_names(
         },
     };
     collect(&config.join("skills"), "", &mut budget, &mut names);
-    for (plugin, install) in installed_plugins(&config.join("plugins/installed_plugins.json")) {
+    for (plugin, install) in installed_plugins(&join_rel(&config, "plugins/installed_plugins.json"))
+    {
         collect(
             &install.join("skills"),
             &format!("{plugin}:"),
@@ -113,7 +121,7 @@ pub(crate) fn skill_names(
     // directory elsewhere declares under its name.
     for dir in bases
         .iter()
-        .map(|base| base.join(".claude/commands"))
+        .map(|base| join_rel(base, ".claude/commands"))
         .chain([config.join("commands")])
     {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -239,7 +247,7 @@ mod tests {
 
     fn skill(root: &Path, dir: &str, name: &str, front: &str) {
         write(
-            &root.join(dir).join(name).join("SKILL.md"),
+            &join_rel(root, dir).join(name).join("SKILL.md"),
             &format!("---\n{front}description: d\n---\nbody\n"),
         );
     }
@@ -258,7 +266,7 @@ mod tests {
             std::env::temp_dir().join(format!("muqun-acp-skills-{}", uuid::Uuid::new_v4())),
         );
         let home = temp.0.join("home");
-        let repo = home.join("src/repo");
+        let repo = join_rel(&home, "src/repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         // User skills: one named by its directory, one by its front matter.
         skill(&home, ".claude/skills", "alpha", "");
@@ -266,7 +274,7 @@ mod tests {
         // A skill whose name a prompt command also carries: the command wins.
         skill(&home, ".claude/skills", "gamma", "");
         write(
-            &home.join(".claude/commands/gamma.md"),
+            &join_rel(&home, ".claude/commands/gamma.md"),
             "---\ndescription: x\n---\n",
         );
         // Cross-agent and other agents' directories.
@@ -274,10 +282,10 @@ mod tests {
         skill(&home, ".cursor/skills", "cur", "");
         skill(&home, ".qoder/skills", "qod", "");
         // An installed plugin, found through the manifest, not by probing.
-        let install = home.join(".claude/plugins/cache/mp/power/1.0.0");
+        let install = join_rel(&home, ".claude/plugins/cache/mp/power/1.0.0");
         skill(&install, "skills", "brainstorm", "");
         write(
-            &home.join(".claude/plugins/installed_plugins.json"),
+            &join_rel(&home, ".claude/plugins/installed_plugins.json"),
             &serde_json::json!({"version": 2, "plugins": {
                 "power@mp": [{"installPath": install, "scope": "user"}]
             }})
@@ -288,8 +296,8 @@ mod tests {
         skill(&repo, ".agents/skills", "proj-shared", "");
         // Not skills: a directory without a manifest, a manifest that is not
         // a file, and a directory the scan never looks in.
-        std::fs::create_dir_all(home.join(".claude/skills/empty")).unwrap();
-        std::fs::create_dir_all(home.join(".claude/skills/odd/SKILL.md")).unwrap();
+        std::fs::create_dir_all(join_rel(&home, ".claude/skills/empty")).unwrap();
+        std::fs::create_dir_all(join_rel(&home, ".claude/skills/odd/SKILL.md")).unwrap();
         skill(&home, "elsewhere", "hidden", "");
         let cwd = repo.join("deep");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -371,7 +379,10 @@ mod tests {
         assert_eq!(
             skills[0].location.as_deref(),
             Some(
-                home.join(".claude/skills/alpha/SKILL.md")
+                home.join(".claude")
+                    .join("skills")
+                    .join("alpha")
+                    .join("SKILL.md")
                     .to_string_lossy()
                     .as_ref()
             )

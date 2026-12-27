@@ -298,6 +298,7 @@ impl SessionService {
             forms: Vec::new(),
             inbox: Vec::new(),
             seq: 0,
+            earlier_exhausted: None,
         })
     }
 
@@ -431,6 +432,7 @@ impl SessionService {
                 forms: Vec::new(),
                 inbox: Vec::new(),
                 seq: 1,
+                earlier_exhausted: None,
             })
         }
     }
@@ -486,6 +488,7 @@ impl SessionService {
             forms,
             inbox,
             seq: 0,
+            earlier_exhausted: None,
         };
         memory
             .refresh_prepared_history(snapshot, (expected, incarnation), prepared.commit)
@@ -758,6 +761,9 @@ impl SessionService {
                     Err(_) => break,
                 }
             }
+        }
+        if upstream_exhausted {
+            memory.mark_history_exhausted(asid).await;
         }
         let mut window = memory
             .history_window_grouped(asid, cursor, limit, if_seq, upstream_exhausted, plumbing)

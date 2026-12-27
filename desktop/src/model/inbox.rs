@@ -982,6 +982,7 @@ mod tests {
             forms: vec![],
             inbox: vec![],
             seq: 10,
+            earlier_exhausted: None,
         };
         inbox.push(Update::Snapshot(Box::new(snapshot)));
         inbox.push(upsert("s", 9, vec![item("a", "old")]));

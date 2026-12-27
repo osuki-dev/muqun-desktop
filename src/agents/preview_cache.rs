@@ -151,6 +151,7 @@ fn encode_bounded_preview(
         forms: Vec::new(),
         inbox: Vec::new(),
         seq: 0,
+        earlier_exhausted: None,
     };
     while !preview.timeline.is_empty() {
         let json = serde_json::to_string(&preview).ok()?;
@@ -199,6 +200,7 @@ mod tests {
             forms: Vec::new(),
             inbox: Vec::new(),
             seq: 42,
+            earlier_exhausted: None,
         }
     }
 

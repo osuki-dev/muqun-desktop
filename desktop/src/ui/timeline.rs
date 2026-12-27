@@ -949,7 +949,7 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
                 ),
         );
     };
-    if tl.items.is_empty() && tl.earlier_exhausted && s.echoes_of(asid).is_empty() {
+    if tl.items.is_empty() && !tl.loading_earlier && s.echoes_of(asid).is_empty() {
         return empty(s, k, &key);
     }
     let count = row_count(s, asid);
@@ -1329,7 +1329,8 @@ impl UiState {
 /// Row 0: the start of the conversation, or older history arriving.
 fn top_row(cx: &Tcx) -> El {
     let tl = cx.tl();
-    let exhausted = tl.is_none_or(|t| t.earlier_exhausted);
+    let exhausted =
+        tl.is_none_or(|t| t.earlier_exhausted || (t.items.is_empty() && !t.loading_earlier));
     if exhausted {
         return col().key("tl-top").h(8.0);
     }
@@ -2329,6 +2330,7 @@ mod tests {
                     forms: vec![],
                     inbox: vec![],
                     seq: 1,
+                    earlier_exhausted: None,
                 },
             ))
         };
@@ -2399,6 +2401,7 @@ mod tests {
                 forms: vec![],
                 inbox: vec![],
                 seq: 1,
+                earlier_exhausted: None,
             },
         ))]);
 
@@ -2486,6 +2489,7 @@ mod tests {
                 forms: vec![],
                 inbox: vec![],
                 seq: 1,
+                earlier_exhausted: None,
             },
         ))]);
 
@@ -2638,6 +2642,7 @@ mod tests {
                 forms: vec![],
                 inbox: vec![],
                 seq: 2,
+                earlier_exhausted: None,
             },
         ))]);
 
@@ -2765,5 +2770,179 @@ mod tests {
         assert!(tl.sent_image_paths_for(&tl.items[2]).is_none());
         assert!(tl.items[3].attachments.is_none());
         assert!(tl.sent_image_paths_for(&tl.items[3]).is_none());
+    }
+
+    #[test]
+    fn empty_and_exhausted_sessions_render_empty_state_without_load_earlier_button() {
+        use crate::model::inbox::Update;
+        use muqun_gateway::agents::{AgentDomainEvent, AgentSessionId, AgentSessionInfo};
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.splash = None;
+        s.mode = crate::ui::Mode::Session;
+        let info: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-new-empty",
+            "agent_id": "opencode",
+            "title": "Work",
+            "status": "idle",
+            "updated_ms": 1000u64,
+        }))
+        .unwrap();
+        s.sessions = vec![info.clone()];
+        s.open_session("s-new-empty");
+        s.apply_updates(vec![Update::Snapshot(Box::new(
+            muqun_gateway::agents::ports::AgentSessionSnapshot {
+                info: info.clone(),
+                timeline: vec![],
+                permissions: vec![],
+                forms: vec![],
+                inbox: vec![],
+                seq: 1,
+                earlier_exhausted: Some(true),
+            },
+        ))]);
+
+        assert!(
+            s.timelines["s-new-empty"].earlier_exhausted,
+            "null history_cursor must mark an empty session as earlier_exhausted"
+        );
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1000.0, 800.0), Env::new(false, 1.0));
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        let nodes = rt.elements();
+        assert!(
+            !nodes
+                .iter()
+                .any(|e| e.key.as_deref() == Some("load-earlier")),
+            "empty session must never render Load earlier messages"
+        );
+        assert!(
+            !nodes
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Load earlier messages")),
+            "empty session must render the clean empty state, not Load earlier messages"
+        );
+
+        // Sending a first message into that newly created session keeps earlier_exhausted == true.
+        rt.state
+            .apply_updates(vec![Update::event(AgentDomainEvent::TimelineUpsert {
+                asid: AgentSessionId("s-new-empty".into()),
+                items: vec![text_item("m-1")],
+                groups: Vec::new(),
+                seq: 2,
+            })]);
+        rt.invalidate();
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        let after_send = rt.elements();
+        assert!(rt.state.timelines["s-new-empty"].earlier_exhausted);
+        assert!(
+            !after_send
+                .iter()
+                .any(|e| e.key.as_deref() == Some("load-earlier")),
+            "short newly created session must not show Load earlier messages after sending a prompt"
+        );
+
+        // Belt-and-suspenders: even if a legacy snapshot leaves earlier_exhausted == None on an
+        // empty timeline, neither session_view nor top_row draws Load earlier messages.
+        let (tx2, _rx2) = crate::model::commands::channel();
+        let mut s2 = UiState::new(tx2);
+        s2.splash = None;
+        s2.mode = crate::ui::Mode::Session;
+        let info2: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-legacy-empty",
+            "agent_id": "opencode",
+            "title": "Legacy",
+            "status": "idle",
+            "updated_ms": 1000u64,
+        }))
+        .unwrap();
+        s2.sessions = vec![info2.clone()];
+        s2.open_session("s-legacy-empty");
+        s2.apply_updates(vec![Update::Snapshot(Box::new(
+            muqun_gateway::agents::ports::AgentSessionSnapshot {
+                info: info2,
+                timeline: vec![],
+                permissions: vec![],
+                forms: vec![],
+                inbox: vec![],
+                seq: 1,
+                earlier_exhausted: None,
+            },
+        ))]);
+        let mut rt2 = Runtime::new(s2, crate::ui::view, (1000.0, 800.0), Env::new(false, 1.0));
+        rt2.settle_all();
+        rt2.frame(1.0 / 60.0);
+        assert!(
+            !rt2.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("load-earlier")),
+            "empty session without exhaustion metadata must still hide Load earlier messages"
+        );
+
+        // A session with older history (earlier_exhausted == Some(false)) DOES offer/trigger
+        // earlier loading: with throttled auto-paging it renders the "Load earlier messages"
+        // button, and when unthrottled it dispatches Command::LoadEarlier.
+        let (tx3, mut rx3) = crate::model::commands::channel();
+        let mut s3 = UiState::new(tx3);
+        s3.splash = None;
+        s3.mode = crate::ui::Mode::Session;
+        let info3: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-paged",
+            "agent_id": "opencode",
+            "title": "Paged",
+            "status": "idle",
+            "updated_ms": 1000u64,
+        }))
+        .unwrap();
+        s3.sessions = vec![info3.clone()];
+        s3.open_session("s-paged");
+        while rx3.try_recv().is_ok() {}
+        s3.apply_updates(vec![Update::Snapshot(Box::new(
+            muqun_gateway::agents::ports::AgentSessionSnapshot {
+                info: info3,
+                timeline: (0..10).map(|i| text_item(&format!("m-{i}"))).collect(),
+                permissions: vec![],
+                forms: vec![],
+                inbox: vec![],
+                seq: 1,
+                earlier_exhausted: Some(false),
+            },
+        ))]);
+        assert!(!s3.timelines["s-paged"].earlier_exhausted);
+        // With paged_at throttle active, top_row stays idle and renders the manual button.
+        s3.timelines.get_mut("s-paged").unwrap().paged_at = Some(std::time::Instant::now());
+        let mut rt3 = Runtime::new(s3, crate::ui::view, (1000.0, 2000.0), Env::new(false, 1.0));
+        rt3.settle_all();
+        rt3.frame(1.0 / 60.0);
+        let load_btn = rt3
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("load-earlier"))
+            .expect(
+                "session with older history outside the window must offer Load earlier messages",
+            );
+        // Pressing the Load earlier button sets loading_earlier and dispatches Command::LoadEarlier.
+        let cx = load_btn.rect[0] + load_btn.rect[2] / 2.0;
+        let cy = load_btn.rect[1] + load_btn.rect[3] / 2.0;
+        rt3.pointer_move(cx, cy);
+        rt3.pointer_down(cx, cy);
+        rt3.frame(1.0 / 60.0);
+        rt3.pointer_up(cx, cy);
+        rt3.frame(1.0 / 60.0);
+        assert!(rt3.state.timelines["s-paged"].loading_earlier);
+        let mut requested_earlier = false;
+        while let Ok(cmd) = rx3.try_recv() {
+            if matches!(cmd, Command::LoadEarlier(ref id) if id.0 == "s-paged") {
+                requested_earlier = true;
+            }
+        }
+        assert!(
+            requested_earlier,
+            "pressing Load earlier messages must dispatch Command::LoadEarlier"
+        );
     }
 }

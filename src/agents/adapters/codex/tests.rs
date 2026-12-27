@@ -1962,9 +1962,11 @@ async fn codex_move_session_updates_directory_and_sends_cwd_on_next_turn_start()
         driver.move_session(&id, "relative/dir").await,
         Err(AgentError::InvalidRequest(_))
     ));
+    let missing_target =
+        std::env::temp_dir().join(format!("nonexistent-muqun-codex-{}", uuid::Uuid::new_v4()));
     assert!(matches!(
         driver
-            .move_session(&id, "/nonexistent/muqun-codex-move-target")
+            .move_session(&id, &missing_target.to_string_lossy())
             .await,
         Err(AgentError::WorkspaceMissing(_))
     ));

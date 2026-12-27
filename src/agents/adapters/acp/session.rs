@@ -1790,6 +1790,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             forms: Vec::new(),
             inbox: Vec::new(),
             seq: 0,
+            earlier_exhausted: None,
         })
     }
 
@@ -3237,6 +3238,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             forms: Vec::new(),
             inbox: self.queue().items(id),
             seq: 0,
+            earlier_exhausted: None,
         };
         if self
             .mirror
@@ -3953,6 +3955,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             forms: Vec::new(),
             inbox: self.queue().items(&id),
             seq: 0,
+            earlier_exhausted: None,
         };
         // No other generation of this session runs while it loads, so what
         // was written meanwhile (an App refresh or cold read of the parked

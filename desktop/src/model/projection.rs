@@ -7190,6 +7190,7 @@ mod tests {
                     forms: Vec::new(),
                     inbox: Vec::new(),
                     seq: 1,
+                    earlier_exhausted: None,
                 }
             } else {
                 st.snapshots[idx.min(st.snapshots.len() - 1)].clone()
@@ -7812,6 +7813,7 @@ mod tests {
             forms: Vec::new(),
             inbox: Vec::new(),
             seq: 1,
+            earlier_exhausted: None,
         };
         let snap2 = AgentSessionSnapshot {
             info: fake_session_info("ephem-commit-1", "codex", AgentSessionStatus::Idle),
@@ -7834,6 +7836,7 @@ mod tests {
             forms: Vec::new(),
             inbox: Vec::new(),
             seq: 2,
+            earlier_exhausted: None,
         };
         let fake = FakeCommitHub::new(FakeCommitHubState {
             created: Vec::new(),
@@ -8050,6 +8053,7 @@ mod tests {
                 forms: Vec::new(),
                 inbox: Vec::new(),
                 seq: 1,
+                earlier_exhausted: None,
             }],
             commit_result: Ok("unused".into()),
             push_result: Ok("unused".into()),
@@ -8123,6 +8127,7 @@ mod tests {
                 forms: Vec::new(),
                 inbox: Vec::new(),
                 seq: 1,
+                earlier_exhausted: None,
             }],
             commit_result: Err("pre-commit hook rejected".into()),
             push_result: Ok("unused".into()),
@@ -8551,6 +8556,7 @@ mod tests {
             forms: Vec::new(),
             inbox: Vec::new(),
             seq: 1,
+            earlier_exhausted: None,
         };
 
         let local_fake = FakeCommitHub::new(FakeCommitHubState {

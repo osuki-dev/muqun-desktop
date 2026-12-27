@@ -7809,10 +7809,26 @@ impl UiState {
             self.track_shared_draft(&computer, &asid);
         }
         self.remember_timeline_lineage(&asid, &snapshot.timeline);
+        let agent_supports_earlier = self
+            .agents_for_computer(&computer)
+            .iter()
+            .find(|agent| agent.id == snapshot.info.agent_id)
+            .and_then(|agent| {
+                agent
+                    .features
+                    .extra
+                    .get("timelineEarlier")
+                    .and_then(serde_json::Value::as_bool)
+            });
         let count = snapshot.timeline.len();
         let flat = self.cfg.general.flat_tool_calls;
         let tl = self.timelines.entry(asid.clone()).or_default();
         tl.flat = flat;
+        if agent_supports_earlier == Some(false) || snapshot.earlier_exhausted == Some(true) {
+            tl.earlier_exhausted = true;
+        } else if first_read && snapshot.earlier_exhausted == Some(false) {
+            tl.earlier_exhausted = false;
+        }
         // The read after a Shepherd start races the rows streaming in: a row
         // (or a row's update) newer than the read that already arrived is
         // kept, not wiped. Put back by id, it replaces the read's older
@@ -9996,6 +10012,7 @@ mod tests {
                 forms: vec![],
                 inbox: vec![],
                 seq: 1,
+                earlier_exhausted: None,
             }))
         };
         s.apply_updates(vec![

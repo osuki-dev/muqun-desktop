@@ -1335,13 +1335,19 @@ async fn reads(state: &AppState, token: &str, task: &TaskId) -> bool {
     }
 }
 
+/// Platform-native existing absolute temp directory for `cwd` arguments.
+fn test_cwd() -> String {
+    std::env::temp_dir().to_string_lossy().into_owned()
+}
+
 /// What a Lead delegates through `token`.
 async fn delegate(state: &AppState, token: &str) -> TaskId {
+    let cwd = test_cwd();
     let (_, error, body) = call(
         state,
         token,
         "tasks.delegate",
-        json!({ "goal": "write the parser", "agent_id": AGENT, "cwd": "/tmp" }),
+        json!({ "goal": "write the parser", "agent_id": AGENT, "cwd": cwd }),
     )
     .await;
     assert_eq!(error, None, "{body}");
@@ -1366,16 +1372,21 @@ async fn a_session_seated_as_lead_keeps_what_it_delegated_before() {
     let lead = run_task(&state, "person-asid", TaskState::Working, 0).await;
     // The start records the Lead task on its run.
     let lead_id = lead.0.clone();
+    let req_json = json!({
+        "client_ref": "c",
+        "goal": "g",
+        "cwd": test_cwd(),
+        "coordinator": "claude",
+        "model": null,
+        "variant": null,
+    })
+    .to_string();
     state
         .db
         .call(move |c| {
             c.execute(
                 "UPDATE orchestration_runs SET task_id = ?1, request = ?3 WHERE id = ?2",
-                rusqlite::params![
-                    lead_id,
-                    RUN,
-                    r#"{"client_ref":"c","goal":"g","cwd":"/tmp","coordinator":"claude","model":null,"variant":null}"#
-                ],
+                rusqlite::params![lead_id, RUN, req_json],
             )?;
             Ok(())
         })
@@ -1727,16 +1738,21 @@ async fn interrupted_live_lead_heals_after_restart_when_damaged_by_older_gateway
     let state = with_agent().await;
     let lead = run_task(&state, "damaged-lead-asid", TaskState::Cancelled, 1).await;
     let lead_id = lead.0.clone();
+    let req_json = json!({
+        "client_ref": "c",
+        "goal": "g",
+        "cwd": test_cwd(),
+        "coordinator": "claude",
+        "model": null,
+        "variant": null,
+    })
+    .to_string();
     state
         .db
         .call(move |c| {
             c.execute(
                 "UPDATE orchestration_runs SET task_id = ?1, request = ?3 WHERE id = ?2",
-                rusqlite::params![
-                    lead_id,
-                    RUN,
-                    r#"{"client_ref":"c","goal":"g","cwd":"/tmp","coordinator":"claude","model":null,"variant":null}"#
-                ],
+                rusqlite::params![lead_id, RUN, req_json],
             )?;
             Ok(())
         })
@@ -1910,16 +1926,21 @@ async fn live_lead_quota_attempt_with_failed_failover_heals_on_mcp_call() {
     let state = with_agent().await;
     let lead = run_task(&state, "quota-lead-asid", TaskState::Working, 0).await;
     let lead_id = lead.0.clone();
+    let req_json = json!({
+        "client_ref": "c",
+        "goal": "g",
+        "cwd": test_cwd(),
+        "coordinator": "claude",
+        "model": null,
+        "variant": null,
+    })
+    .to_string();
     state
         .db
         .call(move |c| {
             c.execute(
                 "UPDATE orchestration_runs SET task_id = ?1, request = ?3 WHERE id = ?2",
-                rusqlite::params![
-                    lead_id,
-                    RUN,
-                    r#"{"client_ref":"c","goal":"g","cwd":"/tmp","coordinator":"claude","model":null,"variant":null}"#
-                ],
+                rusqlite::params![lead_id, RUN, req_json],
             )?;
             Ok(())
         })
@@ -1976,18 +1997,27 @@ async fn same_lead_asid_cross_run_reads_sends_waits_cancels_and_surfaces_prior_r
         .agent_runtime
         .attach_for_test(crate::test_support::FakeAgent::new("codex").manager())
         .await;
+    let cwd = test_cwd();
     // Lead A starts Run 1 and delegates two Bot tasks (`bot_done` on claude, `bot_cancel` on codex).
     let lead1 = run_task_in(&state, RUN_ONE, "lead-a-asid", TaskState::Working, 0).await;
     let lead1_id = lead1.0.clone();
+    let req1 = json!({
+        "client_ref": "c1",
+        "goal": "g1",
+        "cwd": cwd,
+        "coordinator": "opencode",
+        "asid": "lead-a-asid",
+    })
+    .to_string();
     state
         .db
         .call(move |c| {
             c.execute(
                 "UPDATE orchestration_runs SET task_id = ?1, \
-                 request = '{\"client_ref\":\"c1\",\"goal\":\"g1\",\"cwd\":\"/tmp\",\"coordinator\":\"opencode\",\"asid\":\"lead-a-asid\"}', \
+                 request = ?3, \
                  state_json = json_set(COALESCE(state_json, '{}'), '$.coder_asid', 'lead-a-asid') \
                  WHERE id = ?2",
-                rusqlite::params![lead1_id, RUN_ONE],
+                rusqlite::params![lead1_id, RUN_ONE, req1],
             )?;
             Ok(())
         })
@@ -2034,15 +2064,23 @@ async fn same_lead_asid_cross_run_reads_sends_waits_cancels_and_surfaces_prior_r
     set_phase(&state, RUN_ONE, "approved").await;
     let lead2 = run_task_in(&state, RUN_TWO, "lead-a-asid", TaskState::Working, 0).await;
     let lead2_id = lead2.0.clone();
+    let req2 = json!({
+        "client_ref": "c2",
+        "goal": "progress?",
+        "cwd": cwd,
+        "coordinator": "opencode",
+        "asid": "lead-a-asid",
+    })
+    .to_string();
     state
         .db
         .call(move |c| {
             c.execute(
                 "UPDATE orchestration_runs SET task_id = ?1, \
-                 request = '{\"client_ref\":\"c2\",\"goal\":\"progress?\",\"cwd\":\"/tmp\",\"coordinator\":\"opencode\",\"asid\":\"lead-a-asid\"}', \
+                 request = ?3, \
                  state_json = json_set(COALESCE(state_json, '{}'), '$.coder_asid', 'lead-a-asid') \
                  WHERE id = ?2",
-                rusqlite::params![lead2_id, RUN_TWO],
+                rusqlite::params![lead2_id, RUN_TWO, req2],
             )?;
             Ok(())
         })
@@ -2053,15 +2091,23 @@ async fn same_lead_asid_cross_run_reads_sends_waits_cancels_and_surfaces_prior_r
     // A completely DIFFERENT Lead session (`lead-b-asid`) in Run 3.
     let lead_other = run_task_in(&state, RUN_OTHER, "lead-b-asid", TaskState::Working, 0).await;
     let lead_other_id = lead_other.0.clone();
+    let req3 = json!({
+        "client_ref": "c3",
+        "goal": "other",
+        "cwd": cwd,
+        "coordinator": "opencode",
+        "asid": "lead-b-asid",
+    })
+    .to_string();
     state
         .db
         .call(move |c| {
             c.execute(
                 "UPDATE orchestration_runs SET task_id = ?1, \
-                 request = '{\"client_ref\":\"c3\",\"goal\":\"other\",\"cwd\":\"/tmp\",\"coordinator\":\"opencode\",\"asid\":\"lead-b-asid\"}', \
+                 request = ?3, \
                  state_json = json_set(COALESCE(state_json, '{}'), '$.coder_asid', 'lead-b-asid') \
                  WHERE id = ?2",
-                rusqlite::params![lead_other_id, RUN_OTHER],
+                rusqlite::params![lead_other_id, RUN_OTHER, req3],
             )?;
             Ok(())
         })

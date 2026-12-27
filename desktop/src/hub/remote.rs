@@ -667,6 +667,13 @@ impl RemoteHub {
             .await?;
         // Taken, not cloned: a long session's window is tens of megabytes.
         let data = json.get_mut("data").map(Value::take).unwrap_or(Value::Null);
+        let is_retained = pairs.iter().any(|(k, v)| *k == "retained" && *v == "true");
+        let earlier_exhausted = match data.get("history_cursor") {
+            Some(Value::Null) => Some(true),
+            Some(Value::String(_)) => Some(false),
+            None if !is_retained => Some(true),
+            _ => None,
+        };
         {
             let mut cursors = self.cursors.lock().unwrap();
             match data.get("history_cursor").and_then(Value::as_str) {
@@ -675,6 +682,9 @@ impl RemoteHub {
             };
         }
         let mut snapshot: AgentSessionSnapshot = decode(data)?;
+        if snapshot.earlier_exhausted.is_none() {
+            snapshot.earlier_exhausted = earlier_exhausted;
+        }
         if self.targets_local_machine() {
             enrich_local_media(&mut snapshot);
         }
@@ -6930,6 +6940,136 @@ mod tests {
         assert_eq!(raw_group.len(), 2);
         assert_eq!(raw_group[0].id, "t1");
         assert_eq!(raw_group[1].id, "t2");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_window_maps_history_cursor_presence_to_earlier_exhausted() {
+        let base_info = |asid: &str| {
+            json!({
+                "asid": asid,
+                "agent_id": "opencode",
+                "title": "Session",
+                "status": "idle",
+                "updated_ms": 1
+            })
+        };
+        let (url, server) = spawn_http_mock(move |method, path, _body| {
+            let info_empty = base_info("s-empty");
+            let info_paged = base_info("s-paged");
+            let info_cold = base_info("s-cold");
+            let info_legacy = base_info("s-legacy");
+            async move {
+                match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/meta") => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "gatewayVersion": "0.14.2",
+                            "capabilities": ["agent_timeline_groups_v1"]
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/api/agent-sessions/s-empty/timeline/window?grouped=1") => (
+                        200,
+                        json!({
+                            "data": {
+                                "info": info_empty,
+                                "timeline": [],
+                                "permissions": [],
+                                "forms": [],
+                                "inbox": [],
+                                "seq": 1,
+                                "history_cursor": null
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/api/agent-sessions/s-paged/timeline/window?grouped=1") => (
+                        200,
+                        json!({
+                            "data": {
+                                "info": info_paged,
+                                "timeline": [],
+                                "permissions": [],
+                                "forms": [],
+                                "inbox": [],
+                                "seq": 1,
+                                "history_cursor": "cur-older"
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    (
+                        "GET",
+                        "/api/agent-sessions/s-cold/timeline/window?retained=true&grouped=1",
+                    ) => (
+                        200,
+                        json!({
+                            "data": {
+                                "info": info_cold,
+                                "timeline": [],
+                                "permissions": [],
+                                "forms": [],
+                                "inbox": [],
+                                "seq": 1
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/api/agent-sessions/s-legacy/timeline/window?grouped=1") => (
+                        200,
+                        json!({
+                            "data": {
+                                "info": info_legacy,
+                                "timeline": [],
+                                "permissions": [],
+                                "forms": [],
+                                "inbox": [],
+                                "seq": 1
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    _ => (404, json!({"error": {"message": path}}).to_string()),
+                }
+            }
+        })
+        .await;
+
+        let hub = RemoteHub::for_gateway(LocalGateway {
+            url,
+            token: "tok".into(),
+            device_id: None,
+            transport_key: None,
+        })
+        .unwrap();
+
+        let empty = hub
+            .snapshot(&AgentSessionId("s-empty".into()))
+            .await
+            .unwrap();
+        assert_eq!(empty.earlier_exhausted, Some(true));
+
+        let paged = hub
+            .snapshot(&AgentSessionId("s-paged".into()))
+            .await
+            .unwrap();
+        assert_eq!(paged.earlier_exhausted, Some(false));
+
+        let cold = hub
+            .peek(&AgentSessionId("s-cold".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cold.earlier_exhausted, None);
+
+        let legacy = hub
+            .snapshot(&AgentSessionId("s-legacy".into()))
+            .await
+            .unwrap();
+        assert_eq!(legacy.earlier_exhausted, Some(true));
 
         server.abort();
     }
