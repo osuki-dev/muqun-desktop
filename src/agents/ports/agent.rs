@@ -791,6 +791,15 @@ pub trait AgentPort: Send + Sync {
     /// Interrupt current session execution
     fn interrupt<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, ()>;
 
+    /// Abort any in-flight tool execution and release any per-session child
+    /// process group held for a completed disposable delegated sub-task
+    /// session, without deleting the saved conversation transcript.
+    /// Shared-server adapters abort active execution; per-session-process
+    /// adapters (ACP, Pi) also stop and reap the child process group.
+    fn release_session_runtime<'a>(&'a self, _session_id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Switch session active model
     fn switch_model<'a>(&'a self, session_id: &'a str, model: &'a ModelRef) -> AgentFuture<'a, ()>;
 

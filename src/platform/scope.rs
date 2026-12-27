@@ -1,12 +1,14 @@
 //! Placing a process outside the gateway's own service cgroup.
 //!
-//! The installed user unit is `KillMode=mixed`: after the gateway's own
-//! shutdown, a restart, a stop or a crash ends every process left in its
-//! cgroup. That is what cleans up ACP adapters, MCP stdio servers and probes. A few processes must outlive
-//! the gateway instead -- the detached `restart`/`update` child that is busy
-//! restarting it, and the shared agent servers the next gateway adopts (DeepSeek
-//! Harness, the OpenCode service, the Codex shared daemon). [`detached_unit`]
-//! gives each of those its own transient unit.
+//! Long-lived processes meant to outlive the gateway -- the detached
+//! `restart`/`update` child that is busy restarting it, and the shared agent
+//! servers the next gateway adopts (DeepSeek Harness, the OpenCode service,
+//! the Codex shared daemon) -- run in their own transient scopes so they stay
+//! independent even when an operator configures `KillMode=mixed` or
+//! `KillMode=control-group`. The default installed unit uses `KillMode=process`
+//! so detached user dev servers survive restarts while the gateway reaps its
+//! own tracked `helper-groups` on shutdown. [`detached_unit`] gives each
+//! long-lived gateway service its own transient unit.
 //!
 //! The unit is a *scope* (`systemd-run --user --scope`), not a service:
 //! `systemd-run` moves itself into the new scope and then execs the command, so
@@ -200,9 +202,9 @@ pub(crate) async fn launcher_unit(stable: &str, placement: &Placement) -> String
 }
 
 /// Log a warning when `pid` (named `what`) shares this gateway's own service
-/// cgroup. Such a process would be killed with the gateway under
-/// `KillMode=mixed`; herdr-core is expected to place itself in its own
-/// `hc-serve-*` unit.
+/// cgroup. Such a process would be killed with the gateway if an operator runs
+/// under `KillMode=mixed` or `KillMode=control-group`; herdr-core is expected
+/// to place itself in its own `hc-serve-*` unit.
 #[cfg(unix)]
 pub(crate) fn warn_if_in_own_cgroup(pid: u32, what: &str) {
     #[cfg(target_os = "linux")]

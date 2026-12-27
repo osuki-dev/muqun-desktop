@@ -1160,6 +1160,44 @@ async fn as_seen(state: &AppState, mut task: Task, view: &TaskView) -> Task {
     task
 }
 
+/// Whether `run.state.items` already holds `task`'s current status and
+/// (for Lead/Bot authors) a known model, so a periodic fallback tick need not
+/// re-read attempts/sessions and re-enqueue identical inputs.
+fn item_matches_task(run: &Run, task: &Task) -> bool {
+    let Some(role) = role_of(run, task) else {
+        return true;
+    };
+    if role == Role::Verify {
+        return true;
+    }
+    let Some(item) = run
+        .state
+        .items
+        .iter()
+        .find(|item| item.task_id == task.id.0)
+    else {
+        return false;
+    };
+    let status_matches = if is_turn_end(task.state) {
+        matches!(&item.status, ItemStatus::Settled { state } if state == state_name(task.state))
+    } else {
+        matches!(item.status, ItemStatus::Running)
+    };
+    if !status_matches {
+        return false;
+    }
+    if matches!(role, Role::Lead | Role::Bot)
+        && item
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.model.as_ref())
+            .is_none()
+    {
+        return false;
+    }
+    true
+}
+
 /// Tell run `run` where every one of its tasks stands: what a lost input
 /// left out is sent again. With `everything` unset, a task whose latest
 /// change the listener has not told the run of is left to it unless that
@@ -1185,6 +1223,13 @@ async fn derive(state: &AppState, run: &Run, everything: bool) {
         // and reading it is a git walk here, or a command on the computer
         // the Lead works on.
         if told && !owed && reads_workspace(run, &task) {
+            continue;
+        }
+        // When the periodic fallback runs (`!everything`) and this exact task
+        // revision was already fed into `run.state.items` with matching status
+        // (and known model for authors), skip re-reading attempts/sessions and
+        // re-enqueueing no-op inputs on every 30 s tick.
+        if !everything && !owed && told && item_matches_task(run, &task) {
             continue;
         }
         if everything || owed || told || task.updated_ms < settled_before {

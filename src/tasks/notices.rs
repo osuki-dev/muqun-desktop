@@ -29,6 +29,9 @@ const BATCH: usize = 50;
 const SWEEP: Duration = Duration::from_secs(30);
 /// How long a failed send is tried again before its result is given up.
 const RETRY_WITHIN: Duration = Duration::from_secs(60 * 60);
+/// Post-boot grace window so a transient startup delivery error (while an
+/// agent adapter finishes warming up) never drops a pre-restart notice.
+const POST_BOOT_RETRY_GRACE: Duration = Duration::from_secs(5 * 60);
 /// Maximum file paths inlined in notices and summary `answer` before pointing
 /// to `result.files` / `tasks.read(what: "changes")`.
 const INLINE_FILES_CAP: usize = 6;
@@ -59,17 +62,29 @@ pub(crate) const MAX_RESULT_CHARS: usize = 32_000;
 /// giving a 4-Bot batch up to ~32k characters per Bot instead of <1k.
 pub(crate) const MAX_BATCH_RESULT_CHARS: usize = 128_000;
 
-/// Tell parents for the life of the gateway: on every child update to a
-/// reported state, every session going idle, and every [`SWEEP`].
+/// Tell parents for the life of the gateway: once adapters finish their
+/// initial startup attach, on every child update to a reported state, every
+/// session going idle, and every [`SWEEP`].
 pub(crate) fn spawn(state: AppState) {
     let mut tasks = state.task_events.subscribe();
     let mut agents = state.agent_runtime.subscribe_events();
+    let startup_ready = std::sync::Arc::new(tokio::sync::Notify::new());
+    {
+        let runtime = state.agent_runtime.clone();
+        let notify = startup_ready.clone();
+        tokio::spawn(async move {
+            if runtime.wait_for_first_pass().await {
+                notify.notify_one();
+            }
+        });
+    }
     tokio::spawn(async move {
         use tokio::sync::broadcast::error::RecvError;
         let mut sweep = tokio::time::interval(SWEEP);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = startup_ready.notified() => {}
                 _ = sweep.tick() => {
                     state.tasks.republish_waiting_parents().await;
                 }
@@ -201,8 +216,9 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
             state.tasks.told_task(&child).await;
             1
         }
-        // A send that failed is tried again within the same hour, no longer.
-        Err(error) if recent(&child) => {
+        // A send that failed is tried again within the same hour (or post-boot
+        // grace window), no longer.
+        Err(error) if recent(state, &child) => {
             tracing::debug!(task = %child.id.0, %error, "notices: not told yet");
             0
         }
@@ -217,7 +233,8 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
 /// Whether `child` settled before this Gateway process booted and its parent
 /// run or session had already finished, heard, or progressed past that state
 /// before the restart (preventing day-old pre-restart tasks from waking Lead
-/// on reboot while still delivering fresh post-boot `RESTART_INTERRUPTED` moves).
+/// on reboot while still delivering recent pre-restart completions and fresh
+/// post-boot `RESTART_INTERRUPTED` moves).
 async fn stale_pre_restart_notice(
     state: &AppState,
     child: &Task,
@@ -233,32 +250,66 @@ async fn stale_pre_restart_notice(
                 return Some("orchestration run already finished before restart");
             }
             let gates = &run.state.gates;
+            let current_state = crate::orchestration::kernel::feed::state_name(child.state);
+            let current_turn = crate::orchestration::kernel::feed::turn_of(state, child).await;
             if let Some(note) = gates.notes.iter().rev().find(|n| n.task_id == child.id.0) {
-                if note.read || note.seq <= gates.heard {
+                let same_turn = note.state == current_state
+                    && (note.turn.is_none() || note.turn == current_turn);
+                if same_turn && (note.read || note.seq <= gates.heard) {
                     return Some("result already heard by run Lead before restart");
                 }
             } else if gates.heard > 0 && gates.unheard() == 0 {
-                return Some("all pre-restart Bot settles already heard by Lead");
+                // `gates.notes` drops notes with `seq <= gates.heard` once a
+                // Lead turn started after them ends. Only infer that `child`
+                // was already heard when `run.state.items` already records it
+                // settled in its current state and the run's Lead task itself
+                // updated after `child` settled.
+                let item_settled = run.state.items.iter().any(|item| {
+                    item.task_id == child.id.0
+                        && matches!(
+                            &item.status,
+                            crate::orchestration::kernel::types::ItemStatus::Settled { state }
+                                if state == current_state
+                        )
+                });
+                let lead_updated_after =
+                    match run.state.lead_task_id.as_deref().or(run.task_id.as_deref()) {
+                        Some(lead_id) => state
+                            .tasks
+                            .task(&super::domain::TaskId(lead_id.to_owned()))
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|lead| lead.updated_ms > child.updated_ms),
+                        None => false,
+                    };
+                if item_settled && lead_updated_after {
+                    return Some("all pre-restart Bot settles already heard by Lead");
+                }
             }
         }
     }
     if matches!(child.state, TaskState::IdleUnconfirmed | TaskState::Waiting)
         && state.tasks.pending_queued_sends(&child.id) == 0
     {
-        if boot_ms.saturating_sub(child.updated_ms) > 6 * 60 * 60 * 1000
-            && child.state == TaskState::IdleUnconfirmed
-        {
+        let age_before_boot_ms = boot_ms.saturating_sub(child.updated_ms);
+        if age_before_boot_ms > 6 * 60 * 60 * 1000 && child.state == TaskState::IdleUnconfirmed {
             return Some("stale pre-restart idle_unconfirmed task");
         }
-        if let NoticeTarget::Session { agent_id, asid } = target {
-            if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
-                if let Ok(parent_session) = manager.sessions().get_session(asid).await {
-                    if parent_session.updated_ms < boot_ms
-                        && parent_session.updated_ms > child.updated_ms.saturating_add(5_000)
-                    {
-                        return Some(
-                            "parent session already progressed after child settled before restart",
-                        );
+        // Never suppress a recently settled pre-restart child (within
+        // `RETRY_WITHIN` before boot) just because the parent session's
+        // timestamp moved while finishing its own turn or hearing another Bot.
+        if age_before_boot_ms > RETRY_WITHIN.as_millis() as u64 {
+            if let NoticeTarget::Session { agent_id, asid } = target {
+                if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
+                    if let Ok(parent_session) = manager.sessions().get_session(asid).await {
+                        if parent_session.updated_ms < boot_ms
+                            && parent_session.updated_ms > child.updated_ms.saturating_add(5_000)
+                        {
+                            return Some(
+                                "parent session already progressed after child settled before restart",
+                            );
+                        }
                     }
                 }
             }
@@ -323,7 +374,7 @@ async fn deliver_barrier_group(
         )
         .await
     };
-    let any_recent = active_children.iter().any(recent);
+    let any_recent = active_children.iter().any(|child| recent(state, child));
     // Its parent may have been stopped since it was read.
     if let Some(why) = parent_ended(state, &active_children[0]).await {
         for child in &active_children {
@@ -431,8 +482,10 @@ enum Ready {
 }
 
 /// Whether `child`'s untold move is recent enough to try a failed send again.
-fn recent(child: &Task) -> bool {
-    now_ms().saturating_sub(child.updated_ms) < RETRY_WITHIN.as_millis() as u64
+fn recent(state: &AppState, child: &Task) -> bool {
+    let now = now_ms();
+    now.saturating_sub(child.updated_ms) < RETRY_WITHIN.as_millis() as u64
+        || now.saturating_sub(state.tasks.started_ms()) < POST_BOOT_RETRY_GRACE.as_millis() as u64
 }
 
 async fn ready(state: &AppState, target: &NoticeTarget) -> Ready {
@@ -2022,5 +2075,159 @@ mod tests {
         let sent = prompts.lock().unwrap().clone();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert!(sent[0].contains("Committed osuki-merchant fix"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn pre_restart_bot_completion_is_delivered_even_when_earlier_bots_were_heard() {
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("ses_lead", 1), ("ses_bot2", 1)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let lead_id = app
+            .tasks
+            .insert_for_test(&Task {
+                binding: TaskBinding::AgentSession {
+                    agent_id: "opencode".into(),
+                    asid: "ses_lead".into(),
+                },
+                ..child(TaskState::Working, None)
+            })
+            .await;
+
+        let boot_ms = app.tasks.started_ms();
+        let lead_old_ms = boot_ms.saturating_sub(180_000);
+        let bot_done_ms = boot_ms.saturating_sub(90_000);
+
+        let mut bot2 = child(TaskState::Done, Some("Bot 2 completed 90s before restart"));
+        bot2.parent = Some(lead_id.clone());
+        bot2.binding = TaskBinding::AgentSession {
+            agent_id: "opencode".into(),
+            asid: "ses_bot2".into(),
+        };
+        let bot2_id = app.tasks.insert_for_test(&bot2).await;
+        let parent = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_lead".into(),
+        };
+        app.tasks.notify(&bot2_id, &parent).await;
+
+        // Seed an active orchestration run where Lead already heard an earlier
+        // Bot (`gates.heard = 1`, `gates.settles = 1`, `gates.notes = []`,
+        // `gates.unheard() == 0`) and Bot 2 is NOT yet recorded as settled.
+        let lead_id_str = lead_id.0.clone();
+        let bot2_id_str = bot2_id.0.clone();
+        app.db
+            .call(move |db| {
+                let request = serde_json::json!({
+                    "client_ref": "pre-restart-bot2",
+                    "goal": "orchestrate bots",
+                    "cwd": "/work",
+                    "coordinator": "opencode",
+                    "asid": "ses_lead"
+                });
+                let state_json = serde_json::json!({
+                    "coder_asid": "ses_lead",
+                    "lead_task_id": lead_id_str,
+                    "gates": {
+                        "settles": 1,
+                        "heard": 1,
+                        "turn_from": 1,
+                        "lead_turns": 1,
+                        "notes": []
+                    }
+                });
+                db.execute(
+                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, task_id, state_json) \
+                     VALUES('run-pre-restart', 'admin', 'pre-restart-bot2', ?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        request.to_string(),
+                        lead_old_ms as i64,
+                        lead_id_str,
+                        state_json.to_string()
+                    ],
+                )?;
+                db.execute(
+                    "UPDATE tasks SET updated_ms = ?1 WHERE id = ?2",
+                    rusqlite::params![lead_old_ms as i64, lead_id_str],
+                )?;
+                db.execute(
+                    "UPDATE tasks SET updated_ms = ?1, run_id = 'run-pre-restart' WHERE id = ?2",
+                    rusqlite::params![bot_done_ms as i64, bot2_id_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            deliver(&app).await,
+            1,
+            "Bot 2 finished 90s before restart must be delivered to Lead after restart"
+        );
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("Bot 2 completed 90s before restart"),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_pre_restart_idle_unconfirmed_bot_is_delivered_even_if_parent_updated_after() {
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let boot_ms = app.tasks.started_ms();
+        let bot_done_ms = boot_ms.saturating_sub(90_000);
+        let parent_updated_ms = boot_ms.saturating_sub(75_000);
+
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![
+            crate::test_support::fake_session("ses_lead", parent_updated_ms),
+            crate::test_support::fake_session("ses_bot_prose", bot_done_ms),
+        ];
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let mut bot = child(
+            TaskState::IdleUnconfirmed,
+            Some("Finished implementation in prose 90s before restart"),
+        );
+        bot.binding = TaskBinding::AgentSession {
+            agent_id: "opencode".into(),
+            asid: "ses_bot_prose".into(),
+        };
+        let bot_id = app.tasks.insert_for_test(&bot).await;
+        app.tasks
+            .notify(
+                &bot_id,
+                &NoticeTarget::Session {
+                    agent_id: "opencode".into(),
+                    asid: "ses_lead".into(),
+                },
+            )
+            .await;
+        let bot_id_str = bot_id.0.clone();
+        app.db
+            .call(move |db| {
+                db.execute(
+                    "UPDATE tasks SET updated_ms = ?1 WHERE id = ?2",
+                    rusqlite::params![bot_done_ms as i64, bot_id_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            deliver(&app).await,
+            1,
+            "recent pre-restart IdleUnconfirmed Bot must not be suppressed by parent updated_ms"
+        );
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("Finished implementation in prose 90s before restart"),
+            "{sent:?}"
+        );
     }
 }

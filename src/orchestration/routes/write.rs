@@ -218,14 +218,14 @@ async fn record_moved(state: &AppState) {
 
 /// Keep each unfinished run's recorded attention current as its tasks
 /// move, even when no client is connected: on every task change that can
-/// move it, and every 4 s.
+/// move it, and on a 30 s fallback tick.
 pub(crate) fn spawn_reconciler(state: AppState) {
     crate::orchestration::bots::runtime::resume_queued_dispatches(state.clone());
     let mut events = state.task_events.subscribe();
     tokio::spawn(async move {
         use crate::tasks::events::TaskDomainEvent;
         use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(4));
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let should_check = tokio::select! {

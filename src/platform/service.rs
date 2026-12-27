@@ -559,28 +559,32 @@ fn validate_effective_unit(
 /// Every `KillMode` systemd defines; lifecycle commands control a unit with
 /// any of them and refuse a value they cannot read.
 ///
-/// This gateway installs `mixed`; earlier installs wrote `process` (and the
-/// validators accepted `none`), which it must still control in order to
-/// upgrade them. `control-group` is accepted too: what has to survive a stop
-/// -- terminals, the shared agent servers, the restart/update child -- runs in
-/// its own unit or scope under every policy, so it only changes whether
-/// helpers get SIGTERM together with the gateway or are left to its own
-/// shutdown first. Refusing it would only lock out an owner who chose it.
+/// This gateway installs `process` so explicitly detached background processes
+/// started by users or agents (such as dev servers) survive a gateway restart,
+/// while the gateway itself cleanly shuts down and reaps its tracked helper
+/// process groups (`serve_until_shutdown` and `platform::helpers`). Earlier
+/// installs wrote `mixed` (and validators also accepted `control-group` and
+/// `none`), which it still controls in order to upgrade them.
 fn known_kill_mode(policy: &str) -> bool {
     matches!(policy, "mixed" | "control-group" | "process" | "none")
 }
 
 /// The lines an install of this version carries for the stop policy.
 ///
-/// `mixed`: systemd sends SIGTERM to the gateway alone, so its own shutdown
-/// (ACP and private children stopped in order, see `serve_until_shutdown`)
-/// runs first; once it exits, whatever is left in the unit's cgroup is
-/// SIGKILLed at once. `TimeoutStopSec` bounds that shutdown.
-const STOP_POLICY: &str = "KillMode=mixed\nTimeoutStopSec=30\n";
+/// `process`: systemd sends SIGTERM only to `muqun-gateway`, so its own
+/// shutdown (`serve_until_shutdown`) stops and reaps all tracked helper
+/// process groups (`helper-groups`: ACP adapters, Pi, private Codex) while
+/// explicitly detached user dev servers in their own sessions/process groups
+/// survive a gateway restart (matching macOS `AbandonProcessGroup=true`).
+/// `TimeoutStopSec` bounds that shutdown.
+const STOP_POLICY: &str = "KillMode=process\nTimeoutStopSec=30\n";
 
 #[cfg(target_os = "linux")]
 fn earlier_stop_policy(directive: &str) -> bool {
-    matches!(directive, "KillMode=process" | "KillMode=none")
+    matches!(
+        directive,
+        "KillMode=mixed" | "KillMode=control-group" | "KillMode=none"
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -625,10 +629,10 @@ fn customisation(contents: &str) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 /// Rewrite an earlier install's unit file at `unit` to this version's stop
-/// policy (`KillMode=process` or `none` becomes [`STOP_POLICY`]). Returns
-/// whether the file changed. Nothing else in the file is touched: the paths
-/// and environment it pins are the install's own and are validated separately.
-/// The replacement is written beside the file and renamed over it.
+/// policy (`KillMode=mixed`, `control-group`, or `none` becomes [`STOP_POLICY`]).
+/// Returns whether the file changed. Nothing else in the file is touched: the
+/// paths and environment it pins are the install's own and are validated
+/// separately. The replacement is written beside the file and renamed over it.
 pub(crate) fn upgrade_unit_file(unit: &Path) -> Result<bool> {
     let contents = std::fs::read_to_string(unit)
         .with_context(|| format!("failed to read {}", unit.display()))?;
@@ -733,7 +737,7 @@ pub(crate) fn spawn_unit_upgrade() {
                 Ok(UnitUpgrade::Busy) => std::thread::sleep(std::time::Duration::from_secs(15)),
                 Ok(UnitUpgrade::Upgraded) => {
                     return tracing::info!(
-                        "{} now stops with KillMode=mixed (from its next stop)",
+                        "{} now stops with KillMode=process (from its next stop)",
                         identity.name
                     )
                 }
@@ -747,7 +751,7 @@ pub(crate) fn spawn_unit_upgrade() {
                 }
                 Err(error) => {
                     return tracing::warn!(
-                        "could not update {} to KillMode=mixed: {error:#}; it keeps its \
+                        "could not update {} to KillMode=process: {error:#}; it keeps its \
                          earlier policy. Run `muqun-gateway service install` to rewrite it",
                         identity.path.display()
                     )
@@ -767,14 +771,14 @@ pub(crate) fn spawn_unit_upgrade() {}
 /// One attempt, in order:
 ///
 /// 1. Only when this process is the unit's `MainPID` in the user manager.
-/// 2. Only an earlier policy (`process`/`none`) is rewritten.
+/// 2. Only an earlier policy (`mixed`/`control-group`/`none`) is rewritten.
 /// 3. Only while no lifecycle command holds the `lifecycle` lock: an updater
 ///    mid-readiness-check or rollback must not have the policy change under it.
 /// 4. Only a unit that validates as this installation, has no drop-ins, is
 ///    writable, and contains nothing the gateway did not write: an owner's
 ///    customised unit is never rewritten.
 /// 5. After writing, reload and validate again; the effective policy must be
-///    `mixed`. Otherwise the previous file is restored and reloaded.
+///    `process`. Otherwise the previous file is restored and reloaded.
 #[cfg(target_os = "linux")]
 pub(crate) fn upgrade_own_unit(identity: &UnitIdentity) -> Result<UnitUpgrade> {
     let own = crate::supervision::gateway_supervisor(std::process::id())?;
@@ -842,7 +846,7 @@ pub(crate) fn upgrade_own_unit(identity: &UnitIdentity) -> Result<UnitUpgrade> {
             ],
         )?;
         anyhow::ensure!(
-            policy.trim() == "mixed",
+            policy.trim() == "process",
             "the effective KillMode is {}",
             policy.trim()
         );
@@ -1039,13 +1043,11 @@ fn launch_agent_plist(paths: &ServicePaths) -> String {
 /// the way the plist does it -- systemd already captures stdout, and pointing
 /// two writers at one file is how a log ends up interleaved mid-line.
 ///
-/// `KillMode=mixed` (see [`STOP_POLICY`]): a stop, a restart or a crash ends
-/// everything left in the unit's cgroup -- ACP adapters, MCP stdio servers,
-/// probes, and whatever an agent started in the background -- after the
-/// gateway's own shutdown. Processes meant to outlive the gateway are not in
-/// it: herdr-core and its terminals run in their own `hc-*` units, and the
-/// shared agent servers and the restart/update child in their own scopes
-/// (`scope`).
+/// `KillMode=process` (see [`STOP_POLICY`]): systemd sends SIGTERM only to
+/// `muqun-gateway`, so its own shutdown (`serve_until_shutdown`) cleanly reaps
+/// tracked helper process groups (`helper-groups`) while explicitly detached
+/// user dev servers survive restarts. Long-lived services (herdr-core, shared
+/// agent servers, restart/update child) also run in their own units/scopes.
 fn systemd_unit(paths: &ServicePaths) -> Result<String> {
     let path_text = |path: &Path| -> Result<String> {
         Ok(path
@@ -1627,7 +1629,7 @@ mod tests {
         other = paths();
         other.config = "/another/config.json".into();
         assert!(validate_install_unit(&unit, &other).is_err());
-        let unsafe_unit = unit.replace("KillMode=mixed", "KillMode=bogus").replace(
+        let unsafe_unit = unit.replace("KillMode=process", "KillMode=bogus").replace(
             "<key>AbandonProcessGroup</key>\n  <true/>",
             "<key>AbandonProcessGroup</key>\n  <false/>",
         );
@@ -1804,17 +1806,17 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    /// The unit file an install before mixed wrote: today's template
+    /// The unit file an install using `KillMode=mixed` wrote: today's template
     /// with the old stop policy.
     fn earlier_unit(paths: &ServicePaths) -> String {
         let current = systemd_unit(paths).unwrap();
         assert!(current.contains(STOP_POLICY));
-        current.replace(STOP_POLICY, "KillMode=process\n")
+        current.replace(STOP_POLICY, "KillMode=mixed\nTimeoutStopSec=30\n")
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn an_earlier_process_unit_upgrades_in_place_to_exactly_a_fresh_install() {
+    fn an_earlier_mixed_unit_upgrades_in_place_to_exactly_a_fresh_install() {
         let dir = crate::test_state_dir().join(format!("unit-upgrade-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let unit = dir.join(format!("{SERVICE_LABEL}.service"));
@@ -1826,6 +1828,8 @@ mod tests {
         assert!(upgrade_unit_file(&unit).unwrap());
         let upgraded = std::fs::read_to_string(&unit).unwrap();
         assert_eq!(upgraded, systemd_unit(&fixture).unwrap());
+        assert!(upgraded.contains("KillMode=process\n"));
+        assert!(!upgraded.contains("KillMode=mixed"));
         validate_install_unit(&upgraded, &fixture).unwrap();
         // Nothing left to do the second time; no staging file left behind.
         assert!(!upgrade_unit_file(&unit).unwrap());
@@ -1838,8 +1842,8 @@ mod tests {
         assert_eq!(customisation(&earlier), None);
         for edited in [
             earlier.replace("[Install]", "MemoryMax=2G\n\n[Install]"),
-            earlier.replace("KillMode=process\n", "KillMode=process\nKillMode=none\n"),
-            earlier.replace("KillMode=process\n", ""),
+            earlier.replace("KillMode=mixed\n", "KillMode=mixed\nKillMode=none\n"),
+            earlier.replace("KillMode=mixed\n", ""),
         ] {
             assert!(customisation(&edited).is_some(), "{edited}");
         }
@@ -1901,7 +1905,7 @@ mod tests {
                 "systemctl",
                 &["--user", "show", &name, "--property=KillMode", "--value"],
             )?;
-            anyhow::ensure!(policy.trim() == "mixed", "effective KillMode={policy}");
+            anyhow::ensure!(policy.trim() == "process", "effective KillMode={policy}");
             let pid: i32 = std::fs::read_to_string(&leftover)?.trim().parse()?;
             systemctl(&["stop", &name])?;
             // SAFETY: signal 0 only checks for existence.

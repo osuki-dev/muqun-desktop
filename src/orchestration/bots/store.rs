@@ -912,3 +912,20 @@ pub(crate) async fn queued_bot_ids(db: &SqliteStore) -> anyhow::Result<Vec<Strin
     })
     .await
 }
+
+/// Whether `asid` is a Named Bot's persistent resident session in `bot_homes`.
+pub(crate) async fn is_bot_home(db: &SqliteStore, asid: &str) -> bool {
+    let asid = asid.to_owned();
+    db.call(move |db| {
+        Ok(db
+            .query_row(
+                "SELECT 1 FROM bot_homes WHERE asid=?1 LIMIT 1",
+                [&asid],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    })
+    .await
+    .unwrap_or(false)
+}

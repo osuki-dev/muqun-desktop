@@ -1926,6 +1926,23 @@ impl AgentPort for PiDriver {
         })
     }
 
+    fn release_session_runtime<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(child) = self.host.remove(session_id) else {
+                return Ok(());
+            };
+            if self.live.with(session_id, |s| s.running()) == Some(true) {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    child.request(json!({"type": "abort"})),
+                )
+                .await;
+            }
+            child.close().await;
+            Ok(())
+        })
+    }
+
     fn switch_model<'a>(&'a self, session_id: &'a str, model: &'a ModelRef) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             let child = self.child_for(session_id).await?;

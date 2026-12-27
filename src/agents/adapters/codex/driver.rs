@@ -3359,6 +3359,23 @@ impl AgentPort for CodexDriver {
         })
     }
 
+    fn release_session_runtime<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            if self.client.active_turn(id).is_none() {
+                return Ok(());
+            }
+            match self.interrupt(id).await {
+                Ok(())
+                | Err(AgentError::NothingToInterrupt(_))
+                | Err(AgentError::SessionNotFound(_)) => Ok(()),
+                Err(error) => {
+                    tracing::debug!(thread = id, %error, "codex release interrupt ignored");
+                    Ok(())
+                }
+            }
+        })
+    }
+
     fn switch_model<'a>(&'a self, id: &'a str, model: &'a ModelRef) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             self.prepare_shared_interaction(id).await?;

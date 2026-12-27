@@ -38,12 +38,17 @@ mod summary_index;
 pub struct SessionStore {
     root: PathBuf,
     summaries: Arc<Mutex<HashMap<PathBuf, CachedSummary>>>,
+    index: Arc<Mutex<HashMap<String, PathBuf>>>,
+    access_seq: Arc<std::sync::atomic::AtomicU64>,
 }
+
+const MAX_SUMMARY_CACHE: usize = 512;
 
 #[derive(Debug, Clone)]
 struct CachedSummary {
     modified: Option<std::time::SystemTime>,
     bytes: u64,
+    last_used: u64,
     info: AgentSessionInfo,
 }
 
@@ -61,6 +66,8 @@ impl SessionStore {
         Self {
             root,
             summaries: Arc::new(Mutex::new(HashMap::new())),
+            index: Arc::new(Mutex::new(HashMap::new())),
+            access_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -148,10 +155,31 @@ impl SessionStore {
                 .cmp(&a.created_ms)
                 .then_with(|| a.id.cmp(&b.id))
         });
+        if let Ok(mut index) = self.index.lock() {
+            if cwd.is_none() || index.len() + out.len() > MAX_SESSION_FILES {
+                index.clear();
+            }
+            for file in &out {
+                index.insert(file.id.clone(), file.path.clone());
+            }
+        }
         Ok(out)
     }
 
     pub async fn find(&self, id: &str) -> Result<SessionFile, AgentError> {
+        let cached_path = self.index.lock().ok().and_then(|idx| idx.get(id).cloned());
+        if let Some(path) = cached_path {
+            if let Some(file) = open_file(&path).await {
+                if file.id == id {
+                    return Ok(file);
+                }
+            }
+            if let Ok(mut index) = self.index.lock() {
+                if index.get(id) == Some(&path) {
+                    index.remove(id);
+                }
+            }
+        }
         self.list(None)
             .await?
             .into_iter()
@@ -201,11 +229,15 @@ impl SessionStore {
         let metadata = input.metadata().await.map_err(io_err)?;
         let file_bytes = metadata.len();
         let modified = metadata.modified().ok();
-        if let Some(mut info) = self.summaries.lock().ok().and_then(|cache| {
-            cache
-                .get(&file.path)
-                .filter(|entry| entry.modified == modified && entry.bytes == file_bytes)
-                .map(|entry| entry.info.clone())
+        if let Some(mut info) = self.summaries.lock().ok().and_then(|mut cache| {
+            let entry = cache
+                .get_mut(&file.path)
+                .filter(|entry| entry.modified == modified && entry.bytes == file_bytes)?;
+            entry.last_used = self
+                .access_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
+            Some(entry.info.clone())
         }) {
             info.status = status;
             return Ok(info);
@@ -247,16 +279,25 @@ impl SessionStore {
             }
         }
         if let Ok(mut cache) = self.summaries.lock() {
-            if cache.len() >= 64 && !cache.contains_key(&file.path) {
-                if let Some(path) = cache.keys().next().cloned() {
-                    cache.remove(&path);
+            if cache.len() >= MAX_SUMMARY_CACHE && !cache.contains_key(&file.path) {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(path, _)| path.clone())
+                {
+                    cache.remove(&oldest);
                 }
             }
+            let seq = self
+                .access_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
             cache.insert(
                 file.path.clone(),
                 CachedSummary {
                     modified,
                     bytes: file_bytes,
+                    last_used: seq,
                     info: info.clone(),
                 },
             );
@@ -377,6 +418,9 @@ impl SessionStore {
             cache.remove(&file.path);
             cache.remove(&target_path);
         }
+        if let Ok(mut index) = self.index.lock() {
+            index.insert(file.id.clone(), target_path.clone());
+        }
         Ok(SessionFile {
             id: file.id.clone(),
             path: target_path,
@@ -398,7 +442,15 @@ impl SessionStore {
                 "session file is outside the Pi session directory".into(),
             ));
         }
-        tokio::fs::remove_file(&path).await.map_err(io_err)
+        tokio::fs::remove_file(&path).await.map_err(io_err)?;
+        if let Ok(mut index) = self.index.lock() {
+            index.remove(&file.id);
+        }
+        if let Ok(mut cache) = self.summaries.lock() {
+            cache.remove(&file.path);
+            cache.remove(&path);
+        }
+        Ok(())
     }
 }
 
@@ -1134,6 +1186,42 @@ mod tests {
             .unwrap();
         assert_eq!(info.title, "scanned homework");
         assert!(info.error.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn find_uses_cached_path_index_and_handles_missing_or_moved_files() {
+        let root = std::env::temp_dir().join(format!("muqun-pi-idx-{}", uuid::Uuid::new_v4()));
+        let old_cwd = root.join("old");
+        let new_cwd = root.join("new");
+        std::fs::create_dir_all(&old_cwd).unwrap();
+        std::fs::create_dir_all(&new_cwd).unwrap();
+        let bucket = root.join(SessionStore::dir_for_cwd(old_cwd.to_str().unwrap()));
+        let path = write(
+            &bucket,
+            "2026-10-14T06-51-18-225Z_cached-ses.jsonl",
+            &[
+                header("cached-ses", old_cwd.to_str().unwrap()),
+                user("u1", None, "hello"),
+            ],
+        );
+        let store = SessionStore::new(root.clone());
+        let found = store.find("cached-ses").await.unwrap();
+        assert_eq!(found.path, path);
+        // Cached hit still resolves after initial find.
+        assert_eq!(store.find("cached-ses").await.unwrap().path, path);
+        // Move updates the cached index to the new bucket path.
+        let moved = store
+            .move_file(&found, new_cwd.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(store.find("cached-ses").await.unwrap().path, moved.path);
+        // Delete removes the entry from the cached index and returns SessionNotFound.
+        store.delete(&moved).await.unwrap();
+        assert!(matches!(
+            store.find("cached-ses").await,
+            Err(AgentError::SessionNotFound(_))
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 

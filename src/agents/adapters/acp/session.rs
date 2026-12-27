@@ -6672,6 +6672,32 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .map_err(AgentError::Network)
         })
     }
+    fn release_session_runtime<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            if self.terminal_live(id).await.is_some() {
+                return Ok(());
+            }
+            let Some(session) = self.retained(id) else {
+                return Ok(());
+            };
+            {
+                let _retirement = session.retirement.lock().await;
+                if !session.connected.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if session.busy.load(Ordering::Acquire) {
+                    let acp_id = session.state.lock().await.acp_id().to_owned();
+                    let _ = session
+                        .client
+                        .notify("session/cancel", json!({"sessionId": acp_id}))
+                        .await;
+                }
+                session.client.shutdown().await;
+            }
+            let _ = tokio::time::timeout(RETIREMENT_TIMEOUT, session.finished.cancelled()).await;
+            Ok(())
+        })
+    }
     fn background_session<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             if !P::SUPPORTS_BACKGROUND_SESSION {

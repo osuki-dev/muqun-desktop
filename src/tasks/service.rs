@@ -211,6 +211,14 @@ struct Live {
     /// interactive user chat prompt (`detach_idle_callback_tasks`), cleared
     /// only when a task explicitly binds or sends to the session again.
     detached_sessions: HashSet<String>,
+    /// Last `(task.seq, session.time_idle, session.updated_ms)` checked by the
+    /// background task driver for an already-idle `IdleUnconfirmed` or blocked
+    /// `Waiting` delegation, so unchanged sessions do not re-parse transcripts
+    /// on every 60 s pass.
+    reconcile_checked: HashMap<TaskId, (u64, Option<u64>, u64)>,
+    /// Agent sessions currently running a post-completion disposable sub-task
+    /// runtime cleanup (`driver::schedule_completed_subtask_cleanup`).
+    cleanup_in_flight: HashSet<String>,
 }
 
 /// A running sweep of the attempts ledger ([`TaskService::sweep_turn`]).
@@ -710,11 +718,14 @@ impl TaskStore for Publishing<'_> {
                 if let Ok(mut live) = self.0.live.lock() {
                     live.titles.remove(id);
                     live.idled.remove(id);
+                    live.reconcile_checked.remove(id);
                     // Asked about again, it is read from the store again.
                     if let TaskBinding::AgentSession { asid, .. } = &task.binding {
                         live.task_sessions.remove(asid);
                     }
                 }
+            } else if let Ok(mut live) = self.0.live.lock() {
+                live.reconcile_checked.remove(id);
             }
             self.publish(&task).await;
             Ok(task)
@@ -1243,6 +1254,40 @@ impl TaskService {
                 .insert(asid.to_owned(), (Some(id.clone()), Instant::now()));
             live.task_sessions.insert(asid.to_owned(), true);
             live.detached_sessions.remove(asid);
+            live.reconcile_checked.remove(id);
+        }
+    }
+
+    pub(crate) fn reconcile_stamp_matches(
+        &self,
+        id: &TaskId,
+        stamp: (u64, Option<u64>, u64),
+    ) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .is_some_and(|live| live.reconcile_checked.get(id) == Some(&stamp))
+    }
+
+    pub(crate) fn record_reconcile_stamp(&self, id: &TaskId, stamp: (u64, Option<u64>, u64)) {
+        if let Ok(mut live) = self.live.lock() {
+            if live.reconcile_checked.len() >= 2048 && !live.reconcile_checked.contains_key(id) {
+                live.reconcile_checked.clear();
+            }
+            live.reconcile_checked.insert(id.clone(), stamp);
+        }
+    }
+
+    pub(crate) fn claim_session_cleanup(&self, asid: &str) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .is_some_and(|mut live| live.cleanup_in_flight.insert(asid.to_owned()))
+    }
+
+    pub(crate) fn finish_session_cleanup(&self, asid: &str) {
+        if let Ok(mut live) = self.live.lock() {
+            live.cleanup_in_flight.remove(asid);
         }
     }
 
@@ -4537,18 +4582,20 @@ impl TaskService {
         }
         match event {
             AgentDomainEvent::TimelineUpsert { asid, items, .. } => {
-                let latest = self
-                    .store
-                    .list(TaskFilter {
-                        asid: Some(asid.0.clone()),
-                        limit: 1,
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap_or_default();
                 let mut reopened = false;
-                if let Some(task) = latest.first() {
-                    reopened = self.reopen_session(state, task, items).await;
+                if items.iter().any(|item| item.role == TimelineRole::User) {
+                    let latest = self
+                        .store
+                        .list(TaskFilter {
+                            asid: Some(asid.0.clone()),
+                            limit: 1,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                    if let Some(task) = latest.first() {
+                        reopened = self.reopen_session(state, task, items).await;
+                    }
                 }
                 self.follow_progress(state, &asid.0, items).await;
                 return reopened;

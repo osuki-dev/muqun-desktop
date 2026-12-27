@@ -1044,6 +1044,10 @@ impl AgentRuntime {
 
     /// Wait, bounded, for a running supervisor's first pass. True when it
     /// finished during this wait, so a lookup is worth repeating.
+    pub(crate) async fn wait_for_first_pass(&self) -> bool {
+        self.await_first_pass().await
+    }
+
     async fn await_first_pass(&self) -> bool {
         if !self.supervising.load(Ordering::SeqCst) || *self.first_pass.borrow() {
             return false;

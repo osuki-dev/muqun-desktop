@@ -561,13 +561,20 @@ async fn start_child_with_tracking(
     tokio::spawn(async move {
         // Recorded until this task has stopped and reaped the app-server.
         let _recorded = recorded;
-        let mut observations = tokio::time::interval(Duration::from_millis(25));
+        let observe_cadence = if cfg!(test) {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(250)
+        };
+        let mut observations = tokio::time::interval(observe_cadence);
+        observations.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut stop_deadline = None;
         let exited = loop {
             tokio::select! {
                 biased;
                 result = child.wait() => break Some(result),
                 _ = cancel.cancelled(), if stop_deadline.is_none() => {
+                    tree.observe();
                     // Pinned upstream drains RPCs (30s) BEFORE tool/thread
                     // cleanup and has a 45s EOF watchdog. Even a healthy ledger
                     // cannot prove it saw a helper's children before reparenting.

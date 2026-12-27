@@ -560,6 +560,15 @@ impl AgentPort for DeepseekDriver {
         })
     }
 
+    fn release_session_runtime<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(error) = self.client.cancel(session_id).await {
+                tracing::debug!(session_id, %error, "deepseek release cancel ignored");
+            }
+            Ok(())
+        })
+    }
+
     fn switch_model<'a>(&'a self, session_id: &'a str, model: &'a ModelRef) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             self.client
