@@ -440,7 +440,7 @@ const SESSION_METADATA_TTL: Duration = Duration::from_secs(30);
 /// How long a workspace's skill names on disk are reused by the catalog.
 const SKILLS_TTL: Duration = Duration::from_secs(60);
 /// One workspace's skill names, and when they were read.
-type ScannedSkills = (tokio::time::Instant, Arc<HashSet<String>>);
+type ScannedSkills = (tokio::time::Instant, Arc<HashMap<String, PathBuf>>);
 /// Workspaces whose skill names are kept.
 const MAX_SKILL_SCANS: usize = 64;
 const SESSION_LIST_TTL: Duration = SESSION_METADATA_TTL;

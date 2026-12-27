@@ -728,6 +728,7 @@ impl BranchSummary {
             }
             Some("message") if self.first_user.is_none() && row["message"]["role"] == "user" => {
                 let text = super::mapper::content_text(row.pointer("/message/content"));
+                let text = crate::agents::skill_mentions::collapse_skill_blocks_to_plain(&text);
                 let text = text.trim();
                 if !text.is_empty() {
                     self.first_user = Some(text.chars().take(TITLE_CHARS).collect());
@@ -1223,6 +1224,29 @@ mod tests {
             Err(AgentError::SessionNotFound(_))
         ));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn session_title_collapses_expanded_skill_blocks_to_plain_mention() {
+        let file = SessionFile {
+            id: "ses-skill".into(),
+            path: PathBuf::new(),
+            cwd: "/workspace/demo".into(),
+            created_ms: 0,
+            modified_ms: 0,
+        };
+        let expanded = concat!(
+            "<skill name=\"weekend-homework\" location=\"/home/ryu/.agents/skills/weekend-homework/SKILL.md\">\n",
+            "# Weekend Homework\nVery long SKILL.md prose...\n",
+            "</skill>\n\n",
+            "把答案做成图片"
+        );
+        let entries = vec![
+            header("ses-skill", "/workspace/demo"),
+            user("u1", None, expanded),
+        ];
+        let info = session_info(&file, &entries, AgentSessionStatus::Idle);
+        assert_eq!(info.title, "$weekend-homework\n\n把答案做成图片");
     }
 
     #[tokio::test]

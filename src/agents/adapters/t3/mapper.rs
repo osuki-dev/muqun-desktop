@@ -298,6 +298,9 @@ pub fn map_catalog(config: &Value) -> AgentCatalog {
                                 description: s(sk, "description").unwrap_or("").to_string(),
                                 slash: false,
                                 autoinvoke: false,
+                                location: s(sk, "path")
+                                    .or_else(|| s(sk, "location"))
+                                    .map(str::to_string),
                             });
                         }
                     }

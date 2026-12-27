@@ -514,8 +514,10 @@ fn message_items(
     let mid = message_id(sort_ms, key);
     match text(message, "role") {
         Some("user") => {
-            let body = content_text(message.get("content"));
-            let attachments = user_image_attachments(message.get("content"), &body);
+            let raw_body = content_text(message.get("content"));
+            let attachments = user_image_attachments(message.get("content"), &raw_body);
+            let body =
+                crate::agents::skill_mentions::collapse_skill_blocks_to_markdown(&raw_body, None);
             if body.is_empty() && attachments.is_none() {
                 return vec![];
             }
@@ -796,6 +798,13 @@ pub(super) fn skills(value: &Value) -> Vec<SkillInfo> {
                 description: text(command, "description").unwrap_or_default().to_string(),
                 slash: false,
                 autoinvoke: false,
+                location: text(command, "location")
+                    .or_else(|| text(command, "path"))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        crate::agents::skill_mentions::resolve_local_skill_file(id, None)
+                            .map(|p| p.to_string_lossy().into_owned())
+                    }),
             })
         })
         .collect()
@@ -2021,5 +2030,41 @@ mod tests {
             env_rows[0].attachments.is_none(),
             "upload envelope is promoted once by promote_uploaded_attachment_suffix without duplicating inline blocks"
         );
+    }
+
+    #[test]
+    fn user_messages_collapse_expanded_skill_blocks_and_keep_attachments() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6qlsAAAAASUVORK5CYII=";
+        let expanded = concat!(
+            "<skill name=\"weekend-homework\" location=\"/home/ryu/.agents/skills/weekend-homework/SKILL.md\">\n",
+            "# Weekend Homework\nFull SKILL.md prose that must never flood the timeline.\n",
+            "</skill>\n\n",
+            "把答案做成图片上传到对应的科目下面"
+        );
+        let entry = json!({
+            "id": "u-skill",
+            "type": "message",
+            "timestamp": "2026-12-27T10:00:00.000Z",
+            "message": {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": expanded },
+                    { "type": "image", "mimeType": "image/png", "data": png_b64 }
+                ]
+            }
+        });
+        let rows = timeline_from_entries(&[entry]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, TimelineRole::User);
+        assert_eq!(
+            rows[0].part,
+            AgentPart::Text {
+                text: "[$weekend-homework](file:///home/ryu/.agents/skills/weekend-homework/SKILL.md)\n\n把答案做成图片上传到对应的科目下面".to_string()
+            }
+        );
+        assert!(rows[0]
+            .attachments
+            .as_ref()
+            .is_some_and(|a| a.len() == 1 && a[0].starts_with("data:image/png;base64,")));
     }
 }

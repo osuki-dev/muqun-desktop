@@ -84,7 +84,8 @@ enum OriginTarget {
 fn prompt_digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
     let body = crate::agents::ports::agent::prompt_display_body(text);
-    hex::encode(Sha256::digest(body.trim().as_bytes()))
+    let plain = crate::agents::skill_mentions::collapse_skill_blocks_to_plain(body);
+    hex::encode(Sha256::digest(plain.trim().as_bytes()))
 }
 
 fn now_ms() -> u64 {

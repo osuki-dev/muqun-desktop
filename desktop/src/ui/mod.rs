@@ -3163,9 +3163,11 @@ impl UiState {
             {
                 continue;
             }
-            let clean = muqun_gateway::agents::ports::agent::without_gateway_prompt_wrappers(raw)
-                .trim()
-                .to_owned();
+            let clean = muqun_gateway::agents::skill_mentions::collapse_skill_blocks_to_plain(
+                muqun_gateway::agents::ports::agent::without_gateway_prompt_wrappers(raw),
+            )
+            .trim()
+            .to_owned();
             let img_paths = parts::images::item_image_paths(self, &scope, item);
             if clean.is_empty() && img_paths.is_empty() {
                 continue;

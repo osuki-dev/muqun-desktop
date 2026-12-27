@@ -2484,6 +2484,92 @@ mod tests {
     }
 
     #[test]
+    fn preview_lookup_roots_resolve_home_and_symlinked_skill_files_while_blocking_private_paths() {
+        let base = asset_test_dir("skill-preview");
+        let home = base.join("home");
+        let workspace = home.join("workspace");
+        let extra_repo = base.join("extra-skill-repo");
+        let outside = base.join("outside");
+        let direct_skill = home.join(".agents/skills/weekend-homework/SKILL.md");
+        let home_repo_skill = home.join("repos/skills/linked-home/SKILL.md");
+        let candidate_skill = extra_repo.join("linked-candidate/SKILL.md");
+        let outside_skill = outside.join("escape/SKILL.md");
+
+        for p in [
+            &workspace,
+            direct_skill.parent().unwrap(),
+            home_repo_skill.parent().unwrap(),
+            candidate_skill.parent().unwrap(),
+            outside_skill.parent().unwrap(),
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(&direct_skill, b"# Weekend Homework\n").unwrap();
+        std::fs::write(&home_repo_skill, b"# Linked Home Skill\n").unwrap();
+        std::fs::write(&candidate_skill, b"# Linked Candidate Skill\n").unwrap();
+        std::fs::write(&outside_skill, b"# Outside Skill\n").unwrap();
+
+        let scan_roots = vec![AssetRoot {
+            path: workspace,
+            session_id: "default".into(),
+            workspace_id: Some("wA".into()),
+            tab_id: None,
+            pane_id: None,
+        }];
+        let roots = preview_lookup_roots(scan_roots, "default", Some(&home), [extra_repo.clone()]);
+
+        let direct = asset_entry_for_path(&direct_skill.to_string_lossy(), &roots)
+            .expect("direct ~/.agents/skills/<name>/SKILL.md should resolve");
+        assert_eq!(direct.name, "SKILL.md");
+        assert_eq!(direct.path, std::fs::canonicalize(&direct_skill).unwrap());
+
+        #[cfg(unix)]
+        {
+            let link_home = home.join(".agents/skills/linked-home/SKILL.md");
+            std::fs::create_dir_all(link_home.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&home_repo_skill, &link_home).unwrap();
+            let resolved_home = asset_entry_for_path(&link_home.to_string_lossy(), &roots)
+                .expect("symlinked skill inside home should resolve");
+            assert_eq!(
+                resolved_home.path,
+                std::fs::canonicalize(&home_repo_skill).unwrap()
+            );
+
+            let link_candidate = home.join(".agents/skills/linked-candidate/SKILL.md");
+            std::fs::create_dir_all(link_candidate.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&candidate_skill, &link_candidate).unwrap();
+            let resolved_candidate =
+                asset_entry_for_path(&link_candidate.to_string_lossy(), &roots)
+                    .expect("symlinked skill inside candidate root should resolve");
+            assert_eq!(
+                resolved_candidate.path,
+                std::fs::canonicalize(&candidate_skill).unwrap()
+            );
+
+            let link_escape = home.join(".agents/skills/escape/SKILL.md");
+            std::fs::create_dir_all(link_escape.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_skill, &link_escape).unwrap();
+            assert!(
+                asset_entry_for_path(&link_escape.to_string_lossy(), &roots).is_none(),
+                "symlink escaping home and candidate roots must be blocked"
+            );
+        }
+
+        // Gateway private config/state files must still be refused even when included in roots.
+        let cfg_dir = crate::platform::store::config_dir().unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let private_file = cfg_dir.join(format!("secret-skill-test-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&private_file, b"{}").unwrap();
+        let roots_with_cfg = preview_lookup_roots(roots, "default", Some(&home), [cfg_dir.clone()]);
+        assert!(
+            asset_entry_for_path(&private_file.to_string_lossy(), &roots_with_cfg).is_none(),
+            "gateway private paths must remain blocked"
+        );
+        std::fs::remove_file(&private_file).ok();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn an_exact_path_lookup_answers_one_asset_or_none_and_never_leaves_the_roots() {
         let base = asset_test_dir("lookup");
         let workspace = base.join("workspace");

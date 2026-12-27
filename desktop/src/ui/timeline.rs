@@ -1375,7 +1375,9 @@ fn message_actions(cx: &Tcx, it: &TimelineItem) -> El {
     let text = match &it.part {
         AgentPart::Text { text } => {
             if it.role == TimelineRole::User {
-                muqun_gateway::agents::ports::agent::prompt_display_body(text).to_string()
+                muqun_gateway::agents::skill_mentions::collapse_skill_blocks_to_plain(
+                    muqun_gateway::agents::ports::agent::prompt_display_body(text),
+                )
             } else {
                 text.clone()
             }

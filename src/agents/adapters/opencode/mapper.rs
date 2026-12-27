@@ -530,6 +530,11 @@ fn map_message_with_budget(
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
+                    location: msg
+                        .get("location")
+                        .or_else(|| msg.get("path"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 },
                 None,
             );
@@ -1543,6 +1548,11 @@ pub fn map_skills(data: &[Value]) -> Vec<SkillInfo> {
                     .get("autoinvoke")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                location: s
+                    .get("location")
+                    .or_else(|| s.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
             })
         })
         .collect()
@@ -2969,10 +2979,16 @@ mod catalog_tests {
         assert_eq!(skills.len(), 3);
         assert!(skills[0].slash, "a slash skill is offered in the menu");
         assert!(!skills[0].autoinvoke);
+        assert_eq!(skills[0].location.as_deref(), Some("/builtin/report.md"));
         assert!(!skills[1].slash, "an absent flag is false");
         assert!(skills[1].autoinvoke);
+        assert_eq!(
+            skills[1].location.as_deref(),
+            Some("/home/ryu/.agents/skills/docs/SKILL.md")
+        );
         assert_eq!(skills[2].description, "", "a skill may have no description");
         assert!(!skills[2].slash && !skills[2].autoinvoke);
+        assert_eq!(skills[2].location.as_deref(), Some("/builtin/opencode.md"));
     }
 
     /// Saved permissions are what an "always allow" left behind, and the app

@@ -589,20 +589,62 @@ pub fn split_unreferenced_images(
     (unref_paths, unref_pending, true)
 }
 
+fn format_user_skill_markdown(cx: &Tcx, text: &str) -> String {
+    let cwd =
+        cx.s.session_by_id(cx.asid)
+            .and_then(|info| info.directory.as_deref());
+    let collapsed =
+        muqun_gateway::agents::skill_mentions::collapse_skill_blocks_to_markdown(text, cwd);
+    if !collapsed.contains('$') {
+        return collapsed;
+    }
+    let Some(view) = cx.s.catalog_for_session(cx.asid) else {
+        return collapsed;
+    };
+    if view.catalog.skills.is_empty() {
+        return collapsed;
+    }
+    let lower_body = collapsed.to_ascii_lowercase();
+    let skill_locations: Vec<(String, String)> = view
+        .catalog
+        .skills
+        .iter()
+        .filter(|skill| !skill.id.is_empty() && lower_body.contains(&skill.id.to_ascii_lowercase()))
+        .filter_map(|skill| {
+            let loc = skill
+                .location
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    muqun_gateway::agents::skill_mentions::resolve_local_skill_file(&skill.id, cwd)
+                        .map(|p| p.to_string_lossy().into_owned())
+                })?;
+            Some((skill.id.clone(), loc))
+        })
+        .collect();
+    if skill_locations.is_empty() {
+        return collapsed;
+    }
+    muqun_gateway::agents::skill_mentions::link_catalog_skill_mentions(&collapsed, &skill_locations)
+}
+
 /// A user message's body, any unreferenced picture gallery, and its full
 /// `(paths, pending)` list for inline `[Image #N]` thumbnail rendering.
 pub fn user_text_parts(cx: &Tcx, item: &TimelineItem) -> (String, Option<El>, Vec<PathBuf>, usize) {
     let AgentPart::Text { text: body } = &item.part else {
         return (String::new(), None, Vec::new(), 0);
     };
-    let clean_body = muqun_gateway::agents::ports::agent::without_gateway_prompt_wrappers(body);
+    let unwrapped = muqun_gateway::agents::ports::agent::without_gateway_prompt_wrappers(body);
+    let clean_body = format_user_skill_markdown(cx, unwrapped);
     let elsewhere = images::elsewhere(cx.s, cx.asid, item, None);
     if !images::carries_images(item) && elsewhere.is_empty() {
-        return (clean_body.to_owned(), None, Vec::new(), 0);
+        return (clean_body, None, Vec::new(), 0);
     }
     let paths = images::item_image_paths(cx.s, cx.asid, item);
     let pending = images::pending_images(item, paths.len());
-    let clean_md = strip_markdown_images(clean_body);
+    let clean_md = strip_markdown_images(&clean_body);
     if cx.s.images.is_some() {
         let (unref_paths, unref_pending, has_inline) =
             split_unreferenced_images(&clean_md, &paths, pending);
@@ -625,8 +667,11 @@ pub fn text_parts(cx: &Tcx, item: &TimelineItem) -> (String, Option<El>) {
         return (String::new(), None);
     };
     let user = item.role == muqun_gateway::agents::TimelineRole::User;
+    let formatted_user;
     let body_ref = if user {
-        muqun_gateway::agents::ports::agent::without_gateway_prompt_wrappers(body)
+        let unwrapped = muqun_gateway::agents::ports::agent::without_gateway_prompt_wrappers(body);
+        formatted_user = format_user_skill_markdown(cx, unwrapped);
+        formatted_user.as_str()
     } else {
         body.as_str()
     };
@@ -1446,47 +1491,90 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
         AgentPart::Skill {
             skill,
             name,
-            text: body,
+            location,
+            ..
         } => {
-            let name = if name.is_empty() { skill } else { name };
-            let open = cx.is_open(id, false);
-            let mut card = plate(k, format!("skill-{id}")).child(
-                k.interactive(
-                    row()
-                        .key("head")
-                        .w_full()
-                        .px(10.0)
-                        .py(7.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(icon(&glyphs::WORKFLOW, 13.0).color(k.c.icon_accent))
-                        .child(
-                            text(cx.t("Skill"))
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_muted),
-                        )
-                        .child(
-                            text(name.clone())
-                                .font(k.ty.ui_compact)
-                                .color(k.c.text_base)
-                                .single_line()
-                                .truncate()
-                                .shrink(),
-                        ),
-                )
-                .cursor(Cursor::Pointer)
-                .on_press(flip(cx.asid, id)),
-            );
-            if open {
-                card = card.child(
-                    col()
-                        .key("body")
-                        .px(12.0)
-                        .pb(12.0)
-                        .child(rich(cx, id, body)),
+            let skill_id = if !skill.trim().is_empty() {
+                skill.trim()
+            } else {
+                name.trim()
+            };
+            let display = skill_id.strip_prefix('$').unwrap_or(skill_id);
+            let pill_label = format!("${display}");
+            let cwd =
+                cx.s.session_by_id(cx.asid)
+                    .and_then(|info| info.directory.as_deref());
+            let resolved_path = location
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    cx.s.catalog_for_session(cx.asid).and_then(|view| {
+                        view.catalog
+                            .skills
+                            .iter()
+                            .find(|s| {
+                                s.id.eq_ignore_ascii_case(display)
+                                    || s.name.eq_ignore_ascii_case(display)
+                            })
+                            .and_then(|s| s.location.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                })
+                .or_else(|| {
+                    muqun_gateway::agents::skill_mentions::resolve_local_skill_file(display, cwd)
+                        .map(|p| p.to_string_lossy().into_owned())
+                });
+            let pill = row()
+                .key("pill")
+                .px(8.0)
+                .py(2.0)
+                .radius(k.radius.sm)
+                .fill(k.c.bg_accent.alpha(if k.dark { 0.20 } else { 0.14 }))
+                .border(1.0, k.c.bg_accent.alpha(if k.dark { 0.36 } else { 0.26 }))
+                .center_y()
+                .child(
+                    text(pill_label.clone())
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_accent)
+                        .single_line(),
                 );
+            let mut head = row()
+                .key("head")
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&glyphs::WORKFLOW, 13.0).color(k.c.icon_accent))
+                .child(
+                    text(cx.t("Skill"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted)
+                        .single_line(),
+                )
+                .child(pill);
+            if let Some(open_path) = resolved_path {
+                head = head.child(el().grow(1.0)).child(
+                    icon(&glyphs::OPEN, 12.0)
+                        .color(k.c.icon_faint)
+                        .a11y_hidden(),
+                );
+                let label = format!("{}: {pill_label}", cx.t("Open file"));
+                let interactive = k
+                    .interactive(head)
+                    .cursor(Cursor::Pointer)
+                    .role("button")
+                    .label(label.clone())
+                    .help(label)
+                    .on_press(move |s: &mut crate::ui::UiState| s.open_timeline_file(&open_path));
+                plate(k, format!("skill-{id}")).child(interactive)
+            } else {
+                plate(k, format!("skill-{id}")).child(head)
             }
-            card
         }
         AgentPart::ModelSwitched { model, .. } => marker(
             cx,
@@ -2442,5 +2530,136 @@ mod tests {
         assert!(parsed
             .detail_markdown
             .contains("_Full report archived in Gateway · 14133 chars_"));
+    }
+
+    #[test]
+    fn user_text_parts_collapses_skill_blocks_and_links_catalog_mentions_safely() {
+        use muqun_gateway::agents::{
+            AgentCatalog, AgentPart, SkillInfo, TimelineItem, TimelineRole,
+        };
+        use rune_kit::Kit;
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = crate::ui::UiState::new(tx);
+        s.selected = Some("ses-1".into());
+        s.catalog = Some(std::sync::Arc::new(crate::hub::CatalogView {
+            catalog: AgentCatalog {
+                skills: vec![
+                    SkillInfo {
+                        id: "weekend-homework".into(),
+                        name: "weekend-homework".into(),
+                        description: "Homework helper".into(),
+                        slash: false,
+                        autoinvoke: false,
+                        location: Some("/home/ryu/.agents/skills/weekend-homework/SKILL.md".into()),
+                    },
+                    SkillInfo {
+                        id: "x".into(),
+                        name: "x".into(),
+                        description: "Single letter guard".into(),
+                        slash: false,
+                        autoinvoke: false,
+                        location: Some("/home/ryu/.agents/skills/x/SKILL.md".into()),
+                    },
+                ],
+                ..AgentCatalog::default()
+            },
+        }));
+        let k = Kit::neutral(false);
+        let cx = super::Tcx::new(&s, &k, "ses-1");
+
+        let expanded = TimelineItem {
+            id: "u1".into(),
+            message_id: "m1".into(),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "<skill name=\"weekend-homework\" location=\"/home/ryu/.agents/skills/weekend-homework/SKILL.md\">\nHuge SKILL.md\n</skill>\n\n把答案做成图片".into(),
+            },
+            seq: 1,
+            updated_ms: 1,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        };
+        let (body, _, _, _) = super::user_text_parts(&cx, &expanded);
+        assert_eq!(
+            body,
+            "[$weekend-homework](file:///home/ryu/.agents/skills/weekend-homework/SKILL.md)\n\n把答案做成图片"
+        );
+
+        let typed = TimelineItem {
+            id: "u2".into(),
+            message_id: "m2".into(),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "$weekend-homework solve $x + y$ and $\\text{卖出价}-\\text{实际成本}$"
+                    .into(),
+            },
+            seq: 2,
+            updated_ms: 2,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        };
+        let (body2, _, _, _) = super::user_text_parts(&cx, &typed);
+        assert_eq!(
+            body2,
+            "[$weekend-homework](file:///home/ryu/.agents/skills/weekend-homework/SKILL.md) solve $x + y$ and $\\text{卖出价}-\\text{实际成本}$"
+        );
+    }
+
+    #[test]
+    fn skill_part_renders_clickable_pill_without_expanding_raw_skill_prose() {
+        use muqun_gateway::agents::{AgentPart, TimelineItem, TimelineRole};
+        use rune::{Env, Runtime};
+        use rune_kit::Kit;
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut rt = Runtime::new(
+            crate::ui::UiState::new(tx),
+            |s: &crate::ui::UiState, _: &mut rune::Cx<crate::ui::UiState>| {
+                let k = Kit::neutral(true);
+                let cx = super::Tcx::new(s, &k, "ses-1");
+                let item = TimelineItem {
+                    id: "sk1".into(),
+                    message_id: "m1".into(),
+                    role: TimelineRole::System,
+                    part: AgentPart::Skill {
+                        skill: "weekend-homework".into(),
+                        name: "weekend-homework".into(),
+                        text: "SECRET RAW SKILL PROSE THAT MUST NEVER RENDER INLINE".into(),
+                        location: Some("/home/ryu/.agents/skills/weekend-homework/SKILL.md".into()),
+                    },
+                    seq: 1,
+                    updated_ms: 1,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                };
+                super::part(&cx, &item)
+            },
+            (720.0, 160.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let nodes = rt.elements();
+        assert!(
+            nodes.iter().any(|n| n.key.as_deref() == Some("skill-sk1")),
+            "skill card should render"
+        );
+        assert!(
+            nodes.iter().any(|n| n.key.as_deref() == Some("pill")),
+            "skill pill should render"
+        );
+        assert!(
+            !nodes.iter().any(|n| n.key.as_deref() == Some("body")),
+            "raw SKILL.md prose body must never be rendered inline"
+        );
     }
 }

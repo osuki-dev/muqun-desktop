@@ -239,21 +239,20 @@ pub fn open_markdown_link(s: &mut UiState, url: &str, tx: &mut rune::Tx) {
         return;
     }
 
-    let file_target = muqun_gateway::agents::message_images::strip_file_or_sandbox_uri(url);
     // Preserve `#L10` / `#L10-L20` line anchors for `open_timeline_file`; strip non-line `#section` fragments.
-    let path = match file_target.rsplit_once('#') {
+    let target = match url.rsplit_once('#') {
         Some((_, frag))
             if frag
                 .strip_prefix('L')
                 .or_else(|| frag.strip_prefix('l'))
                 .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) =>
         {
-            file_target
+            url
         }
         Some((before, _)) => before,
-        None => file_target,
+        None => url,
     };
-    s.open_timeline_file(path);
+    s.open_timeline_file(target);
 }
 
 /// Apply theme-aware math ink, subtle inline pill highlight, and display card styling.
@@ -316,15 +315,79 @@ pub(crate) fn prose_accents(
     k: &Kit,
 ) -> Vec<(std::ops::Range<usize>, rune_kit::markdown::Highlight)> {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    struct LinkSpan {
+        range: std::ops::Range<usize>,
+        heading: bool,
+        emphasis: bool,
+    }
+    struct ActiveLink {
+        dest_url: String,
+        label: String,
+        spans: Vec<LinkSpan>,
+    }
     let mut emphasis = 0_u32;
     let mut heading = false;
+    let mut active_link: Option<ActiveLink> = None;
     let mut ranges = Vec::new();
-    for (event, range) in Parser::new_ext(body, Options::all()).into_offset_iter() {
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    for (event, range) in Parser::new_ext(body, opts).into_offset_iter() {
         match event {
             Event::Start(Tag::Heading { .. }) => heading = true,
             Event::End(TagEnd::Heading(_)) => heading = false,
             Event::Start(Tag::Strong) => emphasis += 1,
             Event::End(TagEnd::Strong) => emphasis = emphasis.saturating_sub(1),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                active_link = Some(ActiveLink {
+                    dest_url: dest_url.into_string(),
+                    label: String::new(),
+                    spans: Vec::new(),
+                });
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some(link) = active_link.take() {
+                    if muqun_gateway::agents::skill_mentions::is_skill_markdown_link(
+                        &link.label,
+                        &link.dest_url,
+                    ) {
+                        for span in link.spans {
+                            ranges.push((
+                                span.range,
+                                rune_kit::markdown::Highlight::new()
+                                    .bg(k.c.bg_accent.alpha(if k.dark { 0.20 } else { 0.14 }))
+                                    .fg(k.c.text_accent)
+                                    .ring(
+                                        k.c.bg_accent.alpha(if k.dark { 0.36 } else { 0.26 }),
+                                        1.0,
+                                    ),
+                            ));
+                        }
+                    } else {
+                        for span in link.spans {
+                            if span.heading || span.emphasis {
+                                ranges.push((
+                                    span.range,
+                                    rune_kit::markdown::Highlight::new()
+                                        .bg(k.c.bg_base.alpha(0.0))
+                                        .fg(k.c.text_base.mix(
+                                            k.c.text_accent,
+                                            if span.heading { 0.85 } else { 0.65 },
+                                        )),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Text(t) | Event::Code(t) if active_link.is_some() => {
+                if let Some(link) = active_link.as_mut() {
+                    link.label.push_str(&t);
+                    link.spans.push(LinkSpan {
+                        range,
+                        heading,
+                        emphasis: emphasis > 0,
+                    });
+                }
+            }
             Event::Text(_) if heading || emphasis > 0 => {
                 ranges.push((
                     range,
@@ -1599,5 +1662,23 @@ on:
             image_quads >= 3,
             "expected all inline and display CJK formulas to render as images, got {image_quads}"
         );
+    }
+
+    #[test]
+    fn prose_accents_highlights_skill_file_links_but_not_regular_web_links() {
+        let k = super::Kit::neutral(true);
+        let body = "[$weekend-homework](file:///home/ryu/.agents/skills/weekend-homework/SKILL.md) and [docs](https://example.com) and [$web](https://example.com/SKILL.md)";
+        let accents = super::prose_accents(body, &k);
+        assert_eq!(accents.len(), 1, "only local skill link should be accented");
+        assert_eq!(&body[accents[0].0.clone()], "$weekend-homework");
+
+        let spaced = "[$my-skill](<file:///home/ryu/my skills (v2)/SKILL.md>)";
+        let spaced_accents = super::prose_accents(spaced, &k);
+        assert_eq!(spaced_accents.len(), 1);
+        let multi = "[$alpha](file:///a/SKILL.md) [$beta](file:///b/SKILL.md)";
+        let multi_accents = super::prose_accents(multi, &k);
+        assert_eq!(multi_accents.len(), 2);
+        assert_eq!(&multi[multi_accents[0].0.clone()], "$alpha");
+        assert_eq!(&multi[multi_accents[1].0.clone()], "$beta");
     }
 }

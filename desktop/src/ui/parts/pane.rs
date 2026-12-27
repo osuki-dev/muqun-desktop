@@ -472,7 +472,9 @@ fn row_targets(item: &TimelineItem) -> (Option<String>, Option<String>) {
     match &item.part {
         AgentPart::Text { text } => {
             let body = if item.role == TimelineRole::User {
-                muqun_gateway::agents::ports::agent::prompt_display_body(text).to_string()
+                muqun_gateway::agents::skill_mentions::collapse_skill_blocks_to_plain(
+                    muqun_gateway::agents::ports::agent::prompt_display_body(text),
+                )
             } else {
                 text.clone()
             };

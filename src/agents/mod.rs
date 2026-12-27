@@ -22,6 +22,7 @@ pub(crate) mod routes;
 pub mod runtime;
 pub(crate) mod session_defaults;
 pub(crate) mod session_routes;
+pub mod skill_mentions;
 pub mod tasks;
 pub mod use_cases;
 pub(crate) mod ws_routes;

@@ -332,28 +332,36 @@ pub fn card(cx: &Tcx, item: &TimelineItem, call: &ToolCall) -> El {
         }
         ToolKind::Subagent => subagent(cx, call, rec.as_ref(), &out, &mut card),
         ToolKind::Skill => {
-            if let Some(name) = tv::meta_str(call, &["name", "title"]) {
+            let meta_name = tv::meta_str(call, &["name", "title"]);
+            if let Some(name) = meta_name {
                 card.title = name.to_string();
             }
-            if let Some(dir) = tv::meta_str(call, &["directory", "dir", "path"]) {
+            let dir = tv::meta_str(call, &["directory", "dir"]);
+            if let Some(dir) = dir.or_else(|| tv::meta_str(call, &["path"])) {
                 card.caption = dir.to_string();
             }
-            let description = rec
-                .as_ref()
-                .and_then(|r| r.get("description"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| out.stdout.clone());
-            if !description.trim().is_empty() {
-                let (shown, hidden) = super::cap_lines(&description, 60);
-                let mut body = col()
-                    .key("skill")
-                    .w_full()
-                    .child(prose(cx, "skill", &shown));
-                if hidden > 0 {
-                    body = body.child(super::more_lines(cx, hidden));
+            let cwd =
+                cx.s.session_by_id(cx.asid)
+                    .and_then(|info| info.directory.as_deref());
+            let skill_name = meta_name
+                .or_else(|| {
+                    rec.as_ref()
+                        .and_then(|r| {
+                            r.get("name")
+                                .or_else(|| r.get("skill"))
+                                .or_else(|| r.get("id"))
+                        })
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| (!card.title.is_empty()).then_some(card.title.as_str()));
+            let skill_file = resolve_skill_tool_file(cx, call, rec.as_ref(), dir, skill_name, cwd);
+            card.body = None;
+            if let Some(file) = skill_file {
+                if card.caption.is_empty() {
+                    card.caption = tv::dirname(&file).to_string();
                 }
-                card.body = Some(body);
+                card.open = Some(file);
+                card.open_file_on_press = true;
             }
         }
         ToolKind::Todo => {
@@ -435,6 +443,70 @@ pub fn card(cx: &Tcx, item: &TimelineItem, call: &ToolCall) -> El {
     }
     card.state = card_state(cx, call, failed);
     card.build(cx)
+}
+
+fn resolve_skill_tool_file(
+    cx: &Tcx,
+    call: &ToolCall,
+    rec: Option<&Map<String, Value>>,
+    dir: Option<&str>,
+    skill_name: Option<&str>,
+    cwd: Option<&str>,
+) -> Option<String> {
+    let normalize_candidate = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = std::path::Path::new(trimmed);
+        if path.is_dir() {
+            let nested = path.join("SKILL.md");
+            if nested.is_file() {
+                return Some(nested.to_string_lossy().into_owned());
+            }
+        }
+        Some(trimmed.to_owned())
+    };
+
+    if let Some(meta_path) = tv::meta_str(call, &["location", "path", "file"]) {
+        if let Some(found) = normalize_candidate(meta_path) {
+            return Some(found);
+        }
+    }
+    if let Some(input_path) = rec.and_then(|r| {
+        r.get("location")
+            .or_else(|| r.get("path"))
+            .or_else(|| r.get("file"))
+            .and_then(Value::as_str)
+    }) {
+        if let Some(found) = normalize_candidate(input_path) {
+            return Some(found);
+        }
+    }
+    if let Some(dir) = dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("{}/SKILL.md", dir.trim_end_matches(['/', '\\'])));
+    }
+    if let Some(name) = skill_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let bare = name.strip_prefix('$').unwrap_or(name);
+        if let Some(loc) = cx.s.catalog_for_session(cx.asid).and_then(|view| {
+            view.catalog
+                .skills
+                .iter()
+                .find(|s| s.id.eq_ignore_ascii_case(bare) || s.name.eq_ignore_ascii_case(bare))
+                .and_then(|s| s.location.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }) {
+            return Some(loc);
+        }
+        if let Some(local) =
+            muqun_gateway::agents::skill_mentions::resolve_local_skill_file(bare, cwd)
+        {
+            return Some(local.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn count_chip(cx: &Tcx, call: &ToolCall, card: &mut ToolCard, counted: usize) {
@@ -937,4 +1009,95 @@ pub fn shell_part(cx: &Tcx, item: &TimelineItem) -> El {
     }
     card.body = Some(body);
     card.build(cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use muqun_gateway::agents::{TimelineRole, ToolCallStatus, ToolTime};
+    use serde_json::json;
+
+    fn sample_skill_call() -> ToolCall {
+        ToolCall {
+            id: "tc-skill".into(),
+            name: "skill".into(),
+            title: Some("weekend-homework".into()),
+            input: json!({"name": "weekend-homework"}),
+            output: Some(json!(
+                "VERY LONG RAW SKILL.MD PROSE THAT MUST NOT RENDER INLINE"
+            )),
+            content: None,
+            metadata: Some(json!({
+                "name": "weekend-homework",
+                "dir": "/home/ryu/.agents/skills/weekend-homework"
+            })),
+            state: ToolCallStatus::Completed,
+            status: ToolCallStatus::Completed,
+            error: None,
+            child_session_id: None,
+            background: false,
+            input_partial: None,
+            truncated: false,
+            time: ToolTime::default(),
+        }
+    }
+
+    #[test]
+    fn skill_tool_card_never_expands_prose_and_resolves_skill_file_to_open() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let state = UiState::new(tx);
+        let k = rune_kit::Kit::neutral(true);
+        let cx = Tcx::new(&state, &k, "ses-1");
+        let call = sample_skill_call();
+        let rec = tv::input_record(&call);
+        let dir = tv::meta_str(&call, &["directory", "dir"]);
+        let resolved = resolve_skill_tool_file(
+            &cx,
+            &call,
+            rec.as_ref(),
+            dir,
+            Some("weekend-homework"),
+            None,
+        );
+        assert_eq!(
+            resolved.as_deref(),
+            Some("/home/ryu/.agents/skills/weekend-homework/SKILL.md")
+        );
+
+        let (tx2, _rx2) = crate::model::commands::channel();
+        let mut rt = rune::Runtime::new(
+            UiState::new(tx2),
+            |s: &UiState, _: &mut rune::Cx<UiState>| {
+                let k = rune_kit::Kit::neutral(true);
+                let cx = Tcx::new(s, &k, "ses-1");
+                let call = sample_skill_call();
+                let item = TimelineItem {
+                    id: "item-skill".into(),
+                    message_id: "m1".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Tool(call.clone()),
+                    seq: 1,
+                    updated_ms: 1,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                };
+                card(&cx, &item, &call)
+            },
+            (720.0, 120.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let nodes = rt.elements();
+        assert!(
+            !nodes.iter().any(|n| n.key.as_deref() == Some("body")),
+            "Skill tool row must not render expanded SKILL.md prose body"
+        );
+        assert!(
+            !nodes.iter().any(|n| n.key.as_deref() == Some("chevron")),
+            "Skill tool row opens SKILL.md on press instead of expanding a disclosure chevron"
+        );
+    }
 }

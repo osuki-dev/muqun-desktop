@@ -1291,7 +1291,10 @@ async fn an_activated_skill_reaches_the_timeline_from_the_event_alone() {
     assert_eq!(row.id, "msg_0b2799099001haVr31cWxhQSIK:p0");
     assert_eq!(row.message_id, "msg_0b2799099001haVr31cWxhQSIK");
     assert_eq!(row.role, TimelineRole::System);
-    let AgentPart::Skill { skill, name, text } = &row.part else {
+    let AgentPart::Skill {
+        skill, name, text, ..
+    } = &row.part
+    else {
         unreachable!("filtered above");
     };
     assert_eq!(skill, "docs", "the event's `id` is the skill id");
