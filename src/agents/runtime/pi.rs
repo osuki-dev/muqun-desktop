@@ -230,6 +230,7 @@ pub(super) fn pi_features(approvals: bool) -> crate::discovery::AgentFeatures {
             ("accountLimits".into(), serde_json::json!(true)),
             ("savedPermissions".into(), serde_json::json!(false)),
             ("scopedSessionCredentials".into(), serde_json::json!(true)),
+            ("promptSteering".into(), serde_json::json!(true)),
         ]),
     }
 }
@@ -479,6 +480,11 @@ mod tests {
             let info = runtime.pi_discovery().await;
             assert_eq!(info.status, status, "{json}");
             assert_eq!(info.features.tool_approvals, asks, "{json}");
+            assert_eq!(
+                info.features.extra.get("promptSteering"),
+                Some(&serde_json::json!(true)),
+                "{json}"
+            );
             assert_eq!(
                 info.endpoint.as_deref(),
                 (status != Disabled).then_some(pi::ENDPOINT)
