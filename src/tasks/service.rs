@@ -1754,7 +1754,13 @@ impl TaskService {
             .await?;
         for id in ids {
             if let Some(task) = self.store.get(&TaskId(id)).await? {
-                if task.kind == TaskKind::Delegation && task.created_by == *by {
+                let unconfirmed_ghost = task.state == TaskState::Failed
+                    && task
+                        .summary
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with(" did not confirm the task"));
+                if task.kind == TaskKind::Delegation && task.created_by == *by && !unconfirmed_ghost
+                {
                     return Ok(Some(self.present(&task).await));
                 }
             }
@@ -1789,7 +1795,13 @@ impl TaskService {
             .await?;
         for id in ids {
             if let Some(task) = self.store.get(&TaskId(id)).await? {
-                if task.kind == TaskKind::Delegation && task.created_by == *by {
+                let unconfirmed_ghost = task.state == TaskState::Failed
+                    && task
+                        .summary
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with(" did not confirm the task"));
+                if task.kind == TaskKind::Delegation && task.created_by == *by && !unconfirmed_ghost
+                {
                     return Ok(Some(self.present(&task).await));
                 }
             }

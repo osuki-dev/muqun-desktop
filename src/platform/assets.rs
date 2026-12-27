@@ -1368,7 +1368,11 @@ async fn asset_response(
     headers: HeaderMap,
     download: bool,
 ) -> ApiResult<Response> {
-    require_device(&state, &headers)?;
+    let caller = crate::platform::http::require_device_or_peer(&state, &headers)?;
+    let is_peer_gateway = caller.kind == crate::connectivity::authority::DeviceKind::Gateway;
+    if is_peer_gateway && !state.peers.accepts_delegations() {
+        return Err(crate::platform::http::peer_forbidden());
+    }
 
     let mut entry = lock_assets(&state)?.get(&asset_id);
     // An image agent text embeds by path, which this gateway resolved for a
@@ -1381,7 +1385,7 @@ async fn asset_response(
             return serve_message_image(asset_id, image, download, headers).await;
         }
     }
-    if entry.is_none() {
+    if entry.is_none() && !is_peer_gateway {
         // Cold start: the app may hold an id from before a restart, so rebuild
         // the index from the live sessions once before answering. Uploads
         // are not under any pane's cwd -- they are the gateway's own

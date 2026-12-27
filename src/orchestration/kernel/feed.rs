@@ -488,33 +488,67 @@ pub(crate) async fn item_workspace(state: &AppState, run: &Run, item: Option<&st
             }
         }
     }
+    if cwd.is_none() {
+        cwd = run
+            .state
+            .items
+            .iter()
+            .find(|it| it.task_id == item_id)
+            .and_then(|it| it.worktree.as_ref())
+            .map(|wt| wt.dir.clone())
+            .filter(|c| !c.trim().is_empty());
+    }
     Workspace {
         machine,
         cwd: cwd.unwrap_or(lead_place.cwd),
     }
 }
 
-/// Resolve the workspace where a verification `command` executes:
-/// - for a specific Bot item (`Some(task_id)`), that item's own workspace;
-/// - for the final gate (`None`), if every active item declaring `command` in
-///   `spec.verify` resolves to the same workspace, run `command` in that
-///   workspace (supporting cross-repo / worktree delegations); otherwise use
-///   the Lead's workspace.
-pub(crate) async fn verify_workspace(
+/// One workspace where a `verify` command runs, together with the `(task_id, title)`
+/// items that declared that command in this workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifyTarget {
+    pub place: Workspace,
+    pub owners: Vec<(String, String)>,
+}
+
+/// Resolve every workspace where a verification `command` must execute:
+/// - for a specific Bot item (`Some(task_id)`), that item's own `effective_cwd`
+///   workspace;
+/// - for the final gate (`None`), every distinct workspace among active items
+///   declaring `command` in `spec.verify` (so parallel worktree Bots sharing
+///   e.g. `bun run typecheck` each run in their own worktree instead of falling
+///   back to an unrelated dirty main checkout); falls back to the Lead's
+///   workspace only when no active item declares `command`.
+pub(crate) async fn verify_targets(
     state: &AppState,
     run: &Run,
     item: Option<&str>,
     raw_command: &str,
-) -> Workspace {
-    if item.map(str::trim).is_some_and(|s| !s.is_empty()) {
-        return item_workspace(state, run, item).await;
+) -> Vec<VerifyTarget> {
+    if let Some(item_id) = item.map(str::trim).filter(|s| !s.is_empty()) {
+        let place = item_workspace(state, run, Some(item_id)).await;
+        let title = run
+            .state
+            .items
+            .iter()
+            .find(|it| it.task_id == item_id)
+            .map(|it| it.title.trim().to_owned())
+            .unwrap_or_default();
+        return vec![VerifyTarget {
+            place,
+            owners: vec![(item_id.to_owned(), title)],
+        }];
     }
     let lead_place = workspace(state, run).await;
     let needle = raw_command.trim();
     if needle.is_empty() {
-        return lead_place;
+        return vec![VerifyTarget {
+            place: lead_place,
+            owners: Vec::new(),
+        }];
     }
-    let mut places: Vec<Workspace> = Vec::new();
+    let mut targets: Vec<VerifyTarget> = Vec::new();
     for it in &run.state.items {
         if matches!(
             it.status,
@@ -528,16 +562,45 @@ pub(crate) async fn verify_workspace(
             } else {
                 item_workspace(state, run, Some(&it.task_id)).await
             };
-            if !places.contains(&place) {
-                places.push(place);
+            let owner = (it.task_id.clone(), it.title.trim().to_owned());
+            if let Some(existing) = targets.iter_mut().find(|t| t.place == place) {
+                if !existing.owners.contains(&owner) {
+                    existing.owners.push(owner);
+                }
+            } else {
+                targets.push(VerifyTarget {
+                    place,
+                    owners: vec![owner],
+                });
             }
         }
     }
-    if places.len() == 1 {
-        places.remove(0)
+    if targets.is_empty() {
+        vec![VerifyTarget {
+            place: lead_place,
+            owners: Vec::new(),
+        }]
     } else {
-        lead_place
+        targets
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_workspace(
+    state: &AppState,
+    run: &Run,
+    item: Option<&str>,
+    raw_command: &str,
+) -> Workspace {
+    verify_targets(state, run, item, raw_command)
+        .await
+        .into_iter()
+        .next()
+        .map(|t| t.place)
+        .unwrap_or_else(|| Workspace {
+            machine: None,
+            cwd: run.request.cwd.clone(),
+        })
 }
 
 /// The version of run `run`'s workspace(s) now, read where they are; `None`
@@ -1278,7 +1341,8 @@ mod tests {
     async fn verify_workspace_and_fingerprint_follow_cross_repo_subtasks() {
         let repo_a = tempfile::tempdir().unwrap();
         let repo_b = tempfile::tempdir().unwrap();
-        for dir in [repo_a.path(), repo_b.path()] {
+        let repo_c = tempfile::tempdir().unwrap();
+        for dir in [repo_a.path(), repo_b.path(), repo_c.path()] {
             for args in [
                 &["init"][..],
                 &["config", "user.email", "test@example.com"][..],
@@ -1313,6 +1377,7 @@ mod tests {
         let now = crate::tasks::domain::now_ms();
         let cwd_a = repo_a.path().to_string_lossy().into_owned();
         let cwd_b = repo_b.path().to_string_lossy().into_owned();
+        let cwd_c = repo_c.path().to_string_lossy().into_owned();
         let bot_id = state
             .tasks
             .insert_for_test(&Task {
@@ -1320,6 +1385,36 @@ mod tests {
                 kind: TaskKind::Delegation,
                 goal: "app fix".into(),
                 cwd: Some(cwd_b.clone()),
+                binding: TaskBinding::None,
+                state: TaskState::Done,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "dev".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+        let bot2_id = state
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_cross_bot_2".into()),
+                kind: TaskKind::Delegation,
+                goal: "worktree 2 fix".into(),
+                cwd: Some(cwd_c.clone()),
                 binding: TaskBinding::None,
                 state: TaskState::Done,
                 summary: None,
@@ -1358,22 +1453,49 @@ mod tests {
             "created_ms": now,
             "task_id": null,
             "state": {
-                "items": [{
-                    "task_id": bot_id.0,
-                    "role": "bot",
-                    "title": "App Bot",
-                    "status": { "kind": "settled", "state": "done" },
-                    "attempt": 1,
-                    "spec": {
-                        "verify": ["npx tsc --noEmit"]
+                "items": [
+                    {
+                        "task_id": bot_id.0,
+                        "role": "bot",
+                        "title": "App Bot",
+                        "status": { "kind": "settled", "state": "done" },
+                        "attempt": 1,
+                        "spec": {
+                            "verify": ["npx tsc --noEmit", "bun run typecheck"]
+                        }
+                    },
+                    {
+                        "task_id": bot2_id.0,
+                        "role": "bot",
+                        "title": "Card Worktree Bot",
+                        "status": { "kind": "settled", "state": "done" },
+                        "attempt": 1,
+                        "spec": {
+                            "verify": ["bun run typecheck"]
+                        }
                     }
-                }]
+                ]
             }
         }))
         .unwrap();
 
         let tsc_place = verify_workspace(&state, &run, None, "npx tsc --noEmit").await;
         assert_eq!(tsc_place.cwd, cwd_b);
+
+        // Two worktree Bots declaring the same `bun run typecheck` run in each
+        // Bot's own worktree (`cwd_b` and `cwd_c`), never falling back to the
+        // main checkout (`cwd_a`).
+        let shared_targets = verify_targets(&state, &run, None, "bun run typecheck").await;
+        assert_eq!(
+            shared_targets
+                .iter()
+                .map(|t| (t.place.cwd.as_str(), t.owners[0].1.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (cwd_b.as_str(), "App Bot"),
+                (cwd_c.as_str(), "Card Worktree Bot"),
+            ]
+        );
 
         let cargo_place = verify_workspace(&state, &run, None, "cargo test").await;
         assert_eq!(cargo_place.cwd, cwd_a);

@@ -1539,7 +1539,7 @@ fn pool_rule(
         return Err(PoolRefusal::new(
             PoolReason::Model,
             format!(
-                "agent `{named}` takes only these models in this run's pools: {} (omit model and variant on new delegations to use the current pool default)",
+                "agent `{named}` takes only these models in this run's pools: {} (omit model and variant on new delegations to use the current pool default; pools are configured in Shepherd Settings -> Model Pools or GET/PUT /api/orchestrations/settings and inspectable via tasks.read(what: \"pools\"); `<agent>/default` uses that agent's host-configured default model)",
                 offered.join(", ")
             ),
         ));

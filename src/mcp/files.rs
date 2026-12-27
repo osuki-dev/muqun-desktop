@@ -403,6 +403,81 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
+
+    #[tokio::test]
+    async fn delegated_peer_can_read_presented_asset_bytes_until_delegations_are_disabled() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+        let home = std::env::var("HOME").unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("muqun-peer-img-")
+            .tempdir_in(&home)
+            .unwrap();
+        let img_path = scratch.path().join("shot.png");
+        std::fs::write(&img_path, png_bytes).unwrap();
+
+        let state = crate::test_state(
+            "admin",
+            vec![crate::test_support::test_peer_device("peer", "peer-token")],
+        );
+        let app = crate::platform::assets::mount(mount(Router::new())).with_state(state.clone());
+
+        let presented = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mcp/files/present")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer peer-token")
+                    .body(Body::from(
+                        json!({ "path": img_path.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(presented.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(presented.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        let asset_id = payload["files"][0]["id"].as_str().unwrap();
+
+        let content_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/assets/{asset_id}/content"))
+                    .header("authorization", "Bearer peer-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(content_resp.status(), StatusCode::OK);
+        let fetched = axum::body::to_bytes(content_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(fetched.as_ref(), png_bytes);
+
+        state.peers.set_accepts_delegations(false).unwrap();
+        let denied = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/assets/{asset_id}/content"))
+                    .header("authorization", "Bearer peer-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
 }
 
 /// Output references are UI hints, never grants: nothing is read until the

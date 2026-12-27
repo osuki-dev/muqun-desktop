@@ -733,16 +733,29 @@ async fn read(
     let task_id = TaskId(id);
     let (task, events) = state.tasks.history(&by, &task_id).await.map_err(failed)?;
     if let Ok(Some(raw)) = state.tasks.task(&task_id).await {
-        if raw.kind == crate::tasks::domain::TaskKind::Command
-            && matches!(raw.binding, TaskBinding::Pane { .. })
-            && !raw.state.is_terminal()
-        {
-            if let Ok(handle) = state.tasks.poll_once(&state, &raw).await {
-                return Ok(Json(json!({
-                    "task": state.tasks.present(&handle.task).await,
-                    "events": events,
-                    "stdout_tail": handle.stdout_tail,
-                })));
+        if raw.kind == crate::tasks::domain::TaskKind::Command {
+            if matches!(raw.binding, TaskBinding::Pane { .. }) && !raw.state.is_terminal() {
+                if let Ok(handle) = state.tasks.poll_once(&state, &raw).await {
+                    return Ok(Json(json!({
+                        "task": state.tasks.present(&handle.task).await,
+                        "events": events,
+                        "stdout_tail": handle.stdout_tail,
+                    })));
+                }
+            } else if raw.state.is_terminal() {
+                if let Some((first, tail)) = raw
+                    .summary
+                    .as_deref()
+                    .and_then(|summary| summary.split_once('\n'))
+                    .filter(|(first, _)| first.starts_with("exit "))
+                {
+                    let _ = first;
+                    return Ok(Json(json!({
+                        "task": task,
+                        "events": events,
+                        "stdout_tail": tail,
+                    })));
+                }
             }
         }
     }

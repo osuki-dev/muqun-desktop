@@ -416,25 +416,99 @@ pub(crate) async fn command_result(state: &AppState, task: &Task) -> Option<(Opt
     Some((there.exit_code, tail))
 }
 
-/// The reference a new mirror keeps: the kernel's own, which finds it again
-/// after a restart, else a new one.
+/// The reference a new mirror keeps: the caller's explicit idempotency/auto
+/// reference or the kernel's own effect reference, else a new random nonce.
 fn mirror_ref(asked: Option<&str>) -> String {
     asked
-        .filter(|asked| crate::orchestration::kernel::store::is_reserved_ref(asked))
+        .map(str::trim)
+        .filter(|asked| !asked.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
 }
 
-/// The reference a mirror sends with its create: its own, but for one of the
-/// kernel's (which another computer refuses, and which names this
-/// computer's run) a digest of it, the same every time.
+/// The reference a mirror sends with its create: its own when already a plain
+/// peer-safe token, or a deterministic hex SHA-256 digest for kernel-reserved
+/// references and prefixed MCP idempotency keys (`idem:...`, `auto:...`).
 fn sent_ref(kept: &str) -> String {
     use sha2::{Digest, Sha256};
-    if !crate::orchestration::kernel::store::is_reserved_ref(kept) {
+    let safe_plain = !crate::orchestration::kernel::store::is_reserved_ref(kept)
+        && !kept.is_empty()
+        && kept.len() <= 64
+        && kept
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if safe_plain {
         return kept.to_owned();
     }
     let digest = Sha256::digest(kept.as_bytes());
     digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reconcile an unconfirmed peer delegation mirror (`Dispatching` with empty
+/// `remote_task_id`) when the caller retries with the same `idempotency_key`:
+/// - if the task exists on the peer, bind `remote_task_id` immediately and
+///   return the updated [`TaskView`] so the retry deduplicates cleanly;
+/// - if the peer answers `own_tasks()` without a match after the initial 5s
+///   connect grace window, mark the orphaned mirror failed (`NOT_CONFIRMED`)
+///   and return `None` so the caller can re-dispatch instead of being stuck in
+///   `dispatching`.
+pub(crate) async fn reconcile_unconfirmed_on_retry(
+    state: &AppState,
+    id: &TaskId,
+) -> Option<TaskView> {
+    const RETRY_GRACE_MS: u64 = 5_000;
+    let mirror = state.tasks.task(id).await.ok().flatten()?;
+    let TaskBinding::Peer {
+        ref peer_id,
+        ref remote_task_id,
+        ..
+    } = mirror.binding
+    else {
+        return Some(state.tasks.present(&mirror).await);
+    };
+    if mirror.state != TaskState::Dispatching || !remote_task_id.is_empty() {
+        return Some(state.tasks.present(&mirror).await);
+    }
+    let Some(peer) = state.peers.get(peer_id).await else {
+        return Some(state.tasks.present(&mirror).await);
+    };
+    let Ok(client) = PeerClient::for_peer(&peer) else {
+        return Some(state.tasks.present(&mirror).await);
+    };
+    match client.own_tasks().await {
+        Ok(theirs) => {
+            if let Some(remote) = theirs.into_iter().find(|task| sent_for(&mirror, task)) {
+                let (agent, model) = reported_agent(&mirror);
+                let bound = with_agent(binding(&peer, remote.task_id.clone()), agent, model);
+                if let Ok(updated) = state
+                    .tasks
+                    .move_to(
+                        &mirror.id,
+                        TaskChange {
+                            binding: Some(bound),
+                            to: TaskState::Dispatching,
+                            source: SOURCE.into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    apply(state, &updated, &remote).await;
+                }
+                let refreshed = state.tasks.task(id).await.ok().flatten().unwrap_or(mirror);
+                return Some(state.tasks.present(&refreshed).await);
+            }
+            if now_ms().saturating_sub(mirror.created_ms) >= RETRY_GRACE_MS {
+                state
+                    .tasks
+                    .record_failure(&mirror, ended(&mirror, NOT_CONFIRMED))
+                    .await;
+                return None;
+            }
+            Some(state.tasks.present(&mirror).await)
+        }
+        Err(_) => Some(state.tasks.present(&mirror).await),
+    }
 }
 
 /// Whether `theirs` is the task `mirror`'s create opened over there.
@@ -1898,13 +1972,24 @@ mod tests {
             .await
             .is_none());
 
-        // It ends there: the wait here answers its exit code and tail.
+        // Unnamed remote commands must not register an unsolicited wake-up notice.
+        assert!(
+            coding.tasks.notice_of(&mirror_id).await.is_none(),
+            "unnamed remote exec.run should not register an async task notice"
+        );
+
+        // It ends there with output exceeding TaskView's 240-char one-line summary cap:
+        // the wait here answers its exit code and full un-truncated tail.
+        let full_output = format!(
+            "Documents\n{}Notes.txt\n",
+            "ffmpeg-progress-line-0123456789\n".repeat(12)
+        );
         mini.tasks
             .move_to(
                 &remote_id,
                 TaskChange {
                     to: TaskState::Done,
-                    summary: Some("exit 0\nDocuments\nNotes.txt\n".into()),
+                    summary: Some(format!("exit 0\n{full_output}")),
                     exit_code: Some(0),
                     source: "test".into(),
                     ..Default::default()
@@ -1920,10 +2005,7 @@ mod tests {
             .unwrap();
         assert_eq!(waited.task.state, TaskState::Done);
         assert_eq!(waited.task.exit_code, Some(0));
-        assert_eq!(
-            waited.stdout_tail.as_deref(),
-            Some("Documents\nNotes.txt\n")
-        );
+        assert_eq!(waited.stdout_tail.as_deref(), Some(full_output.as_str()));
         // A caller may wait only after the result frame has already arrived.
         // Finished mirrors must still return the command output on reread.
         let reread = coding
@@ -2505,6 +2587,122 @@ mod tests {
         assert_eq!(
             mini_deliveries.lock().unwrap().as_slice(),
             &[Some("steer".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_delegation_preserves_idempotency_key_and_recovers_unconfirmed_dispatching_mirror(
+    ) {
+        use crate::mcp::tokens::{AssistantSession, TokenBinding};
+        use crate::mcp::tools::{DelegateArgs, MuqunMcp};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+        let mut claude = FakeAgent::new("claude")
+            .with_sessions(&[("ses_mini_idem_1", 1), ("ses_mini_idem_2", 2)]);
+        claude.scoped = Some(Default::default());
+        mini.agent_runtime.attach_for_test(claude.manager()).await;
+        let url = serve(peer_router(mini.clone())).await;
+
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &url, Some(now_ms())))
+            .await;
+
+        let session = AssistantSession {
+            token_id: "tok-%1".into(),
+            binding: TokenBinding::Pane {
+                session_id: "default".into(),
+                pane_id: "%1".into(),
+            },
+            label: "test".into(),
+            expires_ms: None,
+        };
+        let mcp = MuqunMcp::new(coding.clone(), session);
+        let args = || DelegateArgs {
+            goal: "Audit tablet navigation".into(),
+            machine: Some("mini".into()),
+            agent_id: Some("claude".into()),
+            idempotency_key: Some("t7-audit-tablet".into()),
+            ..Default::default()
+        };
+
+        let first_raw =
+            serde_json::to_value(mcp.tasks_delegate(Parameters(args())).await.unwrap()).unwrap();
+        let first: Value =
+            serde_json::from_str(first_raw["content"][0]["text"].as_str().unwrap()).unwrap();
+        let first_id = first["task_id"].as_str().unwrap().to_owned();
+        assert!(first.get("deduplicated").is_none(), "{first}");
+
+        // Retrying with the same idempotency_key returns the existing remote mirror.
+        let retry_raw =
+            serde_json::to_value(mcp.tasks_delegate(Parameters(args())).await.unwrap()).unwrap();
+        let retry: Value =
+            serde_json::from_str(retry_raw["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(retry["task_id"].as_str(), Some(first_id.as_str()));
+        assert_eq!(retry["deduplicated"], json!(true));
+
+        // Simulate an earlier timed-out create that never reached `mini` (`remote_task_id` empty,
+        // created 10s ago): retrying marks the orphaned ghost failed and dispatches once.
+        let ghost_id = coding
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_ghost_unconfirmed".into()),
+                kind: TaskKind::Delegation,
+                goal: "Ghost attempt".into(),
+                cwd: None,
+                binding: TaskBinding::Peer {
+                    peer_id: "srv-mini".into(),
+                    peer_server_id: "srv-mini".into(),
+                    remote_task_id: String::new(),
+                    peer_name: "mini".into(),
+                    agent_id: Some("claude".into()),
+                    model: None,
+                },
+                state: TaskState::Dispatching,
+                summary: None,
+                exit_code: None,
+                created_by: owner(&coding, &TaskId(first_id)).await,
+                created_ms: now_ms().saturating_sub(10_000),
+                updated_ms: now_ms().saturating_sub(10_000),
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: Some("idem:t7-ghost-key".into()),
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+
+        let recovered_raw = serde_json::to_value(
+            mcp.tasks_delegate(Parameters(DelegateArgs {
+                goal: "Recovered tablet audit".into(),
+                machine: Some("mini".into()),
+                agent_id: Some("claude".into()),
+                idempotency_key: Some("t7-ghost-key".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let recovered: Value =
+            serde_json::from_str(recovered_raw["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_ne!(recovered["task_id"].as_str(), Some(ghost_id.0.as_str()));
+        assert_eq!(
+            coding.tasks.get_for_test(&ghost_id).await.state,
+            TaskState::Failed
         );
     }
 

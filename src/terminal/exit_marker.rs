@@ -217,6 +217,24 @@ pub(crate) fn output_after_command<'a>(text: &'a str, job_id: &str) -> &'a str {
     }
 }
 
+/// Strip any remaining echoed remote command prefix ending in `job_id` from a
+/// peer's `stdout_tail` (including when an 80-column terminal wrapped inside
+/// `muqun-exit:%s` or `job_id`).
+pub(crate) fn strip_echoed_command_tail<'a>(text: &'a str, job_id: Option<&str>) -> &'a str {
+    let Some(job_id) = job_id.filter(|id| !id.is_empty()) else {
+        return text;
+    };
+    if rfind_echoed_format_end(text).is_some() {
+        return output_after_command(text, job_id);
+    }
+    if let Some(job_end) = find_echoed_job_id_end(text, job_id) {
+        return text[job_end..]
+            .split_once('\n')
+            .map_or("", |(_, after)| after);
+    }
+    text
+}
+
 /// `text` without its marker lines: what a client is shown of a pane.
 pub(crate) fn strip_exit_markers(text: &str) -> Cow<'_, str> {
     if !text.lines().any(|line| parse_marker(line).is_some()) {
@@ -487,5 +505,18 @@ mod tests {
         assert!(!text.contains("pager started"));
         assert!(output_after_command(&text, "t_pager").contains("git version"));
         assert_eq!(find_exit_after_command(&text, "t_pager"), Some(0));
+    }
+
+    #[test]
+    fn strip_echoed_command_tail_removes_soft_wrapped_remote_job_id_prefix() {
+        let wrapped = "ffmpeg -y -i clip.mp4 out.png' t_rmt80col\r\nWrapJob99\nframe=12\ndone=ok\n";
+        assert_eq!(
+            strip_echoed_command_tail(wrapped, Some("t_rmt80colWrapJob99")),
+            "frame=12\ndone=ok\n"
+        );
+        assert_eq!(
+            strip_echoed_command_tail("plain stdout\n", Some("t_rmt80colWrapJob99")),
+            "plain stdout\n"
+        );
     }
 }

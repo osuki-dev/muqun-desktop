@@ -590,8 +590,19 @@ fn command_result(handle: RunHandle) -> Value {
 
 fn sanitize_waited(waited: &mut crate::tasks::service::Waited) -> Vec<String> {
     let mut key_errors = Vec::new();
+    let remote_task_id = match &waited.task.binding {
+        TaskBinding::Peer { remote_task_id, .. } if !remote_task_id.is_empty() => {
+            Some(remote_task_id.clone())
+        }
+        _ => None,
+    };
     if let Some(ref mut tail) = waited.stdout_tail {
-        let reduced = super::reducer::reduce_command_output(tail, waited.task.exit_code, 8 * 1024);
+        let stripped = crate::terminal::exit_marker::strip_echoed_command_tail(
+            tail,
+            remote_task_id.as_deref(),
+        );
+        let reduced =
+            super::reducer::reduce_command_output(stripped, waited.task.exit_code, 8 * 1024);
         *tail = reduced.stdout_tail;
         key_errors.extend(reduced.key_errors);
     }
@@ -1543,6 +1554,99 @@ pub(crate) fn builtin_tool_previews() -> Vec<super::hub::UpstreamToolPreview> {
 
 #[tool_router(router = tool_router)]
 impl MuqunMcp {
+    async fn attach_run_delegation_policy(&self, manifest: &mut Value, machine_arg: Option<&str>) {
+        if !manifest.is_object() {
+            return;
+        }
+        let call = lineage::Call {
+            tool: "fleet.describe",
+            args: Vec::new(),
+        };
+        let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
+        let run_id = match run_caller {
+            Some(ref rc) => Some(rc.run_id.clone()),
+            None => {
+                let by = lineage::requested(&self.state, &self.session, &call).await;
+                match by.parent {
+                    Some(ref pid) => self.state.tasks.run_of(pid).await.ok().flatten(),
+                    None => None,
+                }
+            }
+        };
+        let Some(run_id) = run_id else {
+            return;
+        };
+        let Ok(Some(run)) = crate::orchestration::store::read(&self.state.db, run_id).await else {
+            return;
+        };
+        if run.request.agent_pool.is_empty() && run.request.shepherd_pool.is_empty() {
+            return;
+        }
+        let config = &self.state.config;
+        let querying_self = is_self(
+            machine_arg,
+            &config.server_id,
+            &config.label,
+            &self.state.peers.selectors(),
+        );
+        let machine_label = manifest
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| machine_arg.unwrap_or("self"));
+        let mut allowed = Vec::new();
+        for spec in run
+            .request
+            .agent_pool
+            .iter()
+            .chain(run.request.shepherd_pool.iter())
+        {
+            let spec_machine = spec
+                .machine
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let matches_machine = match (querying_self, spec_machine) {
+                (true, None) => true,
+                (true, Some(m)) => {
+                    m.eq_ignore_ascii_case("self")
+                        || m.eq_ignore_ascii_case(&config.label)
+                        || m == config.server_id
+                }
+                (false, None) => true,
+                (false, Some(m)) => {
+                    m.eq_ignore_ascii_case(machine_label)
+                        || machine_arg.is_some_and(|arg| m.eq_ignore_ascii_case(arg.trim()))
+                }
+            };
+            if !matches_machine {
+                continue;
+            }
+            let model_str = spec.model.as_deref().unwrap_or("default");
+            let is_host_default =
+                model_str.eq_ignore_ascii_case("default") || model_str.ends_with("/default");
+            let mut entry = json!({
+                "agent": spec.agent,
+                "model": model_str,
+                "variant": spec.variant,
+            });
+            if let Some(m) = spec_machine {
+                entry["machine"] = json!(m);
+            }
+            if is_host_default {
+                entry["note"] =
+                    json!("Uses this agent's host-configured default model on the target computer");
+            }
+            if !allowed.contains(&entry) {
+                allowed.push(entry);
+            }
+        }
+        manifest["delegationPolicy"] = json!({
+            "poolConfiguredIn": "Shepherd Settings -> Model Pools (GET/PUT /api/orchestrations/settings, or tasks.read(what: \"pools\"))",
+            "allowedInThisRun": allowed,
+            "note": "Agent `models` above lists all models installed on the machine. Within an orchestrated Shepherd run, tasks.delegate only accepts models listed in `allowedInThisRun` (omit `model` and `variant` on tasks.delegate to auto-select from the run's pool)."
+        });
+    }
+
     async fn acknowledge_wait(
         &self,
         view: &crate::tasks::service::TaskView,
@@ -1939,7 +2043,11 @@ impl MuqunMcp {
         let fleet = &self.state.fleet;
         Ok(
             match fleet.describe(&self.state, args.machine.as_deref()).await {
-                Ok(manifest) => ok(manifest),
+                Ok(mut manifest) => {
+                    self.attach_run_delegation_policy(&mut manifest, args.machine.as_deref())
+                        .await;
+                    ok(manifest)
+                }
                 Err(DescribeError::Unknown(known)) => fail(
                     "machine_unknown",
                     &format!(
@@ -2390,10 +2498,16 @@ impl MuqunMcp {
             Err(error) => return Ok(task_error(error)),
         };
         let id = TaskId(run.task.task_id.clone());
-        if !run.task.state.is_terminal() {
-            if let Some(caller) = caller {
-                self.state.tasks.notify(&id, &caller).await;
+        // Match local `exec.run`: only named background commands register an
+        // asynchronous `[Muqun task update]` session wake-up notice. Unnamed
+        // ad-hoc commands return their output or handle synchronously without
+        // waking an idle Lead session minutes or hours later.
+        if requested_name.is_some() && !run.task.state.is_terminal() {
+            if let Some(ref caller) = caller {
+                self.state.tasks.notify(&id, caller).await;
             }
+        } else if run.task.state.is_terminal() {
+            self.acknowledge_wait(&run.task, caller.as_ref()).await;
         }
         let machine = match &run.task.binding {
             TaskBinding::Peer { peer_name, .. } => peer_name.clone(),
@@ -2410,15 +2524,7 @@ impl MuqunMcp {
             _ => None,
         };
         let cleaned_tail = run.stdout_tail.as_deref().map(|raw| {
-            if let Some(rtid) = remote_task_id {
-                let marker = format!(" {rtid}");
-                if let Some(pos) = raw.find(&marker) {
-                    if let Some((_, after)) = raw[pos + marker.len()..].split_once('\n') {
-                        return after;
-                    }
-                }
-            }
-            raw
+            crate::terminal::exit_marker::strip_echoed_command_tail(raw, remote_task_id)
         });
         let reduced = cleaned_tail
             .map(|raw| super::reducer::reduce_command_output(raw, run.exit_code, 10 * 1024));
@@ -2460,7 +2566,7 @@ impl MuqunMcp {
             open_world_hint = true
         )
     )]
-    async fn tasks_delegate(
+    pub(crate) async fn tasks_delegate(
         &self,
         Parameters(mut args): Parameters<DelegateArgs>,
     ) -> Result<CallToolResult, ErrorData> {
@@ -2497,10 +2603,15 @@ impl MuqunMcp {
                 .find_idempotent_delegation(&self.by(), client_ref)
                 .await
             {
-                let mut body = json!(existing);
-                compact_mcp_goal(&mut body);
-                body["deduplicated"] = json!(true);
-                return Ok(ok(body));
+                let tid = TaskId(existing.task_id.clone());
+                if let Some(reconciled) =
+                    crate::fleet::mirror::reconcile_unconfirmed_on_retry(&self.state, &tid).await
+                {
+                    let mut body = json!(reconciled);
+                    compact_mcp_goal(&mut body);
+                    body["deduplicated"] = json!(true);
+                    return Ok(ok(body));
+                }
             }
         } else if let Some(ref auto_client_ref) = auto_ref {
             if let Ok(Some(existing)) = self
@@ -2509,10 +2620,15 @@ impl MuqunMcp {
                 .find_auto_delegation(&self.by(), auto_client_ref, 90_000)
                 .await
             {
-                let mut body = json!(existing);
-                compact_mcp_goal(&mut body);
-                body["deduplicated"] = json!(true);
-                return Ok(ok(body));
+                let tid = TaskId(existing.task_id.clone());
+                if let Some(reconciled) =
+                    crate::fleet::mirror::reconcile_unconfirmed_on_retry(&self.state, &tid).await
+                {
+                    let mut body = json!(reconciled);
+                    compact_mcp_goal(&mut body);
+                    body["deduplicated"] = json!(true);
+                    return Ok(ok(body));
+                }
             }
         }
         let requested_agent = args
