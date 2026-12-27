@@ -296,6 +296,10 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         wide_fade,
         table_fade,
         math_scale,
+        math_color,
+        math_inline_bg,
+        math_block_fill,
+        math_block_border,
         link_icon,
         diff_add,
         diff_remove,
@@ -367,8 +371,8 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
     }
     for c in [
         inline_code_text, quote_text, heading_color, code_text, plain_code_text, link_hover, shortcut_border,
-        strong_color, table_outline, table_col_rule, table_row_hover, table_head_rule, highlight_fg,
-        highlight_current_fg,
+        strong_color, table_outline, table_col_rule, table_row_hover, table_head_rule, math_color,
+        math_inline_bg, math_block_fill, math_block_border, highlight_fg, highlight_current_fg,
     ] {
         hash_opt_color(c, state);
     }

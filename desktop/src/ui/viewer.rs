@@ -1261,6 +1261,10 @@ fn markdown(k: &Kit, look: &crate::theme::look::Look, source: &Arc<str>) -> El {
                     .py(24.0)
                     .child(
                         Markdown::new(source.to_string())
+                            .style(crate::ui::parts::apply_math_theme(
+                                rune_kit::MarkdownStyle::from_kit(k),
+                                k,
+                            ))
                             .selectable(true)
                             .on_link_tx(|s: &mut UiState, url: &str, tx: &mut rune::Tx| {
                                 crate::ui::parts::open_markdown_link(s, url, tx);

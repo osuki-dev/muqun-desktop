@@ -35,6 +35,19 @@ const MAX_LOGICAL_HEIGHT: f32 = 1024.0;
 pub(super) const MAX_DASHES: usize = 2048;
 /// Safety padding around rasterised outlines in logical points.
 const RASTER_MARGIN_PT: f32 = 2.0;
+/// Optical scale factor for system CJK fallback glyphs inside RaTeX's 1.0em CJK box so
+/// ideographs match KaTeX digit/parenthesis cap height with balanced horizontal breathing room.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const CJK_OPTICAL_SCALE: f32 = 0.90;
+/// Horizontal centering offset (in em) matching [`CJK_OPTICAL_SCALE`]: `(1.0 - 0.90) / 2`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const CJK_OPTICAL_OFFSET_X: f32 = 0.05;
+/// Slight downward baseline adjustment (in em) aligning CJK ideographs with KaTeX's math axis.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const CJK_OPTICAL_OFFSET_Y: f32 = 0.02;
+/// Hard ceiling on reading any single system fallback font file (64 MiB).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const MAX_SYSTEM_FONT_BYTES: u64 = 64 * 1024 * 1024;
 /// KaTeX display math uses `1.21em` relative to surrounding body font (`katex.css`).
 const KATEX_EM_RATIO: f32 = 1.21;
 /// Hard ceiling on inflating `katex-fonts.pack.deflate` (actual pack is 514,049 bytes).
@@ -75,6 +88,327 @@ pub(super) struct FontStore {
 }
 
 static FONTS: Mutex<Option<Arc<FontStore>>> = Mutex::new(None);
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct SystemFallbackFont {
+    data: Vec<u8>,
+    face_index: u32,
+    _lease: procwatch::Lease,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static CJK_FONT_LOC: OnceLock<Option<(std::path::PathBuf, u32)>> = OnceLock::new();
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static CJK_FONT: Mutex<Option<Arc<SystemFallbackFont>>> = Mutex::new(None);
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct NullOutlineSink;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl OutlineSink for NullOutlineSink {
+    fn move_to(&mut self, _x: f32, _y: f32) {}
+    fn line_to(&mut self, _x: f32, _y: f32) {}
+    fn quad_to(&mut self, _cx0: f32, _cy0: f32, _x: f32, _y: f32) {}
+    fn curve_to(&mut self, _cx0: f32, _cy0: f32, _cx1: f32, _cy1: f32, _x: f32, _y: f32) {}
+    fn close(&mut self) {}
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn face_supports_cjk_outlines(data: &[u8], index: u32) -> Option<i32> {
+    let font = FontRef::from_index(data, index).ok()?;
+    let _head = font.head().ok()?;
+    let cmap = font.cmap().ok()?;
+    let g_zhong = cmap.map('中').filter(|&g| g != GlyphId::NOTDEF)?;
+    let _g_li = cmap.map('利').filter(|&g| g != GlyphId::NOTDEF)?;
+    let mut scratch = GlyphScratch::new();
+    font.outline_glyph(g_zhong, &[], &mut scratch, &mut NullOutlineSink).ok()?;
+
+    let mut score = 0i32;
+    if let Ok(name) = font.name() {
+        let combined = [name.family_name(), name.full_name(), name.subfamily_name()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if combined.contains(" sc")
+            || combined.contains("sc ")
+            || combined.ends_with("sc")
+            || combined.contains("hans")
+            || combined.contains("gb")
+            || combined.contains("yahei")
+            || combined.contains("pingfang sc")
+            || combined.contains("simhei")
+            || combined.contains("simsun")
+            || combined.contains("zen hei")
+            || combined.contains("micro hei")
+        {
+            score += 4;
+        }
+        if combined.contains("regular") || combined.contains("normal") || combined.contains("medium") {
+            score += 2;
+        }
+        if combined.contains("mono") {
+            score -= 3;
+        }
+        if combined.contains("bold")
+            || combined.contains("black")
+            || combined.contains("heavy")
+            || combined.contains("thin")
+            || combined.contains("light")
+        {
+            score -= 2;
+        }
+    }
+    Some(score)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn validate_cjk_font_bytes(data: &[u8], preferred_index: Option<u32>) -> Option<u32> {
+    if let Some(idx) = preferred_index
+        && face_supports_cjk_outlines(data, idx).is_some()
+    {
+        return Some(idx);
+    }
+    let count = rune_font::face_count(data).ok()?.min(32);
+    let mut best: Option<(i32, u32)> = None;
+    for idx in 0..count {
+        if let Some(score) = face_supports_cjk_outlines(data, idx)
+            && best.is_none_or(|(best_score, _)| score > best_score)
+        {
+            best = Some((score, idx));
+        }
+    }
+    best.map(|(_, idx)| idx)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn try_load_cjk_candidate(
+    path: &std::path::Path,
+    preferred_index: Option<u32>,
+) -> Option<(std::path::PathBuf, u32, Vec<u8>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SYSTEM_FONT_BYTES {
+        return None;
+    }
+    let mut data = std::fs::read(path).ok()?;
+    let idx = validate_cjk_font_bytes(&data, preferred_index)?;
+    data.shrink_to_fit();
+    Some((path.to_path_buf(), idx, data))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn scan_font_dir_for_cjk(root: &std::path::Path, max_depth: usize, max_entries: usize) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    if !root.is_dir() {
+        return found;
+    }
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > max_entries {
+                return found;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < max_depth {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else { continue };
+            if !matches!(ext.to_ascii_lowercase().as_str(), "ttc" | "ttf" | "otf") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_cjk_hint = name.contains("cjk")
+                || name.contains("han")
+                || name.contains("pingfang")
+                || name.contains("heiti")
+                || name.contains("song")
+                || name.contains("yahei")
+                || name.contains("msyh")
+                || name.contains("simhei")
+                || name.contains("simsun")
+                || name.contains("wqy")
+                || name.contains("zenhei")
+                || name.contains("microhei")
+                || name.contains("droidsansfallback")
+                || name.contains("unifont")
+                || name.contains("hiragino");
+            if is_cjk_hint && !name.contains("bold") && !name.contains("black") && !name.contains("thin") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn discover_and_load_cjk_font() -> Option<(std::path::PathBuf, u32, Vec<u8>)> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(output) = std::process::Command::new("fc-match")
+            .args(["-s", "-f", "%{file}\t%{index}\n", "sans-serif:lang=zh-cn"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines().take(32) {
+                let mut parts = line.split('\t');
+                let Some(file) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let idx = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+                if let Some(hit) = try_load_cjk_candidate(std::path::Path::new(file), idx) {
+                    return Some(hit);
+                }
+            }
+        }
+
+        const LINUX_CANDIDATES: &[&str] = &[
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+            "/usr/share/fonts/adobe-source-han-sans/SourceHanSansSC-Regular.otf",
+            "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ];
+        for cand in LINUX_CANDIDATES {
+            if let Some(hit) = try_load_cjk_candidate(std::path::Path::new(cand), None) {
+                return Some(hit);
+            }
+        }
+
+        let mut dirs = vec![
+            std::path::PathBuf::from("/usr/share/fonts"),
+            std::path::PathBuf::from("/usr/local/share/fonts"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(std::path::PathBuf::from(home).join(".local/share/fonts"));
+        }
+        for dir in dirs {
+            for path in scan_font_dir_for_cjk(&dir, 4, 512) {
+                if let Some(hit) = try_load_cjk_candidate(&path, None) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        const MAC_CANDIDATES: &[&str] = &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Supplemental/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ];
+        for cand in MAC_CANDIDATES {
+            if let Some(hit) = try_load_cjk_candidate(std::path::Path::new(cand), None) {
+                return Some(hit);
+            }
+        }
+        let mut dirs = vec![std::path::PathBuf::from("/Library/Fonts")];
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(std::path::PathBuf::from(home).join("Library/Fonts"));
+        }
+        for dir in dirs {
+            for path in scan_font_dir_for_cjk(&dir, 3, 512) {
+                if let Some(hit) = try_load_cjk_candidate(&path, None) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let fonts_dir = windir.join("Fonts");
+        const WIN_CANDIDATES: &[&str] = &[
+            "msyh.ttc",
+            "msyh.ttf",
+            "simhei.ttf",
+            "simsun.ttc",
+            "Deng.ttf",
+            "YuGothR.ttc",
+        ];
+        for name in WIN_CANDIDATES {
+            if let Some(hit) = try_load_cjk_candidate(&fonts_dir.join(name), None) {
+                return Some(hit);
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let user_fonts = std::path::PathBuf::from(local).join(r"Microsoft\Windows\Fonts");
+            for path in scan_font_dir_for_cjk(&user_fonts, 2, 256) {
+                if let Some(hit) = try_load_cjk_candidate(&path, None) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn system_fallback_font() -> Option<Arc<SystemFallbackFont>> {
+    {
+        let guard = CJK_FONT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(font) = guard.as_ref() {
+            return Some(Arc::clone(font));
+        }
+    }
+
+    if let Some(loc_opt) = CJK_FONT_LOC.get() {
+        let (path, idx) = loc_opt.as_ref()?;
+        let mut data = std::fs::read(path).ok()?;
+        data.shrink_to_fit();
+        let lease = super::cache::MATH_GAUGE.track(data.capacity());
+        let loaded = Arc::new(SystemFallbackFont { data, face_index: *idx, _lease: lease });
+        let mut guard = CJK_FONT.lock().unwrap_or_else(|e| e.into_inner());
+        return Some(Arc::clone(guard.get_or_insert_with(|| loaded)));
+    }
+
+    let discovered = discover_and_load_cjk_font();
+    let Some((path, face_index, data)) = discovered else {
+        let _ = CJK_FONT_LOC.set(None);
+        return None;
+    };
+    let _ = CJK_FONT_LOC.set(Some((path, face_index)));
+    let lease = super::cache::MATH_GAUGE.track(data.capacity());
+    let loaded = Arc::new(SystemFallbackFont { data, face_index, _lease: lease });
+    let mut guard = CJK_FONT.lock().unwrap_or_else(|e| e.into_inner());
+    Some(Arc::clone(guard.get_or_insert_with(|| loaded)))
+}
 
 fn font_index(name: &str) -> Option<usize> {
     let stripped = name.strip_prefix("KaTeX_").unwrap_or(name);
@@ -158,10 +492,28 @@ fn font_store() -> Option<Arc<FontStore>> {
     Some(Arc::clone(guard.get_or_insert_with(|| loaded)))
 }
 
-/// Detaches the cached inflated KaTeX font pack under `FONTS`'s lock and returns it so the
-/// caller can drop the backing buffer and `MATH_GAUGE` lease outside any mutex.
-pub(super) fn take_font_store() -> Option<Arc<FontStore>> {
-    FONTS.lock().unwrap_or_else(|e| e.into_inner()).take()
+pub(super) struct FontStoreDrop {
+    _katex: Option<Arc<FontStore>>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    _cjk: Option<Arc<SystemFallbackFont>>,
+}
+
+/// Detaches the cached inflated KaTeX font pack (and any lazily loaded system CJK fallback
+/// font bytes on native hosts) under their locks and returns them so the caller can drop the
+/// backing buffers and `MATH_GAUGE` leases outside any mutex.
+pub(super) fn take_font_store() -> Option<FontStoreDrop> {
+    let katex = FONTS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let cjk = CJK_FONT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let any = katex.is_some() || cjk.is_some();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let any = katex.is_some();
+    any.then_some(FontStoreDrop {
+        _katex: katex,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        _cjk: cjk,
+    })
 }
 
 /// Drops the cached inflated KaTeX font pack, returning its heap bytes and `MATH_GAUGE` lease.
@@ -195,11 +547,69 @@ impl ParsedFace<'_> {
 pub(super) struct FontFaces<'a> {
     store: &'a FontStore,
     parsed: [OnceLock<Option<ParsedFace<'a>>>; 20],
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    sys_store: Option<&'a SystemFallbackFont>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    sys_parsed: OnceLock<Option<ParsedFace<'a>>>,
 }
 
 impl<'a> FontFaces<'a> {
     fn new(store: &'a FontStore) -> Self {
-        Self { store, parsed: [const { OnceLock::new() }; 20] }
+        Self {
+            store,
+            parsed: [const { OnceLock::new() }; 20],
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            sys_store: None,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            sys_parsed: OnceLock::new(),
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn set_system_fallback(&mut self, sys: Option<&'a SystemFallbackFont>) {
+        self.sys_store = sys;
+        self.sys_parsed = OnceLock::new();
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn needs_system_fallback(&self, dl: &DisplayList<'_>) -> bool {
+        dl.items.iter().any(|item| {
+            let DisplayItem::Glyph { char_code, font, .. } = item else {
+                return false;
+            };
+            let Some(ch) = char::from_u32(*char_code) else {
+                return false;
+            };
+            if ch.is_whitespace() {
+                return false;
+            }
+            if self.resolve(font).and_then(|f| f.map_glyph(ch)).is_some() {
+                return false;
+            }
+            if self.at(MAIN_REGULAR_IDX).and_then(|f| f.map_glyph(ch)).is_some() {
+                return false;
+            }
+            true
+        })
+    }
+
+    fn system_fallback(&self) -> Option<&ParsedFace<'a>> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let sys = self.sys_store?;
+            self.sys_parsed
+                .get_or_init(|| {
+                    let font = FontRef::from_index(&sys.data, sys.face_index).ok()?;
+                    let head = font.head().ok()?;
+                    let cmap = font.cmap().ok()?;
+                    Some(ParsedFace { font, cmap, units_per_em: f32::from(head.units_per_em).max(1.0) })
+                })
+                .as_ref()
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            None
+        }
     }
 
     fn at(&self, idx: usize) -> Option<&ParsedFace<'a>> {
@@ -415,21 +825,37 @@ pub(super) fn walk_display_list<B: RasterBackend>(
                     continue;
                 }
                 let primary = faces.resolve(font)?;
-                let (face, gid) = match primary.map_glyph(ch) {
-                    Some(g) => (primary, g),
+                let (face, gid, is_system_fallback) = match primary.map_glyph(ch) {
+                    Some(g) => (primary, g, false),
                     None => {
                         let fallback = faces.at(MAIN_REGULAR_IDX)?;
-                        let g = fallback.map_glyph(ch)?;
-                        (fallback, g)
+                        if let Some(g) = fallback.map_glyph(ch) {
+                            (fallback, g, false)
+                        } else if let Some(sys) = faces.system_fallback()
+                            && let Some(g) = sys.map_glyph(ch)
+                        {
+                            (sys, g, true)
+                        } else {
+                            return None;
+                        }
                     }
                 };
-                let gx = margin_px + x * em_px;
-                let gy = top + y * em_px;
+                let mut gx = margin_px + x * em_px;
+                let mut gy = top + y * em_px;
                 if gx < -em_px * 4.0 || gx > canvas_w + em_px * 4.0 || gy < -em_px * 4.0 || gy > canvas_h + em_px * 4.0
                 {
                     continue;
                 }
-                let font_px = (g_scale * em_px).clamp(1.0, 512.0);
+                let mut font_px = (g_scale * em_px).clamp(1.0, 512.0);
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                if is_system_fallback {
+                    let cell_px = g_scale * em_px;
+                    font_px = (cell_px * CJK_OPTICAL_SCALE).clamp(1.0, 512.0);
+                    gx += cell_px * CJK_OPTICAL_OFFSET_X;
+                    gy += cell_px * CJK_OPTICAL_OFFSET_Y;
+                }
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                let _ = is_system_fallback;
                 backend.draw_glyph(
                     &face.font,
                     gid,
@@ -636,6 +1062,17 @@ impl RenderedRgba {
     }
 }
 
+/// Pre-warms the KaTeX font pack and, if `dl` contains glyphs not covered by KaTeX (e.g. CJK),
+/// discovers and loads the system fallback font once outside the per-formula wall-clock deadline.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) fn prewarm_fonts_for(dl: &DisplayList<'_>) {
+    let Some(store) = font_store() else { return };
+    let faces = FontFaces::new(&store);
+    if faces.needs_system_fallback(dl) {
+        let _ = system_fallback_font();
+    }
+}
+
 fn rasterize_rgba_resolved(
     dl: &DisplayList<'_>,
     em_pt: f32,
@@ -665,7 +1102,14 @@ fn rasterize_rgba_resolved(
     }
 
     let store = font_store()?;
-    let faces = FontFaces::new(&store);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let cjk_store;
+    let mut faces = FontFaces::new(&store);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    if faces.needs_system_fallback(dl) {
+        cjk_store = system_fallback_font();
+        faces.set_system_fallback(cjk_store.as_deref());
+    }
     let em_px = em_pt * scale;
     let margin_px = RASTER_MARGIN_PT * scale;
 
@@ -675,6 +1119,19 @@ fn rasterize_rgba_resolved(
     let rgba = super::raster_web::rasterize_rgba(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;
 
     Some(RenderedRgba { px_w, px_h, rgba, scale, baseline_pt: RASTER_MARGIN_PT + dl.height * em_pt })
+}
+
+/// Rasterises `dl` into straight-alpha RGBA8 bytes synchronously for host proof harnesses.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) fn rasterize_rgba_for_proof(
+    dl: &DisplayList<'_>,
+    body_pt: f32,
+    ink: Color,
+    scale: f32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (em_pt, default_rgba, scale) = resolve_params(body_pt, ink, scale)?;
+    let rendered = rasterize_rgba_resolved(dl, em_pt, default_rgba, scale)?;
+    Some((rendered.px_w, rendered.px_h, rendered.rgba))
 }
 
 /// Conservative CPU bytes retained by an `on_reload` closure capturing `key` (`Arc` refcounts +

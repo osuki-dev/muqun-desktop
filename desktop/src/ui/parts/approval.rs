@@ -305,6 +305,10 @@ pub fn what_block(k: &Kit, request: &PermissionRequest, subject: &str) -> Option
     if let Some(message) = request.message.as_ref().filter(|m| !m.trim().is_empty()) {
         what = what.child(
             Markdown::new(message)
+                .style(super::apply_math_theme(
+                    rune_kit::MarkdownStyle::from_kit(k),
+                    k,
+                ))
                 .selectable(true)
                 .on_link_tx(|s: &mut UiState, url: &str, tx: &mut rune::Tx| {
                     super::open_markdown_link(s, url, tx);

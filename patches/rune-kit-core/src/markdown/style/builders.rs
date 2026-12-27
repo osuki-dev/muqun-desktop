@@ -245,6 +245,12 @@ impl MarkdownStyle {
         /// Rasterisation pixel scale for display math fences (`math` feature): 2.0 by default; set to
         /// the window's device scale factor for 1:1 physical pixels on 1x, 1.5x and HiDPI screens.
         [val] math_scale(scale: f32) => math_scale = if scale.is_finite() { scale.clamp(1.0, 3.0) } else { 2.0 };
+        /// Ink colour for rendered LaTeX math (inline and display) and unrendered inline math
+        /// spans (falling back to the surrounding text colour when unset). Explicit TeX
+        /// `\color{…}` overrides inside a formula are preserved.
+        [some] math_color(c: Color) => math_color;
+        /// Subtle rounded pill background behind inline LaTeX math (`$…$`, `\(…\)`).
+        [some] math_inline_bg(c: Color) => math_inline_bg;
         /// The space above and below a paragraph (0 and 12 points by default), collapsed with a
         /// neighbour's margin. List-item paragraphs keep their own spacing.
         ///
@@ -316,6 +322,14 @@ impl MarkdownStyle {
         [set] highlight_current_fg(c: Option<Color>) => highlight_current_fg;
         /// Optional inset border ring `(color, width_pt)` of [`Highlight::current`] matches.
         [set] highlight_current_ring(ring: Option<(Color, f32)>) => highlight_current_ring;
+    }
+    /// Card surface `fill` and 1 pt `border` behind display LaTeX math blocks (`$$…$$`, `\[…\]`,
+    /// ```` ```math ````, ```` ```latex ````). Uses [`Self::code_block_radius`] for corners.
+    pub fn math_block(mut self, fill: Color, border: Color) -> Self {
+        self.math_block_fill = Some(fill);
+        self.math_block_border = Some(border);
+        self.invalidate_digest();
+        self
     }
     /// Link text; the underline is the same colour at 40% unless set with [`Self::link_underline`].
     pub fn link(mut self, c: Color) -> Self {

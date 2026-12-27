@@ -32,8 +32,17 @@ const FUEL_BUDGET: u64 = 40_000_000;
 const MAX_LINEAR_MEMORY: usize = 16 * 1024 * 1024;
 /// Reset the healthy guest instance if its linear memory grew past 8 MiB to keep worker RSS tight.
 const RECYCLE_MEMORY_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum wall-clock duration allowed for one formula (parse + layout + decode + raster).
+/// Maximum wall-clock duration allowed for guest parse + layout + wire decode.
+#[cfg(not(debug_assertions))]
 const WALL_DEADLINE: Duration = Duration::from_millis(250);
+#[cfg(debug_assertions)]
+const WALL_DEADLINE: Duration = Duration::from_millis(1500);
+/// Maximum wall-clock duration allowed for host-side outline rasterization (excluding one-time
+/// font discovery/loading).
+#[cfg(not(debug_assertions))]
+const RASTER_DEADLINE: Duration = Duration::from_millis(500);
+#[cfg(debug_assertions)]
+const RASTER_DEADLINE: Duration = Duration::from_millis(2000);
 /// Hard ceiling when inflating `ratex-math.wasm.deflate` (actual `.wasm` is ~810 KiB).
 const MAX_WASM_INFLATE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum queued background jobs so rapid scrolling over adversarial messages never backs up RAM.
@@ -217,8 +226,11 @@ impl Sandbox {
         if started.elapsed() > WALL_DEADLINE {
             return None;
         }
+        // Exclude one-time OS font discovery / file reads from the per-formula raster deadline.
+        raster::prewarm_fonts_for(&dl);
+        let raster_started = rune::time::now();
         let rast = rasterize(&dl)?;
-        if started.elapsed() > WALL_DEADLINE {
+        if raster_started.elapsed() > RASTER_DEADLINE {
             return None;
         }
         Some(rast)

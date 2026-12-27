@@ -124,6 +124,14 @@ pub struct MarkdownStyle {
     pub(super) table_fade: f32,
     /// Rasterisation scale for display math fences (`math` feature, 2.0 by default).
     pub(super) math_scale: f32,
+    /// Optional ink colour for rendered LaTeX math (and unrendered inline math source).
+    pub(super) math_color: Option<Color>,
+    /// Optional pill background behind inline LaTeX math (`$…$`, `\(…\)`).
+    pub(super) math_inline_bg: Option<Color>,
+    /// Optional card surface fill behind display LaTeX math blocks.
+    pub(super) math_block_fill: Option<Color>,
+    /// Optional 1 pt border colour around display LaTeX math cards.
+    pub(super) math_block_border: Option<Color>,
     /// The icon before a link to a web page: its size and gap (`None`: no icon).
     pub(super) link_icon: Option<[f32; 2]>,
     pub(super) diff_add: Color,
@@ -315,6 +323,10 @@ impl MarkdownStyle {
             wide_fade: 12.0,
             table_fade: 24.0,
             math_scale: 2.0,
+            math_color: None,
+            math_inline_bg: None,
+            math_block_fill: None,
+            math_block_border: None,
             link_icon: None,
             diff_add: k.change_tint(c.layer_01, added, if k.dark { 0.11 } else { 0.14 }),
             diff_remove: k.change_tint(c.layer_01, removed, if k.dark { 0.11 } else { 0.14 }),

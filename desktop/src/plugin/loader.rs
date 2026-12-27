@@ -1587,6 +1587,10 @@ impl DesktopPlugin for ExternalPlugin {
             } else if let Some(content) = md_content {
                 col_inner = col_inner.child(
                     Markdown::new(content)
+                        .style(crate::ui::parts::apply_math_theme(
+                            rune_kit::MarkdownStyle::from_kit(k),
+                            k,
+                        ))
                         .selectable(true)
                         .on_link_tx(|s: &mut UiState, url: &str, tx: &mut rune::Tx| {
                             crate::ui::open_markdown_link(s, url, tx);

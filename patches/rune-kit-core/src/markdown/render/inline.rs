@@ -440,7 +440,9 @@ impl Renderer<'_> {
         let mut span_styles = Vec::new();
         let mut cached_pad: Option<PadStyle> = None;
         for &(a32, b32, st) in &inl.spans {
-            if matches!(st, Style::Link | Style::Strike | Style::Math) { continue; }
+            if matches!(st, Style::Link | Style::Strike) || (st == Style::Math && s.math_color.is_none()) {
+                continue;
+            }
             let (a, b) = (a32 as usize, b32 as usize);
             if !shortcuts.is_empty() {
                 if st == Style::Code && shortcuts.iter().any(|h| h.code_range == (a..b)) { continue; }
@@ -457,6 +459,12 @@ impl Renderer<'_> {
             };
             let mut sp = Span::new(a, b);
             match st {
+                Style::Math => {
+                    if in_link.is_some_and(|l| l.3) {
+                        continue;
+                    }
+                    sp.color = s.math_color;
+                }
                 Style::Code => {
                     sp.mono = true;
                     sp.weight = Some(s.inline_code_weight);
@@ -511,7 +519,7 @@ impl Renderer<'_> {
                     }
                 }
                 Style::Em => sp.italic = true,
-                Style::Strike | Style::Link | Style::Math => unreachable!(),
+                Style::Strike | Style::Link => unreachable!(),
             }
             if let Some(l) = pending_link.take_if(|l| l.start < sp.end) { rest.push(l); }
             rest.push(sp);
@@ -623,6 +631,23 @@ impl Renderer<'_> {
         out
     }
 
+    /// Emits subtle pill highlights behind inline [`Style::Math`] spans when
+    /// [`MarkdownStyle::math_inline_bg`] is configured.
+    pub(in crate::markdown) fn math_inline_highlights(&self, inl: &Inline) -> Vec<(TextHighlight, u8)> {
+        let Some(bg) = self.s.math_inline_bg.filter(|c| c.a > 0.0) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &(a, b, st) in &inl.spans {
+            if st != Style::Math {
+                continue;
+            }
+            let th = TextHighlight::new(a as usize..b as usize, bg).pad(1.5).vpad(0.5).radius(4.0);
+            out.push((th, 0u8));
+        }
+        out
+    }
+
     pub(in crate::markdown) fn text_highlights_for(&self, text: &str, map: Option<&SpanMap>) -> Vec<TextHighlight> {
         self.text_highlights_ranked(text, map).into_iter().map(|(th, _)| th).collect()
     }
@@ -674,8 +699,9 @@ impl Renderer<'_> {
         if !inl.spans.iter().any(|&(_, _, st)| st == Style::Math) {
             return e;
         }
+        let math_ink = self.s.math_color.unwrap_or(ink);
         if let Some(renderer) = self.renderers.as_ref().and_then(|r| r.inline_math_renderer()) {
-            let ctx = InlineMathContext { style: self.s, font, ink, scale: self.s.math_scale };
+            let ctx = InlineMathContext { style: self.s, font, ink: math_ink, scale: self.s.math_scale };
             let mut e = e;
             for &(a, b, st) in &inl.spans {
                 let (a, b) = (a as usize, b as usize);
@@ -687,7 +713,7 @@ impl Renderer<'_> {
             return e;
         }
         if let Some(renderer) = renderers::global_inline_math_renderer() {
-            let ctx = InlineMathContext { style: self.s, font, ink, scale: self.s.math_scale };
+            let ctx = InlineMathContext { style: self.s, font, ink: math_ink, scale: self.s.math_scale };
             let mut e = e;
             for &(a, b, st) in &inl.spans {
                 let (a, b) = (a as usize, b as usize);
@@ -700,15 +726,36 @@ impl Renderer<'_> {
         }
         #[cfg(feature = "math")]
         {
+            let has_pill = self.s.math_inline_bg.is_some_and(|c| c.a > 0.0);
             let mut e = e;
             for &(a, b, st) in &inl.spans {
                 let (a, b) = (a as usize, b as usize);
                 let Some(raw) = (st == Style::Math).then(|| inl.text.get(a..b)).flatten() else { continue };
                 let size = font.size * INLINE_MATH_SIZE;
-                if let crate::math::MathStatus::Ready(r) = crate::math::poll_inline(raw, size, ink, self.s.math_scale) {
+                if let crate::math::MathStatus::Ready(r) =
+                    crate::math::poll_inline(raw, size, math_ink, self.s.math_scale)
+                {
                     let m = r.margin_pt;
-                    let image = rune::InlineImage::new(r.pixels, r.width_pt - 2.0 * m, r.baseline_pt - m, r.height_pt - r.baseline_pt - m);
-                    e = e.inline_image(a..b, image.bleed(m));
+                    let image = if has_pill {
+                        // Keep the 2 pt clear raster margin inside the inline advance box so
+                        // the rounded highlight pill breathes cleanly beside CJK characters
+                        // without spaces, preserving exact 1:1 texels and baseline alignment.
+                        rune::InlineImage::new(
+                            r.pixels,
+                            r.width_pt,
+                            r.baseline_pt,
+                            r.height_pt - r.baseline_pt,
+                        )
+                    } else {
+                        rune::InlineImage::new(
+                            r.pixels,
+                            r.width_pt - 2.0 * m,
+                            r.baseline_pt - m,
+                            r.height_pt - r.baseline_pt - m,
+                        )
+                        .bleed(m)
+                    };
+                    e = e.inline_image(a..b, image);
                 }
             }
             e
@@ -772,6 +819,7 @@ impl Renderer<'_> {
         let shortcuts = self.shortcut_hits(&resolved);
         let link_pills = self.resolve_link_pills(&resolved);
         let mut highlights = self.linked_code_chip_highlights(&code_ranges, &link_pills);
+        highlights.extend(self.math_inline_highlights(&resolved));
         highlights.extend(self.text_highlights_ranked(&inl.text, map));
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item. Unjustified prose stays greedy; opted-in justification also keeps
@@ -922,7 +970,7 @@ mod tests {
                     }
                 }
                 Style::Em => sp.italic = true,
-                Style::Strike | Style::Link | Style::Math => unreachable!(),
+                Style::Strike | Style::Link => unreachable!(),
             }
             rest.push(sp);
         }

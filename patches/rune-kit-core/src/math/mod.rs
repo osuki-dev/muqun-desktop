@@ -685,6 +685,7 @@ fn poll_or_enqueue_styled(source: &str, display: bool, body_pt: f32, ink: Color,
 
 /// Builds the display-math element for a ready `RenderedMath` inside `style`, honouring
 /// `avail_width`, `scroll_wide`, and `wide_fade`.
+#[allow(dead_code)]
 pub(crate) fn view(
     source: &str,
     rendered: &RenderedMath,
@@ -692,33 +693,61 @@ pub(crate) fn view(
     avail_width: Option<f32>,
     scroll_wide: bool,
 ) -> El {
+    view_styled(source, rendered, wide_fade, avail_width, scroll_wide, None)
+}
+
+/// Builds the display-math element for a ready `RenderedMath`, optionally framed inside a themed
+/// rounded card `(fill, border, radius)` while honouring `avail_width`, `scroll_wide`, and
+/// `wide_fade`.
+pub(crate) fn view_styled(
+    source: &str,
+    rendered: &RenderedMath,
+    wide_fade: f32,
+    avail_width: Option<f32>,
+    scroll_wide: bool,
+    card: Option<(Option<Color>, Option<Color>, f32)>,
+) -> El {
     let img = el()
         .key("math")
         .role("img")
         .label(source.trim().to_owned())
         .size(rendered.width_pt, rendered.height_pt)
         .pixels(&rendered.pixels);
-    let needs_scroll = match avail_width.filter(|w| w.is_finite() && *w >= 0.0) {
+    let card_style = card.filter(|(fill, border, _)| {
+        fill.is_some_and(|c| c.a > 0.0) || border.is_some_and(|c| c.a > 0.0)
+    });
+    let inner_avail = avail_width
+        .filter(|w| w.is_finite() && *w >= 0.0)
+        .map(|w| if card_style.is_some() { (w - 32.0).max(0.0) } else { w });
+    let needs_scroll = match inner_avail {
         Some(avail) => rendered.width_pt > avail,
         None => scroll_wide,
     };
-    if !needs_scroll {
-        return col()
+    let content = if !needs_scroll {
+        col().dir(Direction::Ltr).w_full().center().child(img)
+    } else {
+        let mut scroller = col().key("scroll").w_full().scroll_x();
+        if wide_fade.is_finite() && wide_fade > 0.0 {
+            scroller = scroller.scroll_edge_fade(wide_fade);
+        }
+        col().dir(Direction::Ltr).w_full().child(scroller.child(img))
+    };
+    if let Some((fill, border, radius)) = card_style {
+        let mut box_el = col()
             .dir(Direction::Ltr)
             .w_full()
-            .py(DISPLAY_PAD_Y)
-            .center()
-            .child(img);
+            .px(16.0)
+            .py(10.0)
+            .radius(radius);
+        if let Some(f) = fill.filter(|c| c.a > 0.0) {
+            box_el = box_el.fill(f);
+        }
+        if let Some(b) = border.filter(|c| c.a > 0.0) {
+            box_el = box_el.border(1.0, b);
+        }
+        return box_el.child(content);
     }
-    let mut scroller = col().key("scroll").w_full().scroll_x();
-    if wide_fade.is_finite() && wide_fade > 0.0 {
-        scroller = scroller.scroll_edge_fade(wide_fade);
-    }
-    col()
-        .dir(Direction::Ltr)
-        .w_full()
-        .py(DISPLAY_PAD_Y)
-        .child(scroller.child(img))
+    content.py(DISPLAY_PAD_Y)
 }
 
 /// Serializes tests that inspect process-wide math `FONTS` / `WORKER` state.
@@ -772,4 +801,29 @@ pub fn eval_wire_for_proof(source: &str) -> Option<Vec<u8>> {
         }
         slot.as_mut()?.eval_wire(source.trim())
     })
+}
+
+/// Synchronous end-to-end math proof helper returning `(width_px, height_px, rgba8)` for
+/// external test and proof harnesses (never called from the UI).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[doc(hidden)]
+pub fn render_rgba_for_proof(
+    source: &str,
+    display: bool,
+    body_pt: f32,
+    ink: Color,
+    scale: f32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let input = if display {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(format!("{TEXTSTYLE_PREFIX}{trimmed}"))
+    };
+    let bytes = eval_wire_for_proof(&input)?;
+    let dl = wire::decode(&bytes)?;
+    raster::rasterize_rgba_for_proof(&dl, body_pt, ink, scale)
 }

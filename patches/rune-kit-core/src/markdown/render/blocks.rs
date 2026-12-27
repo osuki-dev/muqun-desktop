@@ -283,17 +283,37 @@ impl Renderer<'_> {
                     } else {
                         #[cfg(feature = "math")]
                         if !open && crate::math::is_math_fence(Some(lang)) {
+                            let math_ink = self.s.math_color.unwrap_or(ink);
+                            let card = Some((
+                                self.s.math_block_fill,
+                                self.s.math_block_border,
+                                self.s.code_block_radius,
+                            ));
                             if let crate::math::MathStatus::Ready(rendered) =
-                                crate::math::poll_or_enqueue(code, self.s.body.size, ink, self.s.math_scale)
+                                crate::math::poll_or_enqueue(code, self.s.body.size, math_ink, self.s.math_scale)
                             {
                                 if self.allow_inner_memo {
-                                    let digest = self.settled_math_card_digest(code, ink, avail, rendered.id);
+                                    let digest = self.settled_math_card_digest(code, math_ink, avail, rendered.id);
                                     return rune::memo::cached(digest, || {
                                         memo::note_block_build();
-                                        crate::math::view(code, &rendered, self.s.wide_fade, avail, self.scroll_wide)
+                                        crate::math::view_styled(
+                                            code,
+                                            &rendered,
+                                            self.s.wide_fade,
+                                            avail,
+                                            self.scroll_wide,
+                                            card,
+                                        )
                                     });
                                 }
-                                return crate::math::view(code, &rendered, self.s.wide_fade, avail, self.scroll_wide);
+                                return crate::math::view_styled(
+                                    code,
+                                    &rendered,
+                                    self.s.wide_fade,
+                                    avail,
+                                    self.scroll_wide,
+                                    card,
+                                );
                             }
                         }
                         if let Some(placeholder) = self
