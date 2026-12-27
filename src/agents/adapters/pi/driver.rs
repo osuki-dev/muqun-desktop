@@ -1564,6 +1564,7 @@ impl AgentPort for PiDriver {
     fn invalidate_account_limits(&self) {
         self.limits_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::agents::adapters::nexus_limits::invalidate_cache();
     }
 
     fn skills_listed(&self) -> bool {

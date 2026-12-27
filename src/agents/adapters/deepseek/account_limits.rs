@@ -82,6 +82,7 @@ pub(crate) fn map_balance_response(value: &Value) -> AccountLimits {
             AccountLimit {
                 id,
                 name,
+                provider_ids: Vec::new(),
                 plan_type: None,
                 model_id: None,
                 credits: Some(Credits {
@@ -137,30 +138,123 @@ pub(crate) async fn fetch_balance(http: &Client, url: &str, api_key: &str) -> Ac
 }
 
 pub(crate) async fn read_account_limits(override_endpoint: Option<(&str, &str)>) -> AccountLimits {
+    read_account_limits_with_overrides(override_endpoint, None).await
+}
+
+pub(crate) async fn read_account_limits_with_overrides(
+    override_endpoint: Option<(&str, &str)>,
+    nexus_ov: Option<&crate::agents::adapters::nexus_limits::TestOverrides>,
+) -> AccountLimits {
+    let nexus_active = crate::agents::adapters::nexus_limits::is_harness_active(
+        crate::agents::adapters::nexus_limits::Harness::DeepSeek,
+        nexus_ov,
+    );
     let owned_url;
     let owned_key;
-    let (url, api_key) = match override_endpoint {
-        Some((url, key)) => (url, key),
-        None => {
-            let Some(u) = auth::official_balance_url() else {
-                return AccountLimits::unavailable("temporarily_unavailable");
-            };
-            let Some(k) = auth::load_deepseek_api_key() else {
-                return AccountLimits::unavailable("temporarily_unavailable");
-            };
-            owned_url = u;
-            owned_key = k;
-            (owned_url.as_str(), owned_key.as_str())
-        }
+    let endpoint = match override_endpoint {
+        Some((url, key)) => Some((url, key)),
+        None => match (auth::official_balance_url(), auth::load_deepseek_api_key()) {
+            (Some(u), Some(k)) => {
+                owned_url = u;
+                owned_key = k;
+                Some((owned_url.as_str(), owned_key.as_str()))
+            }
+            _ => None,
+        },
     };
-    let Ok(http) = Client::builder()
+    if endpoint.is_none() && !nexus_active {
+        return AccountLimits::unavailable("temporarily_unavailable");
+    }
+
+    let http = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
-    else {
-        return AccountLimits::unavailable("temporarily_unavailable");
+        .ok();
+    let deepseek_fut = async {
+        let (url, key) = endpoint?;
+        let Some(http) = http.as_ref() else {
+            return Some(AccountLimits::unavailable("temporarily_unavailable"));
+        };
+        Some(fetch_balance(http, url, key).await)
     };
-    fetch_balance(&http, url, api_key).await
+    let nexus_fut = async {
+        if nexus_active {
+            crate::agents::adapters::nexus_limits::read_account_limits(
+                crate::agents::adapters::nexus_limits::Harness::DeepSeek,
+                nexus_ov,
+            )
+            .await
+        } else {
+            None
+        }
+    };
+    let (deepseek, nexus) = tokio::join!(deepseek_fut, nexus_fut);
+    combine_limits(deepseek, nexus)
+}
+
+fn combine_limits(deepseek: Option<AccountLimits>, nexus: Option<AccountLimits>) -> AccountLimits {
+    let deepseek_available = deepseek.as_ref().filter(|l| l.status == "available");
+    let nexus_available = nexus.as_ref().filter(|l| l.status == "available");
+    match (deepseek_available, nexus_available) {
+        (Some(ds), Some(nexus)) => {
+            let mut buckets = ds.limits.clone();
+            for bucket in &mut buckets {
+                bucket.provider_ids = vec!["deepseek".into()];
+            }
+            let mut nexus_buckets: Vec<AccountLimit> = nexus
+                .limits
+                .iter()
+                .cloned()
+                .map(|mut bucket| {
+                    bucket.id = "nexus-fireworks".into();
+                    bucket.name = Some("Fireworks Nexus".into());
+                    bucket
+                })
+                .collect();
+            buckets.append(&mut nexus_buckets);
+            let flags = [ds.ordinary_usage_allowed, nexus.ordinary_usage_allowed];
+            let ordinary_usage_allowed = if flags.contains(&Some(true)) {
+                Some(true)
+            } else if flags.iter().all(|f| *f == Some(false)) {
+                Some(false)
+            } else {
+                None
+            };
+            AccountLimits {
+                status: "available",
+                reason: None,
+                observed_at_ms: ds.observed_at_ms.max(nexus.observed_at_ms),
+                ordinary_usage_allowed,
+                reset_credits: ds.reset_credits.clone(),
+                limits: buckets,
+            }
+        }
+        (Some(ds), None) => ds.clone(),
+        (None, Some(nexus)) => {
+            let mut out = nexus.clone();
+            for bucket in &mut out.limits {
+                bucket.id = "default".into();
+                bucket.name = Some("Fireworks Nexus".into());
+                bucket.provider_ids.clear();
+            }
+            out
+        }
+        (None, None) => match (deepseek, nexus) {
+            (Some(ds), Some(nexus)) => {
+                if ds.reason == Some("not_authenticated")
+                    && nexus.reason != Some("not_authenticated")
+                {
+                    nexus
+                } else {
+                    ds
+                }
+            }
+            (Some(ds), None) => ds,
+            (None, Some(nexus)) => nexus,
+            (None, None) => AccountLimits::unavailable("temporarily_unavailable"),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -214,7 +308,15 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let ok = read_account_limits(Some((&format!("{base}/ok"), "sk-test-key"))).await;
+        let no_nexus = crate::agents::adapters::nexus_limits::TestOverrides {
+            isolate_env: true,
+            ..Default::default()
+        };
+        let ok = read_account_limits_with_overrides(
+            Some((&format!("{base}/ok"), "sk-test-key")),
+            Some(&no_nexus),
+        )
+        .await;
         assert_eq!(ok.status, "available");
         assert_eq!(ok.ordinary_usage_allowed, Some(true));
         assert_eq!(ok.limits.len(), 2);
@@ -227,13 +329,130 @@ mod tests {
         assert!(ok.limits[0].windows.is_empty());
         assert!(crate::orchestration::is_account_limits_exhausted(&ok, None).is_none());
 
-        let zero = read_account_limits(Some((&format!("{base}/empty"), "sk-test-key"))).await;
+        let zero = read_account_limits_with_overrides(
+            Some((&format!("{base}/empty"), "sk-test-key")),
+            Some(&no_nexus),
+        )
+        .await;
         assert_eq!(zero.ordinary_usage_allowed, Some(false));
         assert!(crate::orchestration::is_account_limits_exhausted(&zero, None).is_some());
 
-        let unauth = read_account_limits(Some((&format!("{base}/unauth"), "bad-key"))).await;
+        let unauth = read_account_limits_with_overrides(
+            Some((&format!("{base}/unauth"), "bad-key")),
+            Some(&no_nexus),
+        )
+        .await;
         assert_eq!(unauth.status, "unavailable");
         assert_eq!(unauth.reason, Some("not_authenticated"));
+
+        server.abort();
+    }
+    #[tokio::test]
+    async fn includes_fireworks_nexus_when_dsh_harness_is_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".nexus")).unwrap();
+        std::fs::write(
+            home.path().join(".nexus/config.json"),
+            serde_json::to_vec(&json!({
+                "apiKey": "fw_ds_nexus_key",
+                "harnesses": {"dsh": {"enabled": true, "provider": "fireworks"}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let app = Router::new()
+            .route(
+                "/verifyApiKey",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer fw_ds_nexus_key")
+                    );
+                    let mut out = HeaderMap::new();
+                    out.insert("x-fireworks-account-id", "acct_ds".parse().unwrap());
+                    out.insert(
+                        "x-fireworks-developer-email",
+                        "ds@example.com".parse().unwrap(),
+                    );
+                    (StatusCode::OK, out)
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_ds/users",
+                get(|| async {
+                    Json(json!({"users": [{"name": "accounts/acct_ds/users/user_ds"}]}))
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_ds/users/user_ds/nexusPlanUsage",
+                get(|| async {
+                    Json(json!({
+                        "rollingWindow": {"usedPercent": 10.0},
+                        "monthly": {"usedPercent": 20.0},
+                        "overageStatus": "OVERAGE_STATUS_DISABLED"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_ds/nexusPlans",
+                get(|| async {
+                    Json(json!({"nexusPlans": [{"state": "ACTIVE", "tier": "TEAMS"}]}))
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_ds",
+                get(|| async { Json(json!({"suspendState": "UNSUSPENDED"})) }),
+            )
+            .route(
+                "/balance",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer sk-ds-test")
+                    );
+                    Json(json!({
+                        "is_available": true,
+                        "balance_infos": [{"currency": "CNY", "total_balance": "9.50"}]
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let nexus = crate::agents::adapters::nexus_limits::TestOverrides {
+            base_url: Some(base.clone()),
+            home_dir: Some(home.path().to_path_buf()),
+            isolate_env: true,
+            now_ms: Some(1_800_000_000_000),
+            ..Default::default()
+        };
+
+        let nexus_only = read_account_limits_with_overrides(
+            Some(("http://127.0.0.1:1/unreachable", "sk-ds-test")),
+            Some(&nexus),
+        )
+        .await;
+        assert_eq!(nexus_only.status, "available");
+        assert_eq!(nexus_only.limits.len(), 1);
+        assert_eq!(nexus_only.limits[0].id, "default");
+        assert_eq!(
+            nexus_only.limits[0].name.as_deref(),
+            Some("Fireworks Nexus")
+        );
+        assert_eq!(
+            nexus_only.limits[0].plan_type.as_deref(),
+            Some("Nexus Team")
+        );
+
+        let both = read_account_limits_with_overrides(
+            Some((&format!("{base}/balance"), "sk-ds-test")),
+            Some(&nexus),
+        )
+        .await;
+        assert_eq!(both.status, "available");
+        let ids: Vec<&str> = both.limits.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["deepseek-cny", "nexus-fireworks"]);
+        assert_eq!(both.ordinary_usage_allowed, Some(true));
 
         server.abort();
     }

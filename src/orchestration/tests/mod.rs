@@ -453,6 +453,7 @@ async fn pre_dispatch_skips_quota_exhausted_coder_and_switches_to_configured_poo
         limits: vec![AccountLimit {
             id: "primary".into(),
             name: Some("5h window".into()),
+            provider_ids: Vec::new(),
             plan_type: None,
             model_id: None,
             credits: None,
@@ -530,6 +531,7 @@ fn account_limits_with_no_extra_credits_but_open_rate_window_is_not_exhausted() 
         limits: vec![AccountLimit {
             id: "sub".into(),
             name: Some("Plus".into()),
+            provider_ids: Vec::new(),
             plan_type: Some("plus".into()),
             model_id: None,
             credits: Some(Credits {
@@ -575,6 +577,7 @@ fn pi_multi_provider_exhaustion_scopes_per_target_provider_and_requires_all_when
             AccountLimit {
                 id: "pi-deepseek-cny".into(),
                 name: Some("DeepSeek (CNY)".into()),
+                provider_ids: vec!["deepseek".into()],
                 plan_type: None,
                 model_id: None,
                 credits: Some(Credits {
@@ -591,6 +594,7 @@ fn pi_multi_provider_exhaustion_scopes_per_target_provider_and_requires_all_when
             AccountLimit {
                 id: "pi-openai-codex".into(),
                 name: Some("OpenAI Codex".into()),
+                provider_ids: vec!["openai-codex".into()],
                 plan_type: Some("plus".into()),
                 model_id: None,
                 credits: None,
@@ -666,6 +670,7 @@ fn opencode_go_exhaustion_never_blocks_third_party_provider_models_or_other_conf
         limits: vec![AccountLimit {
             id: "opencode-go".into(),
             name: Some("OpenCode Go".into()),
+            provider_ids: vec!["opencode-go".into(), "opencode".into()],
             plan_type: Some("Go".into()),
             model_id: None,
             credits: None,
@@ -725,6 +730,49 @@ fn opencode_go_exhaustion_never_blocks_third_party_provider_models_or_other_conf
         super::account_limits_min_remaining_pct(&go_exhausted_with_other_providers, None),
         None
     );
+
+    // Custom user-named provider aliases declared in `provider_ids` scope cleanly without hardcoded tables.
+    let custom_alias_exhausted = AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: 1,
+        ordinary_usage_allowed: Some(true),
+        reset_credits: None,
+        limits: vec![AccountLimit {
+            id: "nexus-fireworks".into(),
+            name: Some("Fireworks Nexus".into()),
+            provider_ids: vec!["nexus-fireworks".into(), "my-fw-nexus".into()],
+            plan_type: Some("Nexus Max".into()),
+            model_id: None,
+            credits: None,
+            individual_limit: None,
+            spend_control_reached: Some(true),
+            limit_reached_reason: Some("quota_exhausted".into()),
+            windows: vec![AccountLimitWindow {
+                id: "five_hour".into(),
+                label: None,
+                unit: "percent".into(),
+                used: Some(100.0),
+                limit: Some(100.0),
+                remaining: Some(0.0),
+                window_duration_minutes: Some(300),
+                resets_at_ms: None,
+            }],
+        }],
+    };
+    assert_eq!(
+        super::is_account_limits_exhausted(&custom_alias_exhausted, Some("my-fw-nexus/auto")),
+        Some(("quota_exhausted".into(), false))
+    );
+    assert_eq!(
+        super::account_limits_min_remaining_pct(&custom_alias_exhausted, Some("my-fw-nexus/auto")),
+        Some(0.0)
+    );
+    assert!(super::is_account_limits_exhausted(
+        &custom_alias_exhausted,
+        Some("anthropic/claude-sonnet-4")
+    )
+    .is_none());
 }
 
 #[test]
@@ -741,6 +789,7 @@ fn antigravity_model_group_buckets_scope_exhaustion_per_family() {
             AccountLimit {
                 id: "antigravity-gemini".into(),
                 name: Some("Gemini Models".into()),
+                provider_ids: Vec::new(),
                 plan_type: Some("Google AI Ultra".into()),
                 model_id: None,
                 credits: None,
@@ -761,6 +810,7 @@ fn antigravity_model_group_buckets_scope_exhaustion_per_family() {
             AccountLimit {
                 id: "antigravity-3p".into(),
                 name: Some("Claude and GPT models".into()),
+                provider_ids: Vec::new(),
                 plan_type: None,
                 model_id: None,
                 credits: None,
@@ -804,6 +854,7 @@ async fn dual_tier_shepherd_pool_rotates_within_strong_tier_and_injects_worker_q
         limits: vec![AccountLimit {
             id: "weekly".into(),
             name: Some("7-day".into()),
+            provider_ids: Vec::new(),
             plan_type: None,
             model_id: None,
             credits: None,
@@ -832,6 +883,7 @@ async fn dual_tier_shepherd_pool_rotates_within_strong_tier_and_injects_worker_q
         limits: vec![AccountLimit {
             id: "5h".into(),
             name: None,
+            provider_ids: Vec::new(),
             plan_type: None,
             model_id: None,
             credits: None,
@@ -860,6 +912,7 @@ async fn dual_tier_shepherd_pool_rotates_within_strong_tier_and_injects_worker_q
         limits: vec![AccountLimit {
             id: "monthly".into(),
             name: None,
+            provider_ids: Vec::new(),
             plan_type: None,
             model_id: None,
             credits: None,

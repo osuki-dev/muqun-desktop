@@ -27,6 +27,32 @@ const CACHE_TTL: Duration = Duration::from_secs(30);
 type CachedSnapshot = (Instant, [u8; 32], AccountLimits);
 static CACHE: OnceLock<Mutex<Option<CachedSnapshot>>> = OnceLock::new();
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Default)]
+pub(crate) struct TestOverrides {
+    pub nexus: Option<crate::agents::adapters::nexus_limits::TestOverrides>,
+    pub skip_native: bool,
+    pub native_endpoint: Option<(String, String)>,
+}
+
+fn effective_nexus_overrides(
+    overrides: Option<&TestOverrides>,
+) -> Option<crate::agents::adapters::nexus_limits::TestOverrides> {
+    let ov = overrides?;
+    let mut nexus = ov.nexus.clone().unwrap_or_default();
+    nexus.isolate_env = true;
+    Some(nexus)
+}
+
+pub(crate) fn invalidate_cache() {
+    crate::agents::adapters::nexus_limits::invalidate_cache();
+    if let Some(mutex) = CACHE.get() {
+        if let Ok(mut guard) = mutex.try_lock() {
+            *guard = None;
+        }
+    }
+}
+
 pub(crate) fn is_copilot_offline() -> bool {
     std::env::var("COPILOT_OFFLINE").is_ok_and(|v| {
         let trimmed = v.trim();
@@ -501,6 +527,7 @@ pub(crate) fn map_copilot_bucket(
         AccountLimit {
             id: bucket_id.to_owned(),
             name: bucket_name,
+            provider_ids: Vec::new(),
             plan_type,
             model_id: None,
             credits,
@@ -552,16 +579,144 @@ fn credential_digest(url: &str, token: &str) -> [u8; 32] {
 }
 
 pub(crate) async fn read_account_limits(stop: &CancellationToken) -> AccountLimits {
+    read_account_limits_with_overrides(stop, None).await
+}
+
+async fn read_native_limits(
+    stop: &CancellationToken,
+    overrides: Option<&TestOverrides>,
+) -> Option<AccountLimits> {
+    if overrides.is_some_and(|o| o.skip_native) {
+        return None;
+    }
+    if let Some((url, token)) = overrides.and_then(|o| o.native_endpoint.clone()) {
+        let Ok(http) = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+        else {
+            return Some(AccountLimits::unavailable("temporarily_unavailable"));
+        };
+        let fetch = fetch_copilot_bucket(
+            &http,
+            &url,
+            &token,
+            "copilot",
+            Some("GitHub Copilot".into()),
+        );
+        return Some(tokio::select! {
+            _ = stop.cancelled() => AccountLimits::unavailable("temporarily_unavailable"),
+            res = fetch => match res {
+                Ok((bucket, ordinary_usage_allowed)) => AccountLimits {
+                    status: "available",
+                    reason: None,
+                    observed_at_ms: crate::tasks::domain::now_ms(),
+                    ordinary_usage_allowed,
+                    reset_credits: None,
+                    limits: vec![bucket],
+                },
+                Err(reason) => AccountLimits::unavailable(reason),
+            }
+        });
+    }
     if is_copilot_offline() {
-        return AccountLimits::unavailable("temporarily_unavailable");
+        return Some(AccountLimits::unavailable("temporarily_unavailable"));
     }
     let Some((domain, token)) = resolve_copilot_credential(stop).await else {
-        return AccountLimits::unavailable("not_authenticated");
+        return Some(AccountLimits::unavailable("not_authenticated"));
     };
     let Some(url) = copilot_user_url(&domain) else {
-        return AccountLimits::unavailable("temporarily_unavailable");
+        return Some(AccountLimits::unavailable("temporarily_unavailable"));
     };
-    read_account_limits_cached(&url, &token, stop, true).await
+    Some(read_account_limits_cached(&url, &token, stop, true).await)
+}
+
+pub(crate) async fn read_account_limits_with_overrides(
+    stop: &CancellationToken,
+    overrides: Option<&TestOverrides>,
+) -> AccountLimits {
+    let nexus_ov = effective_nexus_overrides(overrides);
+    let nexus_active = crate::agents::adapters::nexus_limits::is_harness_active(
+        crate::agents::adapters::nexus_limits::Harness::Copilot,
+        nexus_ov.as_ref(),
+    );
+    if !nexus_active {
+        return read_native_limits(stop, overrides)
+            .await
+            .unwrap_or_else(|| AccountLimits::unavailable("not_authenticated"));
+    }
+    let (native, nexus) = tokio::join!(
+        read_native_limits(stop, overrides),
+        crate::agents::adapters::nexus_limits::read_account_limits(
+            crate::agents::adapters::nexus_limits::Harness::Copilot,
+            nexus_ov.as_ref(),
+        )
+    );
+    combine_limits(native, nexus)
+}
+
+fn combine_limits(native: Option<AccountLimits>, nexus: Option<AccountLimits>) -> AccountLimits {
+    let native_available = native.as_ref().filter(|l| l.status == "available");
+    let nexus_available = nexus.as_ref().filter(|l| l.status == "available");
+    match (native_available, nexus_available) {
+        (Some(native), Some(nexus)) => {
+            let mut buckets = native.limits.clone();
+            for bucket in &mut buckets {
+                bucket.id = "github-copilot".into();
+                bucket.provider_ids = vec!["github-copilot".into(), "copilot".into()];
+            }
+            let mut nexus_buckets: Vec<AccountLimit> = nexus
+                .limits
+                .iter()
+                .cloned()
+                .map(|mut bucket| {
+                    bucket.id = "nexus-fireworks".into();
+                    bucket.name = Some("Fireworks Nexus".into());
+                    bucket
+                })
+                .collect();
+            buckets.append(&mut nexus_buckets);
+            let flags = [native.ordinary_usage_allowed, nexus.ordinary_usage_allowed];
+            let ordinary_usage_allowed = if flags.contains(&Some(true)) {
+                Some(true)
+            } else if flags.iter().all(|f| *f == Some(false)) {
+                Some(false)
+            } else {
+                None
+            };
+            AccountLimits {
+                status: "available",
+                reason: None,
+                observed_at_ms: native.observed_at_ms.max(nexus.observed_at_ms),
+                ordinary_usage_allowed,
+                reset_credits: native.reset_credits.clone(),
+                limits: buckets,
+            }
+        }
+        (Some(native), None) => native.clone(),
+        (None, Some(nexus)) => {
+            let mut out = nexus.clone();
+            for bucket in &mut out.limits {
+                bucket.id = "nexus-fireworks".into();
+                bucket.name = Some("Fireworks Nexus".into());
+            }
+            out
+        }
+        (None, None) => match (native, nexus) {
+            (Some(native), Some(nexus)) => {
+                if native.reason == Some("not_authenticated")
+                    && nexus.reason != Some("not_authenticated")
+                {
+                    nexus
+                } else {
+                    native
+                }
+            }
+            (Some(native), None) => native,
+            (None, Some(nexus)) => nexus,
+            (None, None) => AccountLimits::unavailable("not_authenticated"),
+        },
+    }
 }
 
 pub(crate) async fn read_account_limits_for_url(
@@ -843,6 +998,124 @@ mod tests {
             read_account_limits_for_url(&format!("{base}/unauth"), "bad_token", &stop).await;
         assert_eq!(unauth.status, "unavailable");
         assert_eq!(unauth.reason, Some("not_authenticated"));
+
+        server.abort();
+    }
+    #[tokio::test]
+    async fn fetches_fireworks_nexus_alongside_native_copilot_bucket() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".nexus")).unwrap();
+        std::fs::write(
+            home.path().join(".nexus/config.json"),
+            serde_json::to_vec(&json!({
+                "apiKey": "fw_copilot_nexus_key",
+                "harnesses": {"copilot": {"enabled": true, "provider": "fireworks"}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let app = Router::new()
+            .route(
+                "/verifyApiKey",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer fw_copilot_nexus_key")
+                    );
+                    let mut out = HeaderMap::new();
+                    out.insert("x-fireworks-account-id", "acct_cp".parse().unwrap());
+                    out.insert(
+                        "x-fireworks-developer-email",
+                        "cp@example.com".parse().unwrap(),
+                    );
+                    (StatusCode::OK, out)
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_cp/users",
+                get(|| async {
+                    Json(json!({"users": [{"name": "accounts/acct_cp/users/user_cp"}]}))
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_cp/users/user_cp/nexusPlanUsage",
+                get(|| async {
+                    Json(json!({
+                        "rollingWindow": {"usedPercent": 10.0},
+                        "monthly": {"usedPercent": 20.0},
+                        "overageStatus": "OVERAGE_STATUS_DISABLED"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_cp/nexusPlans",
+                get(|| async {
+                    Json(
+                        json!({"nexusPlans": [{"state": "ACTIVE", "tier": "PRO", "level": "MAX"}]}),
+                    )
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_cp",
+                get(|| async { Json(json!({"suspendState": "UNSUSPENDED"})) }),
+            )
+            .route(
+                "/copilot-user",
+                get(|| async {
+                    Json(json!({
+                        "copilot_plan": "pro",
+                        "quota_reset_date_utc": "2026-12-01T00:00:00Z",
+                        "quota_snapshots": {
+                            "premium_interactions": {
+                                "entitlement": 300,
+                                "remaining": 270,
+                                "unlimited": false,
+                                "overage_permitted": false
+                            }
+                        }
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let stop = CancellationToken::new();
+        let nexus = crate::agents::adapters::nexus_limits::TestOverrides {
+            base_url: Some(base.clone()),
+            home_dir: Some(home.path().to_path_buf()),
+            isolate_env: true,
+            now_ms: Some(1_800_000_000_000),
+            ..Default::default()
+        };
+
+        let only_nexus = read_account_limits_with_overrides(
+            &stop,
+            Some(&TestOverrides {
+                nexus: Some(nexus.clone()),
+                skip_native: true,
+                native_endpoint: None,
+            }),
+        )
+        .await;
+        assert_eq!(only_nexus.status, "available");
+        assert_eq!(only_nexus.limits.len(), 1);
+        assert_eq!(only_nexus.limits[0].id, "nexus-fireworks");
+        assert_eq!(only_nexus.limits[0].plan_type.as_deref(), Some("Nexus Max"));
+
+        let both = read_account_limits_with_overrides(
+            &stop,
+            Some(&TestOverrides {
+                nexus: Some(nexus),
+                skip_native: false,
+                native_endpoint: Some((format!("{base}/copilot-user"), "gho_token".into())),
+            }),
+        )
+        .await;
+        assert_eq!(both.status, "available");
+        let ids: Vec<&str> = both.limits.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["github-copilot", "nexus-fireworks"]);
+        assert_eq!(both.limits[0].name.as_deref(), Some("GitHub Copilot"));
+        assert_eq!(both.limits[1].name.as_deref(), Some("Fireworks Nexus"));
 
         server.abort();
     }

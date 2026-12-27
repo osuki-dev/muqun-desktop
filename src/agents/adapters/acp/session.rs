@@ -282,6 +282,7 @@ pub trait AcpProvider: Send + Sync + 'static {
     ) -> AgentFuture<'a, crate::agents::domain::account_limits::AccountLimits> {
         Self::account_limits(binary, directory, stop)
     }
+    fn invalidate_account_limits() {}
     fn safe_error_message(_: &Value) -> Option<&'static str> {
         None
     }
@@ -6358,6 +6359,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             )
             .await
         })
+    }
+    fn invalidate_account_limits(&self) {
+        P::invalidate_account_limits();
     }
     fn account_limits_cache_key(&self) -> Option<u64> {
         if P::USES_LIVE_LIMITS_EPOCH {

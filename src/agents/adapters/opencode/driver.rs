@@ -346,6 +346,7 @@ impl OpencodeDriver {
             limits: vec![AccountLimit {
                 id: "opencode-rate-limit".into(),
                 name: None,
+                provider_ids: Vec::new(),
                 plan_type: None,
                 model_id: None,
                 credits: None,
@@ -721,6 +722,10 @@ impl AgentPort for OpencodeDriver {
                 (None, None) => Err(AgentError::Unsupported("OpenCode account limits".into())),
             }
         })
+    }
+
+    fn invalidate_account_limits(&self) {
+        crate::agents::adapters::nexus_limits::invalidate_cache();
     }
 
     fn account_limits_cache_key(&self) -> Option<u64> {

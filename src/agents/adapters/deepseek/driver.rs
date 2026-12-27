@@ -355,6 +355,10 @@ impl AgentPort for DeepseekDriver {
         Box::pin(async { Ok(super::account_limits::read_account_limits(None).await) })
     }
 
+    fn invalidate_account_limits(&self) {
+        crate::agents::adapters::nexus_limits::invalidate_cache();
+    }
+
     fn probe(&self) -> AgentFuture<'_, bool> {
         Box::pin(async move {
             let Ok(req_client) = reqwest::Client::builder()

@@ -27,9 +27,14 @@ impl Cache {
     }
 
     pub async fn read(&self, client: &CodexClient) -> AccountLimits {
-        if !client.is_ready() {
-            return AccountLimits::unavailable("temporarily_unavailable");
-        }
+        self.read_with_overrides(client, None).await
+    }
+
+    async fn read_with_overrides(
+        &self,
+        client: &CodexClient,
+        nexus_ov: Option<&crate::agents::adapters::nexus_limits::TestOverrides>,
+    ) -> AccountLimits {
         // Single flight across paired devices. No polling or disk persistence.
         let mut cache = self.value.lock().await;
         let epoch = self.epoch.load(Ordering::Acquire);
@@ -38,20 +43,33 @@ impl Cache {
                 return value.clone();
             }
         }
-        let value = match client.call("account/rateLimits/read", json!({})).await {
-            Ok(value) => project(&value),
-            Err(_) => {
-                let account = client
-                    .call("account/read", json!({"refreshToken": false}))
-                    .await;
-                let signed_out = account
-                    .as_ref()
-                    .is_ok_and(|v| v.get("account") == Some(&Value::Null));
-                AccountLimits::unavailable(if signed_out {
-                    "not_authenticated"
-                } else {
-                    "temporarily_unavailable"
-                })
+        let mode = crate::agents::adapters::nexus_limits::codex_mode(nexus_ov);
+        if mode == crate::agents::adapters::nexus_limits::CodexMode::Inactive && !client.is_ready()
+        {
+            return AccountLimits::unavailable("temporarily_unavailable");
+        }
+        let value = match mode {
+            crate::agents::adapters::nexus_limits::CodexMode::Inactive => {
+                fetch_native(client).await
+            }
+            crate::agents::adapters::nexus_limits::CodexMode::Primary => {
+                let nexus = crate::agents::adapters::nexus_limits::read_account_limits(
+                    crate::agents::adapters::nexus_limits::Harness::Codex,
+                    nexus_ov,
+                )
+                .await
+                .unwrap_or_else(|| AccountLimits::unavailable("not_authenticated"));
+                with_single_nexus_default(nexus)
+            }
+            crate::agents::adapters::nexus_limits::CodexMode::Secondary => {
+                let (native, nexus) = tokio::join!(
+                    fetch_native(client),
+                    crate::agents::adapters::nexus_limits::read_account_limits(
+                        crate::agents::adapters::nexus_limits::Harness::Codex,
+                        nexus_ov,
+                    )
+                );
+                combine_secondary(native, nexus)
             }
         };
         if self.epoch.load(Ordering::Acquire) != epoch {
@@ -59,6 +77,96 @@ impl Cache {
         }
         *cache = Some((Instant::now(), epoch, value.clone()));
         value
+    }
+}
+
+async fn fetch_native(client: &CodexClient) -> AccountLimits {
+    if !client.is_ready() {
+        return AccountLimits::unavailable("temporarily_unavailable");
+    }
+    match client.call("account/rateLimits/read", json!({})).await {
+        Ok(value) => project(&value),
+        Err(_) => {
+            let account = client
+                .call("account/read", json!({"refreshToken": false}))
+                .await;
+            let signed_out = account
+                .as_ref()
+                .is_ok_and(|v| v.get("account") == Some(&Value::Null));
+            AccountLimits::unavailable(if signed_out {
+                "not_authenticated"
+            } else {
+                "temporarily_unavailable"
+            })
+        }
+    }
+}
+
+fn with_single_nexus_default(mut limits: AccountLimits) -> AccountLimits {
+    for bucket in &mut limits.limits {
+        bucket.id = "default".into();
+        bucket.name = Some("Fireworks Nexus".into());
+        bucket.provider_ids.clear();
+    }
+    limits
+}
+
+fn combine_secondary(native: AccountLimits, nexus: Option<AccountLimits>) -> AccountLimits {
+    let native_available = native.status == "available";
+    let nexus_available = nexus.as_ref().is_some_and(|l| l.status == "available");
+    match (native_available, nexus_available) {
+        (true, true) => {
+            let nexus = nexus.expect("nexus available");
+            let mut buckets = native.limits;
+            for bucket in &mut buckets {
+                bucket.id = "openai-codex".into();
+                bucket.provider_ids = vec!["openai-codex".into(), "codex".into(), "openai".into()];
+            }
+            let mut nexus_buckets: Vec<AccountLimit> = nexus
+                .limits
+                .into_iter()
+                .map(|mut bucket| {
+                    bucket.id = "nexus-fireworks".into();
+                    bucket.name = Some("Fireworks Nexus".into());
+                    if bucket.provider_ids.is_empty() {
+                        bucket.provider_ids =
+                            crate::agents::adapters::nexus_limits::fireworks_provider_ids(
+                                crate::agents::adapters::nexus_limits::Harness::Codex,
+                                None,
+                            );
+                    }
+                    bucket
+                })
+                .collect();
+            buckets.append(&mut nexus_buckets);
+            let flags = [native.ordinary_usage_allowed, nexus.ordinary_usage_allowed];
+            let ordinary_usage_allowed = if flags.contains(&Some(true)) {
+                Some(true)
+            } else if flags.iter().all(|f| *f == Some(false)) {
+                Some(false)
+            } else {
+                None
+            };
+            AccountLimits {
+                status: "available",
+                reason: None,
+                observed_at_ms: native.observed_at_ms.max(nexus.observed_at_ms),
+                ordinary_usage_allowed,
+                reset_credits: native.reset_credits.or(nexus.reset_credits),
+                limits: buckets,
+            }
+        }
+        (true, false) => native,
+        (false, true) => with_single_nexus_default(nexus.expect("nexus available")),
+        (false, false) => match nexus {
+            Some(nexus)
+                if native.reason == Some("not_authenticated")
+                    && nexus.reason != Some("not_authenticated") =>
+            {
+                nexus
+            }
+            _ => native,
+        },
     }
 }
 
@@ -162,6 +270,7 @@ fn project(value: &Value) -> AccountLimits {
             Some(AccountLimit {
                 id,
                 name,
+                provider_ids: Vec::new(),
                 windows,
                 credits,
                 individual_limit,
@@ -342,5 +451,55 @@ mod tests {
             Some(10080)
         );
         assert_eq!(weekly_only.limits[0].windows[0].remaining, None);
+    }
+    #[test]
+    fn secondary_codex_combines_native_and_nexus_buckets_with_provider_ids() {
+        let bucket = |id: &str| AccountLimit {
+            id: id.into(),
+            name: None,
+            provider_ids: Vec::new(),
+            plan_type: Some("pro".into()),
+            model_id: None,
+            credits: None,
+            individual_limit: None,
+            spend_control_reached: None,
+            limit_reached_reason: None,
+            windows: vec![AccountLimitWindow {
+                id: "primary".into(),
+                label: None,
+                unit: "percent".into(),
+                used: Some(10.0),
+                limit: Some(100.0),
+                remaining: Some(90.0),
+                window_duration_minutes: Some(300),
+                resets_at_ms: None,
+            }],
+        };
+        let native = AccountLimits {
+            status: "available",
+            reason: None,
+            observed_at_ms: 1,
+            ordinary_usage_allowed: Some(true),
+            reset_credits: None,
+            limits: vec![bucket("codex")],
+        };
+        let nexus = AccountLimits {
+            status: "available",
+            reason: None,
+            observed_at_ms: 2,
+            ordinary_usage_allowed: Some(false),
+            reset_credits: None,
+            limits: vec![bucket("nexus-fireworks")],
+        };
+        let combined = combine_secondary(native, Some(nexus.clone()));
+        let ids: Vec<&str> = combined.limits.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["openai-codex", "nexus-fireworks"]);
+        assert_eq!(combined.limits[1].name.as_deref(), Some("Fireworks Nexus"));
+        assert_eq!(combined.ordinary_usage_allowed, Some(true));
+        assert_eq!(combined.observed_at_ms, 2);
+
+        let primary = with_single_nexus_default(nexus);
+        assert_eq!(primary.limits[0].id, "default");
+        assert_eq!(primary.limits[0].name.as_deref(), Some("Fireworks Nexus"));
     }
 }

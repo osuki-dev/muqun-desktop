@@ -22,6 +22,9 @@ impl AcpProvider for ClaudeProvider {
     ) -> Option<crate::agents::adapters::acp::session::QuotaSignal> {
         super::account_limits::quota_of_rpc_error(error)
     }
+    fn invalidate_account_limits() {
+        crate::agents::adapters::nexus_limits::invalidate_cache();
+    }
     fn account_limits_with_state<'a>(
         _binary: &'a str,
         _directory: &'a str,

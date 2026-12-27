@@ -474,6 +474,7 @@ pub(crate) fn project_limits(
         limits: vec![AccountLimit {
             id: "grok".to_owned(),
             name: Some("Grok Build".to_owned()),
+            provider_ids: Vec::new(),
             plan_type,
             model_id: None,
             credits: None,
@@ -542,6 +543,7 @@ pub(crate) fn project_cli_usage(val: &Value, now_ms: u64) -> Option<AccountLimit
         limits: vec![AccountLimit {
             id: "grok".to_owned(),
             name: Some("Grok Build".to_owned()),
+            provider_ids: Vec::new(),
             plan_type,
             model_id: None,
             credits: None,

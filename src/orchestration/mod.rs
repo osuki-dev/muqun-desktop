@@ -419,21 +419,107 @@ fn bare_model_name(model: &str) -> &str {
         .trim()
 }
 
-fn provider_scoped_bucket(id: &str) -> Option<&'static str> {
-    if id == "opencode-go" {
+fn provider_scoped_bucket(id: &str) -> Option<&str> {
+    let id = id.trim();
+    if matches!(
+        id,
+        "nexus-fireworks" | "pi-fireworks" | "fireworks" | "fireworks-ai"
+    ) {
+        Some("fireworks")
+    } else if matches!(id, "opencode-go" | "opencode") {
         Some("opencode-go")
-    } else if id == "pi-deepseek" || id.starts_with("pi-deepseek-") {
-        Some("deepseek")
-    } else if id == "pi-openrouter" {
-        Some("openrouter")
-    } else if id == "pi-github-copilot" {
+    } else if matches!(id, "github-copilot" | "pi-github-copilot") {
         Some("github-copilot")
-    } else if id == "pi-openai-codex" {
+    } else if matches!(id, "openai-codex" | "pi-openai-codex") {
         Some("openai-codex")
-    } else if id == "pi-openai-chatgpt" {
-        Some("openai-chatgpt")
+    } else if id == "deepseek"
+        || id.starts_with("deepseek-")
+        || id == "pi-deepseek"
+        || id.starts_with("pi-deepseek")
+    {
+        Some("deepseek")
+    } else if let Some(rest) = id.strip_prefix("pi-") {
+        (!rest.is_empty()).then_some(rest)
     } else {
         None
+    }
+}
+
+fn model_provider_family(provider_id: &str) -> &str {
+    let provider = provider_id.trim();
+    if provider.eq_ignore_ascii_case("nexus-fireworks")
+        || provider.eq_ignore_ascii_case("fireworks")
+        || provider.eq_ignore_ascii_case("fireworks-ai")
+        || provider.eq_ignore_ascii_case("fireworks-azure")
+    {
+        "fireworks"
+    } else if provider.eq_ignore_ascii_case("opencode-go")
+        || provider.eq_ignore_ascii_case("opencode")
+    {
+        "opencode-go"
+    } else if provider.eq_ignore_ascii_case("copilot")
+        || provider.eq_ignore_ascii_case("github-copilot")
+    {
+        "github-copilot"
+    } else if provider.eq_ignore_ascii_case("openai-codex")
+        || provider.eq_ignore_ascii_case("codex")
+        || provider.eq_ignore_ascii_case("openai")
+    {
+        "openai-codex"
+    } else if provider.eq_ignore_ascii_case("deepseek") {
+        "deepseek"
+    } else {
+        provider
+    }
+}
+
+fn is_provider_scoped_limit(limit: &crate::agents::domain::account_limits::AccountLimit) -> bool {
+    limit.provider_ids.iter().any(|p| !p.trim().is_empty())
+        || provider_scoped_bucket(&limit.id).is_some()
+}
+
+fn limit_matches_provider(
+    limit: &crate::agents::domain::account_limits::AccountLimit,
+    provider_id: &str,
+) -> bool {
+    let provider = provider_id.trim();
+    if provider.is_empty() {
+        return false;
+    }
+    let declared: Vec<&str> = limit
+        .provider_ids
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if !declared.is_empty() {
+        let family = model_provider_family(provider);
+        return declared
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(provider) || p.eq_ignore_ascii_case(family));
+    }
+    provider_scoped_bucket(&limit.id)
+        .is_some_and(|family| provider_family_matches(family, provider))
+}
+
+fn provider_family_matches(family: &str, provider_id: &str) -> bool {
+    let provider = provider_id.trim();
+    if provider.is_empty() {
+        return false;
+    }
+    let eq = |expected: &str| provider.eq_ignore_ascii_case(expected);
+    if family.eq_ignore_ascii_case("fireworks") {
+        eq("nexus-fireworks") || eq("fireworks") || eq("fireworks-ai") || eq("fireworks-azure")
+    } else if family.eq_ignore_ascii_case("opencode-go") {
+        eq("opencode-go") || eq("opencode")
+    } else if family.eq_ignore_ascii_case("github-copilot") {
+        eq("copilot") || eq("github-copilot")
+    } else if family.eq_ignore_ascii_case("openai-codex") {
+        eq("openai-codex") || eq("codex") || eq("openai")
+    } else if family.eq_ignore_ascii_case("deepseek") {
+        eq("deepseek")
+    } else {
+        provider.eq_ignore_ascii_case(family)
     }
 }
 
@@ -565,11 +651,8 @@ pub fn account_limits_min_remaining_pct(
     if limits.status != "available" {
         return None;
     }
-    let all_provider_scoped = !limits.limits.is_empty()
-        && limits
-            .limits
-            .iter()
-            .all(|l| provider_scoped_bucket(&l.id).is_some());
+    let all_provider_scoped =
+        !limits.limits.is_empty() && limits.limits.iter().all(is_provider_scoped_limit);
     let target_provider = target_model
         .and_then(|m| m.split_once('/'))
         .map(|(p, _)| p.trim())
@@ -578,9 +661,7 @@ pub fn account_limits_min_remaining_pct(
         let mut bucket_pcts = Vec::new();
         for limit in &limits.limits {
             if let Some(provider) = target_provider {
-                if !provider_scoped_bucket(&limit.id)
-                    .is_some_and(|p| p.eq_ignore_ascii_case(provider))
-                {
+                if !limit_matches_provider(limit, provider) {
                     continue;
                 }
             }
@@ -691,12 +772,7 @@ pub fn is_account_limits_exhausted(
     if limits.status != "available" {
         return None;
     }
-    if !limits.limits.is_empty()
-        && limits
-            .limits
-            .iter()
-            .all(|l| provider_scoped_bucket(&l.id).is_some())
-    {
+    if !limits.limits.is_empty() && limits.limits.iter().all(is_provider_scoped_limit) {
         let target_provider = target_model
             .and_then(|m| m.split_once('/'))
             .map(|(p, _)| p.trim())
@@ -705,9 +781,7 @@ pub fn is_account_limits_exhausted(
             let matching: Vec<_> = limits
                 .limits
                 .iter()
-                .filter(|l| {
-                    provider_scoped_bucket(&l.id).is_some_and(|p| p.eq_ignore_ascii_case(provider))
-                })
+                .filter(|l| limit_matches_provider(l, provider))
                 .collect();
             if matching.is_empty() {
                 return None;

@@ -367,6 +367,7 @@ fn chatgpt_limits(value: &Value) -> AccountLimits {
         limits.push(AccountLimit {
             id: format!("fx-codex-{index}"),
             name: bounded_str(&native["name"]),
+            provider_ids: Vec::new(),
             plan_type: bounded_str(&codex["plan"]),
             model_id: None,
             credits: parse_credits_obj(&codex["credits"]),
@@ -383,6 +384,7 @@ fn chatgpt_limits(value: &Value) -> AccountLimits {
             limits.push(AccountLimit {
                 id: "fx-codex-0".into(),
                 name: None,
+                provider_ids: Vec::new(),
                 plan_type: bounded_str(&codex["plan"]),
                 model_id: None,
                 credits,
@@ -462,6 +464,7 @@ fn ai_gateway_limits(usage: Option<&Value>, valid_credits: Option<&Value>) -> Ac
         limits: vec![AccountLimit {
             id: "fx-ai-gateway".into(),
             name: Some("Vercel AI Gateway".into()),
+            provider_ids: Vec::new(),
             plan_type,
             model_id: None,
             credits,
@@ -516,6 +519,7 @@ fn grok_limits(value: &Value) -> AccountLimits {
         limits.push(AccountLimit {
             id: format!("fx-grok-{index}"),
             name: bounded_str(&native["name"]),
+            provider_ids: Vec::new(),
             plan_type: plan_type.clone(),
             model_id: None,
             credits: credits.clone(),
@@ -539,6 +543,7 @@ fn grok_limits(value: &Value) -> AccountLimits {
             limits.push(AccountLimit {
                 id: "fx-grok-0".into(),
                 name: None,
+                provider_ids: Vec::new(),
                 plan_type,
                 model_id: None,
                 credits,

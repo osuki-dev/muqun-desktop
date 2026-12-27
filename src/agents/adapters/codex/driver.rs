@@ -376,6 +376,7 @@ fn skill_path_ok(path: &str) -> bool {
 impl CodexDriver {
     pub(crate) fn invalidate_account_limits(&self) {
         self.account_limits.invalidate();
+        crate::agents::adapters::nexus_limits::invalidate_cache();
     }
 
     pub fn new(client: Arc<CodexClient>) -> Self {

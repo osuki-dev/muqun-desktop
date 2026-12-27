@@ -176,6 +176,7 @@ mod tests {
             limits: vec![AccountLimit {
                 id: "main".into(),
                 name: None,
+                provider_ids: Vec::new(),
                 plan_type: None,
                 model_id: None,
                 credits: None,
