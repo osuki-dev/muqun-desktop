@@ -49,7 +49,9 @@ ALTER TABLE peers ADD COLUMN unauthorized INTEGER NOT NULL DEFAULT 0;
 pub(crate) const REACHABLE_FOR: Duration = Duration::from_secs(120);
 /// How long a ping's answer (reachability, capabilities) is good for.
 pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(60);
-const PING_TIMEOUT: Duration = Duration::from_secs(60);
+/// Minimum interval between automatic background re-probes for an offline peer.
+pub(crate) const OFFLINE_RECHECK_EVERY: Duration = Duration::from_secs(15);
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// A first manifest runs the peer's toolchain probes, which take a few seconds.
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -172,23 +174,39 @@ pub(crate) trait PeerStore: Send + Sync {
 /// When each peer last answered, in memory: written by [`PeerService`],
 /// read (from Task G3) by the task service to present mirrors without a
 /// store round trip.
+#[derive(Clone, Copy, Default)]
+struct PresenceEntry {
+    last_seen_ms: Option<u64>,
+    down_since_ms: Option<u64>,
+}
+
 /// With each, whether it is known to be down right now (its task socket
 /// closed, a call to it failed): unreachable at once, whatever its last
 /// answer says, until it answers again.
 #[derive(Default)]
-pub(crate) struct PeerPresence(RwLock<HashMap<String, (Option<u64>, bool)>>);
+pub(crate) struct PeerPresence(RwLock<HashMap<String, PresenceEntry>>);
 
 impl PeerPresence {
     pub(crate) fn seen(&self, peer_id: &str, at_ms: Option<u64>) {
         if let Ok(mut map) = self.0.write() {
-            map.insert(peer_id.to_owned(), (at_ms, false));
+            map.insert(
+                peer_id.to_owned(),
+                PresenceEntry {
+                    last_seen_ms: at_ms,
+                    down_since_ms: None,
+                },
+            );
         }
     }
 
     /// `peer_id` stopped answering just now; its last answer is kept.
     pub(crate) fn down(&self, peer_id: &str) {
+        let now = now_ms();
         if let Ok(mut map) = self.0.write() {
-            map.entry(peer_id.to_owned()).or_insert((None, true)).1 = true;
+            let entry = map.entry(peer_id.to_owned()).or_default();
+            if entry.down_since_ms.is_none() {
+                entry.down_since_ms = Some(now);
+            }
         }
     }
 
@@ -196,7 +214,7 @@ impl PeerPresence {
         self.0
             .read()
             .ok()
-            .and_then(|map| map.get(peer_id).map(|(_, down)| *down))
+            .and_then(|map| map.get(peer_id).map(|entry| entry.down_since_ms.is_some()))
             .unwrap_or(false)
     }
 
@@ -208,13 +226,16 @@ impl PeerPresence {
 
     /// `(reachable, last_seen_ms)`; an unknown peer (unlinked, forgotten) is unreachable, never seen.
     pub(crate) fn of(&self, peer_id: &str, now_ms: u64) -> (bool, Option<u64>) {
-        let (seen, down) = self
+        let entry = self
             .0
             .read()
             .ok()
             .and_then(|map| map.get(peer_id).copied())
-            .unwrap_or((None, false));
-        (!down && recent(seen, now_ms), seen)
+            .unwrap_or_default();
+        (
+            entry.down_since_ms.is_none() && recent(entry.last_seen_ms, now_ms),
+            entry.last_seen_ms,
+        )
     }
 }
 
@@ -308,6 +329,7 @@ const SEEN_WRITE_EVERY: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub(crate) struct PeerSockets {
     running: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    wakers: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 impl PeerSockets {
@@ -327,6 +349,28 @@ impl PeerSockets {
             return;
         }
         running.insert(peer_id.to_owned(), follow());
+    }
+
+    pub(crate) fn notifier(&self, peer_id: &str) -> Arc<tokio::sync::Notify> {
+        let Ok(mut wakers) = self.wakers.lock() else {
+            return Arc::new(tokio::sync::Notify::new());
+        };
+        wakers
+            .entry(peer_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    /// Wake a sleeping reconnect backoff for `peer_id` immediately.
+    pub(crate) fn wake(&self, peer_id: &str) {
+        let notify = self
+            .wakers
+            .lock()
+            .ok()
+            .and_then(|wakers| wakers.get(peer_id).cloned());
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 
     pub(crate) fn is_live(&self, peer_id: &str) -> bool {
@@ -356,6 +400,9 @@ impl PeerSockets {
     /// caller (it forgets a peer that no longer knows this gateway), so
     /// callers do this last: nothing after it in the same task would run.
     pub(crate) fn stop(&self, peer_id: &str) {
+        if let Ok(mut wakers) = self.wakers.lock() {
+            wakers.remove(peer_id);
+        }
         let handle = self
             .running
             .lock()
@@ -542,13 +589,21 @@ impl PeerService {
 
     /// Bring what is known of `peer` up to date in the background, unless it
     /// is current or a refresh of it already runs: a ping when its
-    /// reachability is unknown, then its manifest when that is stale.
+    /// reachability is unknown (or when marked offline past
+    /// [`OFFLINE_RECHECK_EVERY`]), then its manifest when that is stale.
     pub(crate) fn refresh_later(&self, state: &AppState, peer: Peer) {
         let now = now_ms();
         let current = match self.reachability(&peer, now) {
             None => false,
             Some(true) => self.manifest_fresh(&peer, now),
-            Some(false) => true,
+            Some(false) => {
+                let pinged = self
+                    .pinged_at
+                    .lock()
+                    .ok()
+                    .and_then(|at| at.get(&peer.peer_id).copied());
+                within(pinged, now, OFFLINE_RECHECK_EVERY)
+            }
         };
         if current {
             return;
@@ -616,23 +671,32 @@ impl PeerService {
         {
             return Some(peer);
         }
-        let Ok(client) = PeerClient::for_peer(&peer) else {
+        let Ok(client) = PeerClient::for_peer_probe(&peer) else {
             return Some(peer);
         };
+        let needs_negotiate = (peer.transport_key.is_some() && peer.transport_min_version == 1)
+            || peer.capabilities.is_empty();
         // Confirm v2 over a read-only probe, then persist before any business
         // request. An unsealed upgrade hint alone can never set the pin.
-        let discovered = match tokio::time::timeout(PING_TIMEOUT, client.negotiate()).await {
-            Ok(Ok(discovered)) => Some(discovered),
-            Ok(Err(PeerError::Unauthorized)) => {
-                super::mirror::unauthorized(state, &peer.peer_id).await;
-                return None;
+        let discovered = if needs_negotiate {
+            match tokio::time::timeout(PING_TIMEOUT, client.negotiate()).await {
+                Ok(Ok(discovered)) => Some(discovered),
+                Ok(Err(PeerError::Unauthorized)) => {
+                    super::mirror::unauthorized(state, &peer.peer_id).await;
+                    return None;
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
         // Legacy compatibility requires a successfully authenticated answer
         // without v2 support, not a missing or replaced discovery response.
         // Otherwise stripping this response could hold a capable peer at v1.
         if discovered.is_none() && peer.transport_key.is_some() && peer.transport_min_version == 1 {
+            if let Ok(mut at) = self.pinged_at.lock() {
+                at.insert(peer.peer_id.clone(), now_ms());
+            }
             self.presence.down(&peer.peer_id);
             return Some(peer);
         }
@@ -653,7 +717,7 @@ impl PeerService {
                 }
             }
         }
-        let Ok(client) = PeerClient::for_peer(&peer) else {
+        let Ok(client) = PeerClient::for_peer_probe(&peer) else {
             self.presence.down(&peer.peer_id);
             return Some(peer);
         };
@@ -671,7 +735,11 @@ impl PeerService {
                 {
                     tracing::warn!(peer = %peer.peer_id, "failed to record a peer's answer: {error:#}");
                 }
+                let was_down = self.presence.is_down(&peer.peer_id);
                 self.presence.seen(&peer.peer_id, Some(now));
+                if was_down {
+                    self.sockets.wake(&peer.peer_id);
+                }
                 Some(Peer {
                     last_seen_ms: Some(now),
                     capabilities: capabilities.unwrap_or(peer.capabilities),
@@ -967,11 +1035,10 @@ impl PeerService {
     /// [`SEEN_WRITE_EVERY`]: a socket's frames come far more often.
     pub(crate) async fn mark_seen(&self, peer_id: &str) {
         let now = now_ms();
+        let was_down = self.presence.is_down(peer_id);
         if let (_, Some(seen)) = self.presence.of(peer_id, now) {
             // A peer known to be down is up again at once, written or not.
-            if now.saturating_sub(seen) < SEEN_WRITE_EVERY.as_millis() as u64
-                && !self.presence.is_down(peer_id)
-            {
+            if now.saturating_sub(seen) < SEEN_WRITE_EVERY.as_millis() as u64 && !was_down {
                 return;
             }
         }
@@ -979,6 +1046,9 @@ impl PeerService {
             tracing::warn!(peer = %peer_id, "failed to record a peer's answer: {error:#}");
         }
         self.presence.seen(peer_id, Some(now));
+        if was_down {
+            self.sockets.wake(peer_id);
+        }
     }
 
     /// The peers' names: `machine_unknown`'s list, and the `mentions` a

@@ -268,17 +268,18 @@ async fn raw_token(state: &AppState, run_id: &str, task: &TaskId, attempt: u32) 
         .token
 }
 
-/// Mint attempt `attempt`'s token for `task` and record it as handed to
-/// `asid`. Returns the token and its id.
-async fn handed(
+/// Mint attempt `attempt`'s token for `task` in `run_id` and record it as
+/// handed to `asid`. Returns the token and its id.
+async fn handed_in(
     state: &AppState,
+    run_id: &str,
     task: &TaskId,
     attempt: u32,
     role: Role,
     asid: &str,
 ) -> (String, String) {
     claimed(state, task, attempt, asid).await;
-    let (issued, _) = mint(state, RUN, &task.0, attempt, role, AGENT)
+    let (issued, _) = mint(state, run_id, &task.0, attempt, role, AGENT)
         .await
         .unwrap();
     record(
@@ -290,6 +291,16 @@ async fn handed(
     .await
     .unwrap();
     (issued.token, issued.session.token_id)
+}
+
+async fn handed(
+    state: &AppState,
+    task: &TaskId,
+    attempt: u32,
+    role: Role,
+    asid: &str,
+) -> (String, String) {
+    handed_in(state, RUN, task, attempt, role, asid).await
 }
 
 async fn live(state: &AppState, token: &str) -> bool {
@@ -1950,5 +1961,227 @@ async fn live_lead_quota_attempt_with_failed_failover_heals_on_mcp_call() {
     assert_eq!(
         state.tasks.run_of(&second_child).await.unwrap().as_deref(),
         Some(RUN)
+    );
+}
+
+#[tokio::test]
+async fn same_lead_asid_cross_run_reads_sends_waits_cancels_and_surfaces_prior_run_tasks_while_denying_other_lead(
+) {
+    const RUN_ONE: &str = "o_cross_run_1";
+    const RUN_TWO: &str = "o_cross_run_2";
+    const RUN_OTHER: &str = "o_cross_run_other";
+
+    let state = with_agent().await;
+    state
+        .agent_runtime
+        .attach_for_test(crate::test_support::FakeAgent::new("codex").manager())
+        .await;
+    // Lead A starts Run 1 and delegates two Bot tasks (`bot_done` on claude, `bot_cancel` on codex).
+    let lead1 = run_task_in(&state, RUN_ONE, "lead-a-asid", TaskState::Working, 0).await;
+    let lead1_id = lead1.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE orchestration_runs SET task_id = ?1, \
+                 request = '{\"client_ref\":\"c1\",\"goal\":\"g1\",\"cwd\":\"/tmp\",\"coordinator\":\"opencode\",\"asid\":\"lead-a-asid\"}', \
+                 state_json = json_set(COALESCE(state_json, '{}'), '$.coder_asid', 'lead-a-asid') \
+                 WHERE id = ?2",
+                rusqlite::params![lead1_id, RUN_ONE],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (token1, _) = handed_in(&state, RUN_ONE, &lead1, 1, Role::Lead, "lead-a-asid").await;
+    let bot_done = delegate(&state, &token1).await;
+    let (_, bot2_err, bot2_body) = call(
+        &state,
+        &token1,
+        "tasks.delegate",
+        json!({ "goal": "audit checkout routes", "agent_id": "codex" }),
+    )
+    .await;
+    assert_eq!(bot2_err, None, "{bot2_body}");
+    let bot_cancel = TaskId(
+        serde_json::from_str::<serde_json::Value>(
+            bot2_body["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+    assert_ne!(bot_done, bot_cancel);
+
+    // Bot 1 finishes cleanly; its completion notice is still unread.
+    state
+        .tasks
+        .move_to(
+            &bot_done,
+            crate::tasks::domain::TaskChange {
+                to: TaskState::Done,
+                summary: Some("Implemented osuki-merchant fix".into()),
+                source: "test".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // User sends a follow-up message ("status?") in the SAME `lead-a-asid`, starting Run 2
+    // and superseding Run 1's Lead task while keeping Run 2's fresh Lead RunToken.
+    set_phase(&state, RUN_ONE, "approved").await;
+    let lead2 = run_task_in(&state, RUN_TWO, "lead-a-asid", TaskState::Working, 0).await;
+    let lead2_id = lead2.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE orchestration_runs SET task_id = ?1, \
+                 request = '{\"client_ref\":\"c2\",\"goal\":\"progress?\",\"cwd\":\"/tmp\",\"coordinator\":\"opencode\",\"asid\":\"lead-a-asid\"}', \
+                 state_json = json_set(COALESCE(state_json, '{}'), '$.coder_asid', 'lead-a-asid') \
+                 WHERE id = ?2",
+                rusqlite::params![lead2_id, RUN_TWO],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (token2, _) = handed_in(&state, RUN_TWO, &lead2, 1, Role::Lead, "lead-a-asid").await;
+
+    // A completely DIFFERENT Lead session (`lead-b-asid`) in Run 3.
+    let lead_other = run_task_in(&state, RUN_OTHER, "lead-b-asid", TaskState::Working, 0).await;
+    let lead_other_id = lead_other.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE orchestration_runs SET task_id = ?1, \
+                 request = '{\"client_ref\":\"c3\",\"goal\":\"other\",\"cwd\":\"/tmp\",\"coordinator\":\"opencode\",\"asid\":\"lead-b-asid\"}', \
+                 state_json = json_set(COALESCE(state_json, '{}'), '$.coder_asid', 'lead-b-asid') \
+                 WHERE id = ?2",
+                rusqlite::params![lead_other_id, RUN_OTHER],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (token_other, _) =
+        handed_in(&state, RUN_OTHER, &lead_other, 1, Role::Lead, "lead-b-asid").await;
+
+    // 1. `tasks.read(what: "run")` on Lead A's Run 2 surfaces Run 1's active & unread tasks.
+    let (_, run_err, run_body) =
+        call(&state, &token2, "tasks.read", json!({ "what": "run" })).await;
+    assert_eq!(run_err, None, "{run_body}");
+    let run_json: serde_json::Value =
+        serde_json::from_str(run_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(run_json["run_id"], RUN_TWO);
+    let prior = run_json["prior_run_tasks"]
+        .as_array()
+        .expect("prior_run_tasks must be populated");
+    assert!(
+        prior.iter().any(|t| t["task_id"] == bot_done.0
+            && t["prior_run_id"] == RUN_ONE
+            && t["unread"] == true),
+        "expected unread bot_done in prior_run_tasks: {run_json}"
+    );
+    assert!(
+        prior
+            .iter()
+            .any(|t| t["task_id"] == bot_cancel.0 && t["prior_run_id"] == RUN_ONE),
+        "expected active bot_cancel in prior_run_tasks: {run_json}"
+    );
+    assert!(
+        run_json["totals"]["prior_run_active_subtasks"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{run_json}"
+    );
+    assert!(
+        run_json["totals"]["prior_run_unread_subtasks"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{run_json}"
+    );
+
+    // 2. Lead A in Run 2 can `tasks.read` (summary/status/result), `tasks.wait`, `tasks.send`,
+    //    and `tasks.cancel` tasks it delegated in Run 1 (no `task_not_found`).
+    assert!(reads(&state, &token2, &bot_done).await);
+    let (_, status_err, status_body) = call(
+        &state,
+        &token2,
+        "tasks.read",
+        json!({ "task_id": bot_done.0, "what": "status" }),
+    )
+    .await;
+    assert_eq!(status_err, None, "{status_body}");
+
+    let (_, wait_err, wait_body) = call(
+        &state,
+        &token2,
+        "tasks.wait",
+        json!({ "task_id": bot_done.0, "timeout_s": 1 }),
+    )
+    .await;
+    assert_eq!(wait_err, None, "{wait_body}");
+
+    let (_, send_err, send_body) = call(
+        &state,
+        &token2,
+        "tasks.send",
+        json!({ "task_id": bot_done.0, "message": "Please add a regression test too." }),
+    )
+    .await;
+    assert_eq!(send_err, None, "{send_body}");
+
+    let (_, cancel_err, cancel_body) = call(
+        &state,
+        &token2,
+        "tasks.cancel",
+        json!({ "task_id": bot_cancel.0 }),
+    )
+    .await;
+    assert_eq!(cancel_err, None, "{cancel_body}");
+    assert_eq!(
+        state.tasks.get_for_test(&bot_cancel).await.state,
+        TaskState::Cancelled
+    );
+
+    // 3. Different Lead session (`lead-b-asid` in Run 3) MUST be denied every operation
+    //    and MUST NOT see Lead A's tasks in `what: "run"`.
+    assert!(!reads(&state, &token_other, &bot_done).await);
+    for (tool, args) in [
+        (
+            "tasks.wait",
+            json!({ "task_id": bot_done.0, "timeout_s": 1 }),
+        ),
+        (
+            "tasks.send",
+            json!({ "task_id": bot_done.0, "message": "hijack" }),
+        ),
+        ("tasks.cancel", json!({ "task_id": bot_done.0 })),
+    ] {
+        let (_, err, body) = call(&state, &token_other, tool, args).await;
+        assert_eq!(
+            err.as_deref(),
+            Some("task_not_found"),
+            "{tool} must deny cross-session Lead: {body}"
+        );
+    }
+    let (_, other_run_err, other_run_body) =
+        call(&state, &token_other, "tasks.read", json!({ "what": "run" })).await;
+    assert_eq!(other_run_err, None, "{other_run_body}");
+    let other_run_json: serde_json::Value = serde_json::from_str(
+        other_run_body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        other_run_json.get("prior_run_tasks").is_none(),
+        "other Lead session must never see Lead A's prior tasks: {other_run_json}"
     );
 }

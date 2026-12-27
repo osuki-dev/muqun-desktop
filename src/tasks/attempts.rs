@@ -224,6 +224,100 @@ impl TaskService {
         Ok(self.present_all(&tasks).await?)
     }
 
+    /// Delegated sub-tasks initiated by `asid` across prior or non-run turns
+    /// (matched by `task_notices`, `parent_task_id` bound to `asid`, or a run
+    /// whose Lead session is `asid`), ordered with open and unread tasks first.
+    /// Returns `(view, run_id, unread)`.
+    pub(crate) async fn tasks_delegated_by_session(
+        &self,
+        asid: &str,
+        since_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<(TaskView, Option<String>, bool)>, TaskError> {
+        let asid = asid.trim().to_owned();
+        if asid.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, Option<String>, bool)> = self
+            .sql()?
+            .call(move |c| {
+                let mut query = c.prepare(
+                    "SELECT t.id, t.run_id, \
+                            CASE \
+                              WHEN n.task_id IS NOT NULL AND (n.told_seq IS NULL OR n.told_seq != t.seq) THEN 1 \
+                              ELSE 0 \
+                            END AS untold \
+                     FROM tasks t \
+                     LEFT JOIN task_notices n ON n.task_id = t.id \
+                     WHERE t.kind = 'delegation' \
+                       AND t.updated_ms >= ?2 \
+                       AND NOT ( \
+                         json_extract(t.binding, '$.kind') = 'agent_session' \
+                         AND json_extract(t.binding, '$.asid') = ?1 \
+                       ) \
+                       AND ( \
+                         (json_extract(n.target, '$.kind') = 'session' \
+                           AND json_extract(n.target, '$.asid') = ?1) \
+                         OR t.parent_task_id IN ( \
+                           SELECT p.id FROM tasks p \
+                           WHERE json_extract(p.binding, '$.kind') = 'agent_session' \
+                             AND json_extract(p.binding, '$.asid') = ?1 \
+                         ) \
+                         OR ( \
+                           t.run_id IS NOT NULL \
+                           AND t.run_id IN ( \
+                             SELECT r.id FROM orchestration_runs r \
+                             WHERE ( \
+                               json_extract(r.state_json, '$.coder_asid') = ?1 \
+                               OR json_extract(r.request, '$.session_id') = ?1 \
+                               OR json_extract(r.request, '$.asid') = ?1 \
+                             ) \
+                             AND (r.task_id IS NULL OR t.id != r.task_id) \
+                           ) \
+                         ) \
+                       ) \
+                     ORDER BY \
+                       CASE \
+                         WHEN t.state IN ('queued', 'dispatching', 'working', 'waiting', 'idle_unconfirmed') THEN 0 \
+                         WHEN n.task_id IS NOT NULL AND (n.told_seq IS NULL OR n.told_seq != t.seq) THEN 1 \
+                         ELSE 2 \
+                       END ASC, \
+                       t.updated_ms DESC, \
+                       t.rowid DESC \
+                     LIMIT ?3",
+                )?;
+                let rows = query
+                    .query_map(
+                        rusqlite::params![asid, since_ms as i64, limit as i64],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<String>>(1)?,
+                                row.get::<_, i64>(2)? != 0,
+                            ))
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        let mut tasks = Vec::with_capacity(rows.len());
+        let mut meta = Vec::with_capacity(rows.len());
+        for (id, run_id, untold) in rows {
+            if let Some(task) = self.store.get(&TaskId(id)).await? {
+                let unread = untold && crate::tasks::domain::REPORTED_STATES.contains(&task.state);
+                tasks.push(task);
+                meta.push((run_id, unread));
+            }
+        }
+        let views = self.present_all(&tasks).await?;
+        Ok(views
+            .into_iter()
+            .zip(meta)
+            .map(|(view, (run_id, unread))| (view, run_id, unread))
+            .collect())
+    }
+
     pub(crate) async fn spec_of(&self, task: &TaskId) -> Result<Option<WorkSpec>, TaskError> {
         self.json_of(task, JsonColumn::Spec).await
     }
@@ -902,10 +996,17 @@ impl TaskService {
             Err(_) => return true,
         };
         let task = TaskId(row.task_id.clone());
-        match self.run_of(&task).await {
-            Ok(Some(_)) => {}
+        let run_id = match self.run_of(&task).await {
+            Ok(Some(run_id)) => run_id,
             Ok(None) => return false,
             Err(_) => return true,
+        };
+        // A finished run will never spawn a replacement attempt for `asid` to
+        // retarget notices to, so it must never hold notices for this session.
+        if let Ok(Some(run)) = crate::orchestration::store::read(&db, run_id).await {
+            if crate::orchestration::attention::finished(&run) {
+                return false;
+            }
         }
         match self.store.get(&task).await {
             Ok(Some(task)) if !task.state.is_terminal() => {}

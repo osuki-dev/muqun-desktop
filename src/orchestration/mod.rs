@@ -955,16 +955,21 @@ fn discover_git_repos(
     repos
 }
 
-/// The run task `task` leads (its root task) and whether that run has
-/// finished; `None` when it leads no run.
+/// The run task `task` leads (its root task), whether that run has finished,
+/// and whether it was cancelled; `None` when it leads no run.
 pub(crate) async fn run_led_by(
     state: &crate::AppState,
     task: &crate::tasks::domain::TaskId,
-) -> Option<(String, bool)> {
+) -> Option<(String, bool, bool)> {
     let run_id = state.tasks.run_of(task).await.ok()??;
     let run = store::read(&state.db, run_id).await.ok()??;
-    (run.task_id.as_deref() == Some(task.0.as_str()))
-        .then(|| (run.id.clone(), attention::finished(&run)))
+    (run.task_id.as_deref() == Some(task.0.as_str())).then(|| {
+        (
+            run.id.clone(),
+            attention::finished(&run),
+            run.state.mao_phase == Phase::Cancelled,
+        )
+    })
 }
 
 /// How long one reading of a workspace's version may take before it counts
@@ -1868,6 +1873,16 @@ impl Run {
                 variant: self.request.variant.clone(),
                 machine: self.request.machine.clone(),
             })
+    }
+
+    pub(crate) fn led_by_session(&self, caller_agent: Option<&str>, caller_asid: &str) -> bool {
+        if let Some(agent) = caller_agent {
+            if !self.effective_coder().agent.eq_ignore_ascii_case(agent) {
+                return false;
+            }
+        }
+        self.state.coder_asid.as_deref() == Some(caller_asid)
+            || self.request.asid.as_deref() == Some(caller_asid)
     }
 
     fn effective_reviewer(&self) -> Option<ReviewerSpec> {

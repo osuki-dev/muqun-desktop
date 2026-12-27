@@ -45,7 +45,7 @@ const IDLE_CHECK: Duration = if cfg!(test) {
 /// The first wait before a socket is opened again, doubling up to the last.
 /// A socket that lived less than [`IDLE_CHECK`] counts as a failed one.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
-const RETRY_MOST: Duration = Duration::from_secs(60);
+const RETRY_MOST: Duration = Duration::from_secs(15);
 /// How long a mirror whose create got no answer looks for its task over
 /// there before it fails as not confirmed.
 const ADOPT_WITHIN: Duration = Duration::from_secs(120);
@@ -704,8 +704,15 @@ async fn follow(state: AppState, peer_id: String) {
             return;
         };
         if !state.peers.reachable(&peer, now_ms()) {
-            tokio::time::sleep(retry).await;
-            retry = (retry * 2).min(RETRY_MOST);
+            let wake = state.peers.sockets.notifier(&peer_id);
+            tokio::select! {
+                _ = tokio::time::sleep(retry) => {
+                    retry = (retry * 2).min(RETRY_MOST);
+                }
+                _ = wake.notified() => {
+                    retry = RETRY_FIRST;
+                }
+            }
             continue;
         }
         let Ok(client) = PeerClient::for_peer(&peer) else {
@@ -737,8 +744,15 @@ async fn follow(state: AppState, peer_id: String) {
                 }
             }
         }
-        tokio::time::sleep(retry).await;
-        retry = (retry * 2).min(RETRY_MOST);
+        let wake = state.peers.sockets.notifier(&peer_id);
+        tokio::select! {
+            _ = tokio::time::sleep(retry) => {
+                retry = (retry * 2).min(RETRY_MOST);
+            }
+            _ = wake.notified() => {
+                retry = RETRY_FIRST;
+            }
+        }
     }
 }
 
@@ -1009,7 +1023,15 @@ pub(crate) async fn converge(state: &AppState, mirror: &Task) -> bool {
         state.tasks.record_failure(mirror, why).await;
         return true;
     };
-    let Ok(client) = PeerClient::for_peer(&peer) else {
+    let peer = if state.peers.presence.is_down(peer_id) {
+        let Some(checked) = state.peers.checked(state, peer).await else {
+            return false;
+        };
+        checked
+    } else {
+        peer
+    };
+    let Ok(client) = PeerClient::for_peer_probe(&peer) else {
         return false;
     };
     let Some(moved) = refresh(state, &client, &peer, mirror).await else {
@@ -1359,6 +1381,42 @@ pub(crate) fn reason(task: &Task, reachable: Option<bool>) -> Option<&'static st
             .map(|(_, reason)| *reason);
     }
     (!task.state.is_terminal() && reachable == Some(false)).then_some("peer_unreachable")
+}
+
+/// Diagnostic fields for peer-mirrored tasks so Leads can distinguish an
+/// actively heartbeating remote `working` task from one whose peer went silent.
+pub(crate) fn peer_reachability_note(
+    peer_name: &str,
+    peer_reachable: Option<bool>,
+    peer_last_seen_ms: Option<u64>,
+    now: u64,
+) -> (Option<&'static str>, Option<u64>, Option<String>) {
+    match peer_reachable {
+        Some(true) => (Some("reachable"), None, None),
+        Some(false) => {
+            let offline_ms = peer_last_seen_ms.map(|seen| now.saturating_sub(seen));
+            let reason = match offline_ms {
+                Some(ms) => {
+                    let secs = ms / 1000;
+                    if secs >= 120 {
+                        format!(
+                            "Peer {peer_name} is unreachable (last heartbeat {}m ago); remote task state may be stale.",
+                            secs / 60
+                        )
+                    } else {
+                        format!(
+                            "Peer {peer_name} is unreachable (last heartbeat {secs}s ago); remote task state may be stale."
+                        )
+                    }
+                }
+                None => format!(
+                    "Peer {peer_name} is unreachable (no heartbeat recorded yet); remote task state may be stale."
+                ),
+            };
+            (Some("unreachable"), offline_ms, Some(reason))
+        }
+        None => (None, None, None),
+    }
 }
 
 fn failed(why: &str) -> TaskChange {
@@ -2704,6 +2762,210 @@ mod tests {
             coding.tasks.get_for_test(&ghost_id).await.state,
             TaskState::Failed
         );
+    }
+
+    #[tokio::test]
+    async fn offline_peer_recovers_via_on_demand_probe_and_tasks_read_exposes_peer_heartbeat() {
+        use crate::mcp::tokens::{AssistantSession, TokenBinding};
+        use crate::mcp::tools::{MuqunMcp, ReadArgs, What};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        // 1. Start with a genuinely unreachable peer address (closed ephemeral port) and a
+        //    10-minute-old `last_seen_ms` heartbeat.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}");
+        let ten_min_ago = now_ms().saturating_sub(10 * 60 * 1000);
+
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &dead_url, Some(ten_min_ago)))
+            .await;
+        coding.peers.presence.down("srv-mini");
+
+        let owner_session = AssistantSession {
+            token_id: "tok-%1".into(),
+            binding: TokenBinding::Pane {
+                session_id: "default".into(),
+                pane_id: "%1".into(),
+            },
+            label: "test".into(),
+            expires_ms: None,
+        };
+        let mirror_id = coding
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_peer_stale_heartbeat".into()),
+                kind: TaskKind::Delegation,
+                goal: "3-hour remote build on mini".into(),
+                cwd: None,
+                binding: TaskBinding::Peer {
+                    peer_id: "srv-mini".into(),
+                    peer_server_id: "srv-mini".into(),
+                    remote_task_id: "t_remote_1".into(),
+                    peer_name: "mini".into(),
+                    agent_id: Some("claude".into()),
+                    model: None,
+                },
+                state: TaskState::Working,
+                summary: None,
+                exit_code: None,
+                created_by: owner_session.principal(),
+                created_ms: ten_min_ago,
+                updated_ms: ten_min_ago,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Mcp,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: Vec::new(),
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+
+        let mcp = MuqunMcp::new(coding.clone(), owner_session);
+        // `tasks.read(what: "status")` exposes `peer_last_seen_ms`, `peer_offline_ms`,
+        // `peer_status: "unreachable"`, and a clear `waiting_reason`.
+        let status_raw = serde_json::to_value(
+            mcp.tasks_read(Parameters(ReadArgs {
+                task_id: Some(mirror_id.0.clone()),
+                what: What::Status,
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let status_body = &status_raw["structuredContent"];
+        assert_eq!(status_body["peer_reachable"], json!(false), "{status_body}");
+        assert_eq!(
+            status_body["peer_last_seen_ms"],
+            json!(ten_min_ago),
+            "{status_body}"
+        );
+        assert_eq!(
+            status_body["peer_status"],
+            json!("unreachable"),
+            "{status_body}"
+        );
+        assert!(
+            status_body["peer_offline_ms"].as_u64().unwrap_or(0) >= 600_000,
+            "{status_body}"
+        );
+        assert!(
+            status_body["waiting_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mini is unreachable"),
+            "{status_body}"
+        );
+
+        // `tasks.read(what: "summary")` also carries `peer_last_seen_ms`, `peer_offline_ms`,
+        // `peer_status`, and `waiting_reason`.
+        let summary_raw = serde_json::to_value(
+            mcp.tasks_read(Parameters(ReadArgs {
+                task_id: Some(mirror_id.0.clone()),
+                what: What::Summary,
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let summary_body: Value =
+            serde_json::from_str(summary_raw["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            summary_body["peer_reachable"],
+            json!(false),
+            "{summary_body}"
+        );
+        assert_eq!(
+            summary_body["peer_last_seen_ms"],
+            json!(ten_min_ago),
+            "{summary_body}"
+        );
+        assert_eq!(
+            summary_body["peer_status"],
+            json!("unreachable"),
+            "{summary_body}"
+        );
+        assert!(
+            summary_body["peer_offline_ms"].as_u64().unwrap_or(0) >= 600_000,
+            "{summary_body}"
+        );
+        assert!(
+            summary_body["waiting_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mini is unreachable"),
+            "{summary_body}"
+        );
+
+        // 2. Now `mini` comes back online at a reachable address while `coding` STILL has
+        //    `presence.down("srv-mini")` and stale `last_seen_ms`: on-demand `exec.run`
+        //    and `fleet.describe` probe immediately and succeed on the very first call!
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+        let live_url = serve(peer_router(mini.clone())).await;
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &live_url, Some(ten_min_ago)))
+            .await;
+        coding.peers.presence.down("srv-mini");
+        assert!(coding.peers.presence.is_down("srv-mini"));
+
+        // `fleet.describe("mini")` recovers the offline peer on the first call.
+        let described = coding
+            .fleet
+            .describe(&coding, Some("mini"))
+            .await
+            .expect("on-demand probe must recover reachable peer before failing");
+        assert_eq!(described["label"], json!("mini"));
+        assert!(!coding.peers.presence.is_down("srv-mini"));
+
+        // Mark `mini` down again and verify `exec.run(machine: "mini")` also wakes it on demand.
+        coding.peers.presence.down("srv-mini");
+        let ran = run_as(&coding, "mini", "echo recovered", 5)
+            .await
+            .expect("exec.run must trigger on-demand probe and succeed");
+        assert_eq!(ran["machine"], json!("mini"));
+        assert!(!coding.peers.presence.is_down("srv-mini"));
+
+        // Verify `refresh_later` (used by `fleet.list`) does not stay stuck offline forever
+        // when `presence.down` is set without a recent probe timestamp.
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &live_url, Some(ten_min_ago)))
+            .await;
+        coding.peers.presence.down("srv-mini");
+        let stored_mini = coding.peers.get("srv-mini").await.unwrap();
+        // Reset `pinged_at` by using a fresh PeerService or calling `refresh_later` after unlink/re-store.
+        let fresh_coding = named(output_state(&herdr), "srv-coding-2", "coding-2");
+        fresh_coding.peers.store_for_test(stored_mini.clone()).await;
+        fresh_coding.peers.presence.down("srv-mini");
+        assert_eq!(
+            fresh_coding.peers.reachability(&stored_mini, now_ms()),
+            Some(false)
+        );
+        fresh_coding.peers.refresh_later(&fresh_coding, stored_mini);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fresh_coding.peers.presence.is_down("srv-mini") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "refresh_later must re-probe a peer marked down instead of leaving it stuck offline"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     fn ids(view: &Value) -> (TaskId, TaskId) {

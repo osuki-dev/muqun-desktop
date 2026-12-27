@@ -26,8 +26,12 @@ use crate::platform::server::{
 use crate::tasks::domain::TaskState;
 use crate::{now_unix_ms, transport};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAIM_AAD: &[u8] = b"POST /api/pair/claim";
 
 /// Why a call to a peer did not answer what was asked.
@@ -126,13 +130,17 @@ const MAX_CODE_LEN: usize = 64;
 
 /// A gateway never redirects, and the sealed envelope header would follow
 /// a redirect anywhere, so none is followed.
-fn http() -> reqwest::Client {
+fn http_with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("a plain reqwest client builds")
+}
+
+fn http() -> reqwest::Client {
+    http_with_timeouts(CONNECT_TIMEOUT, REQUEST_TIMEOUT)
 }
 
 /// A 2xx whose answer could not be read: the request was taken, so what it
@@ -362,6 +370,20 @@ pub(crate) struct PeerClient {
 
 impl PeerClient {
     pub(crate) fn for_peer(peer: &Peer) -> anyhow::Result<Self> {
+        Self::for_peer_with_timeouts(peer, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+    }
+
+    /// Short-bounded client for health probes and on-demand reconnect checks so
+    /// a wedged or half-open link fails fast instead of blocking callers.
+    pub(crate) fn for_peer_probe(peer: &Peer) -> anyhow::Result<Self> {
+        Self::for_peer_with_timeouts(peer, PROBE_CONNECT_TIMEOUT, PROBE_REQUEST_TIMEOUT)
+    }
+
+    pub(crate) fn for_peer_with_timeouts(
+        peer: &Peer,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             (1..=2).contains(&peer.transport_min_version),
             "unsupported peer transport version"
@@ -371,7 +393,7 @@ impl PeerClient {
             "pinned peer transport requires a key"
         );
         Ok(Self {
-            http: http(),
+            http: http_with_timeouts(connect_timeout, request_timeout),
             base: peer.url.trim_end_matches('/').to_owned(),
             token: peer.token.clone(),
             device_id: peer.device_id.clone(),
@@ -811,7 +833,7 @@ impl PeerClient {
     /// What changed before it is the feed's first item, a `Resync`.
     pub(crate) async fn subscribe_tasks(&self) -> Result<TaskFeed, PeerError> {
         tokio::time::timeout(
-            REQUEST_TIMEOUT,
+            WS_OPEN_TIMEOUT,
             self.open_task_socket(r#"{"t":"subscribe_tasks"}"#),
         )
         .await
@@ -819,7 +841,7 @@ impl PeerClient {
     }
 
     pub(crate) async fn subscribe_home(&self, request: &str) -> Result<TaskFeed, PeerError> {
-        tokio::time::timeout(REQUEST_TIMEOUT, self.open_task_socket(request))
+        tokio::time::timeout(WS_OPEN_TIMEOUT, self.open_task_socket(request))
             .await
             .unwrap_or_else(|_| Err(PeerError::Unreachable("socket timed out".into())))
     }
@@ -953,9 +975,13 @@ impl PeerClient {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_ANSWER_BYTES))
             .max_frame_size(Some(MAX_ANSWER_BYTES));
-        let (socket, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), true)
-            .await
-            .map_err(upgrade_refused)?;
+        let (socket, _) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(request, Some(config), true),
+        )
+        .await
+        .map_err(|_| PeerError::Unreachable("socket connect timed out".into()))?
+        .map_err(upgrade_refused)?;
         let mut feed = TaskFeed {
             socket,
             codec: None,
@@ -1122,10 +1148,11 @@ pub(crate) enum FeedItem {
 
 const WS_PATH: &str = "/api/ws";
 const WS_AAD: &str = "GET /api/ws";
-/// Quiet this long, the feed pings; quiet as long again, it is over. A live
-/// gateway pings its sockets every 25 s and answers a ping at once, so only
-/// a half-open connection trips it.
+/// Quiet this long, the feed pings; quiet [`PONG_TIMEOUT`] longer, it is over.
+/// A live gateway pings its sockets every 25 s and answers a ping at once, so
+/// only a half-open connection trips it.
 const PING_AFTER: Duration = Duration::from_secs(25);
+const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -1202,7 +1229,7 @@ impl TaskFeed {
     async fn next_frame(&mut self) -> Option<Value> {
         loop {
             let quiet_for = if self.pinged {
-                2 * PING_AFTER
+                PING_AFTER + PONG_TIMEOUT
             } else {
                 PING_AFTER
             };
@@ -1236,10 +1263,13 @@ impl TaskFeed {
                 .map_err(|_| PeerError::Unreachable("seal".into()))?,
             None => plaintext.to_owned(),
         };
-        self.socket
-            .send(Message::Text(wire.into()))
-            .await
-            .map_err(|_| PeerError::Unreachable("socket closed".into()))?;
+        tokio::time::timeout(
+            WS_SEND_TIMEOUT,
+            self.socket.send(Message::Text(wire.into())),
+        )
+        .await
+        .map_err(|_| PeerError::Unreachable("socket send timed out".into()))?
+        .map_err(|_| PeerError::Unreachable("socket closed".into()))?;
         // Counted once sent: a send the caller cancelled leaves no gap in
         // the sequence B checks.
         if let Some(codec) = &mut self.codec {
@@ -2177,5 +2207,63 @@ mod tests {
             1
         );
         assert!(!state.peers.reachable(&checked, now_ms()));
+    }
+
+    #[tokio::test]
+    async fn half_open_blackholed_peer_socket_times_out_promptly_and_marks_peer_down() {
+        // Bind a TCP listener that accepts connections and holds them silently open,
+        // simulating a half-open/blackholed Tailscale path.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                sockets.push(stream);
+            }
+        });
+
+        let peer = Peer {
+            peer_id: "peer-blackhole".into(),
+            server_id: "srv-blackhole".into(),
+            name: "blackhole".into(),
+            url: format!("http://{addr}"),
+            token: "peer-token".into(),
+            device_id: "coding-1".into(),
+            transport_key: None,
+            transport_min_version: 1,
+            added_ms: 0,
+            last_seen_ms: Some(now_ms()),
+            capabilities: vec!["fleet".into()],
+            manifest: None,
+            unauthorized: false,
+        };
+
+        let started = std::time::Instant::now();
+        let client = PeerClient::for_peer_with_timeouts(
+            &peer,
+            Duration::from_millis(200),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let err = client
+            .ping()
+            .await
+            .expect_err("silent peer must time out instead of hanging");
+        assert!(
+            matches!(err, PeerError::NoAnswer(_) | PeerError::Unreachable(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded probe must time out promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            PROBE_CONNECT_TIMEOUT <= Duration::from_secs(5)
+                && PROBE_REQUEST_TIMEOUT <= Duration::from_secs(5)
+                && WS_SEND_TIMEOUT <= Duration::from_secs(10),
+            "production probe and WS send timeouts must stay strictly bounded"
+        );
+        hold.abort();
     }
 }

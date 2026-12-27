@@ -875,6 +875,27 @@ pub(crate) async fn run_overview_json(
             if let Some(reachable) = view.peer_reachable {
                 entry["peer_reachable"] = json!(reachable);
             }
+            if let Some(last_seen) = view.peer_last_seen_ms {
+                entry["peer_last_seen_ms"] = json!(last_seen);
+            }
+            let (peer_status, offline_ms, waiting_reason) =
+                crate::fleet::mirror::peer_reachability_note(
+                    peer_name,
+                    view.peer_reachable,
+                    view.peer_last_seen_ms,
+                    now,
+                );
+            if let Some(status) = peer_status {
+                entry["peer_status"] = json!(status);
+            }
+            if let Some(ms) = offline_ms {
+                entry["peer_offline_ms"] = json!(ms);
+            }
+            if !view.state.is_terminal() {
+                if let Some(reason) = waiting_reason {
+                    entry["waiting_reason"] = json!(reason);
+                }
+            }
         }
         if let Some(ref summary) = view.summary {
             entry["summary"] = json!(compact_overview_preview(summary, 2, 220));
@@ -966,6 +987,32 @@ pub(crate) async fn run_overview_json(
         })
         .collect();
 
+    let lead_asid = match run
+        .state
+        .coder_asid
+        .clone()
+        .or_else(|| run.request.asid.clone())
+    {
+        Some(asid) if !asid.trim().is_empty() => Some(asid),
+        _ => match lead_id.as_deref() {
+            Some(lid) => state
+                .tasks
+                .task(&TaskId(lid.to_owned()))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|task| match task.binding {
+                    crate::tasks::domain::TaskBinding::AgentSession { asid, .. } => Some(asid),
+                    _ => None,
+                }),
+            None => None,
+        },
+    };
+    let (prior_run_tasks, prior_active_c, prior_unread_c) = match lead_asid.as_deref() {
+        Some(asid) => prior_session_tasks_json(state, asid, Some(run_id), now).await,
+        None => (Vec::new(), 0, 0),
+    };
+
     let goal_total = run.request.goal.chars().count();
     let goal_preview = if goal_total > 240 {
         let head: String = run.request.goal.chars().take(240).collect();
@@ -974,7 +1021,7 @@ pub(crate) async fn run_overview_json(
         run.request.goal.clone()
     };
 
-    Ok(json!({
+    let mut out = json!({
         "run_id": run_id,
         "phase": run.state.mao_phase,
         "lead_task_id": lead_id,
@@ -987,6 +1034,8 @@ pub(crate) async fn run_overview_json(
             "waiting_subtasks": waiting_c,
             "idle_unconfirmed_subtasks": idle_c,
             "all_rows": subtasks.len(),
+            "prior_run_active_subtasks": prior_active_c,
+            "prior_run_unread_subtasks": prior_unread_c,
             "input_tokens": total_in,
             "output_tokens": total_out,
             "cost_usd": total_cost,
@@ -1025,7 +1074,123 @@ pub(crate) async fn run_overview_json(
         },
         "named_bots": named_bots,
         "note": "Workspace git diff is omitted here to keep context compact; pass what: \"run_changes\" if you need the full workspace handover summary.",
-    }))
+    });
+    if !prior_run_tasks.is_empty() {
+        out["prior_run_tasks"] = json!(prior_run_tasks);
+    }
+    Ok(out)
+}
+
+/// Active, unread, or recent delegated tasks initiated by `lead_asid` outside
+/// `exclude_run_id`, so a Lead whose session started a new run or turn still
+/// sees sub-tasks from earlier turns in `tasks.read(what: "run")`.
+pub(crate) async fn prior_session_tasks_json(
+    state: &AppState,
+    lead_asid: &str,
+    exclude_run_id: Option<&str>,
+    now: u64,
+) -> (Vec<serde_json::Value>, usize, usize) {
+    use serde_json::json;
+    const LOOKBACK_MS: u64 = 24 * 60 * 60 * 1000;
+    let since_ms = now.saturating_sub(LOOKBACK_MS);
+    let rows = state
+        .tasks
+        .tasks_delegated_by_session(lead_asid, since_ms, 25)
+        .await
+        .unwrap_or_default();
+    let mut entries = Vec::new();
+    let mut active_count = 0usize;
+    let mut unread_count = 0usize;
+    for (view, task_run_id, unread) in rows {
+        if exclude_run_id.is_some() && task_run_id.as_deref() == exclude_run_id {
+            continue;
+        }
+        let open = crate::tasks::service::OPEN_STATES.contains(&view.state);
+        if !open && !unread {
+            let closed_as_superseded = state
+                .tasks
+                .events_of(&TaskId(view.task_id.clone()))
+                .await
+                .ok()
+                .and_then(|evs| evs.last().map(|e| e.source == "superseded"))
+                .unwrap_or(false);
+            if closed_as_superseded {
+                continue;
+            }
+        }
+        if open {
+            active_count += 1;
+        }
+        if unread {
+            unread_count += 1;
+        }
+        let start_ms = view.reopened_ms.unwrap_or(view.created_ms);
+        let end_ms = if open { now } else { view.updated_ms };
+        let mut entry = json!({
+            "task_id": view.task_id,
+            "title": view.title,
+            "state": view.state,
+            "unread": unread,
+            "has_report": state.tasks.has_report(&TaskId(view.task_id.clone())).await,
+            "elapsed_ms": end_ms.saturating_sub(start_ms),
+        });
+        if let Some(prior_run_id) = task_run_id {
+            entry["prior_run_id"] = json!(prior_run_id);
+        }
+        match &view.binding {
+            crate::tasks::domain::TaskBinding::AgentSession { agent_id, asid } => {
+                entry["agent_id"] = json!(agent_id);
+                entry["asid"] = json!(asid);
+            }
+            crate::tasks::domain::TaskBinding::Peer {
+                peer_name,
+                agent_id,
+                ..
+            } => {
+                entry["machine"] = json!(peer_name);
+                if let Some(a) = agent_id {
+                    entry["agent_id"] = json!(a);
+                }
+                if let Some(reachable) = view.peer_reachable {
+                    entry["peer_reachable"] = json!(reachable);
+                }
+                if let Some(last_seen) = view.peer_last_seen_ms {
+                    entry["peer_last_seen_ms"] = json!(last_seen);
+                }
+                let (peer_status, offline_ms, waiting_reason) =
+                    crate::fleet::mirror::peer_reachability_note(
+                        peer_name,
+                        view.peer_reachable,
+                        view.peer_last_seen_ms,
+                        now,
+                    );
+                if let Some(status) = peer_status {
+                    entry["peer_status"] = json!(status);
+                }
+                if let Some(ms) = offline_ms {
+                    entry["peer_offline_ms"] = json!(ms);
+                }
+                if !view.state.is_terminal() {
+                    if let Some(reason) = waiting_reason {
+                        entry["waiting_reason"] = json!(reason);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(ref m) = view.model {
+            entry["model"] = json!(m);
+        }
+        if let Some(ref summary) = view.summary {
+            entry["summary"] = json!(compact_overview_preview(summary, 2, 220));
+        }
+        if let Some(ref progress) = view.progress {
+            entry["progress"] = json!(compact_overview_preview(progress, 1, 160));
+            entry["progress_updated_ms"] = json!(view.progress_updated_ms);
+        }
+        entries.push(entry);
+    }
+    (entries, active_count, unread_count)
 }
 
 /// Allow `reuse_task_id` to continue an already-admitted warm Bot session of

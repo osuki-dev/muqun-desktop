@@ -398,29 +398,27 @@ pub(crate) async fn batch_message(
     )
 }
 
-/// Why a child's parent task will never take its result: it ended (the
-/// owner cancelled it, say) -- telling it would start a turn nobody wants.
-/// The Lead of a run under way that nobody stopped has not: its run waits
-/// for it to hear its Bots, and its attempt is kept open for that. A Lead
-/// whose run has finished takes no more of that run's results, even while
-/// its task stays open.
+/// Why a child's parent task will never take its result: the parent task (or
+/// its orchestration run) was explicitly cancelled, or its run already ended
+/// and `close_run` synthetically cancelled the lingering child. A Lead whose
+/// earlier turn finished (`Done`) or was superseded by a newer turn/run in the
+/// same session still receives untold results from its delegated sub-tasks.
 async fn parent_ended(state: &AppState, child: &Task) -> Option<&'static str> {
     let parent = child.parent.as_ref()?;
     let parent = state.tasks.task(parent).await.ok()??;
     match crate::orchestration::run_led_by(state, &parent.id).await {
-        Some((run, true)) => {
+        Some((run, true, cancelled)) => {
             let childs = state.tasks.run_of(&child.id).await.ok().flatten();
-            if childs.as_deref() == Some(run.as_str()) {
+            if childs.as_deref() == Some(run.as_str())
+                && (cancelled || child.state == TaskState::Cancelled)
+            {
                 return Some("the run has ended");
             }
         }
-        Some((_, false)) if parent.state != TaskState::Cancelled => return None,
+        Some((_, false, _)) if parent.state != TaskState::Cancelled => return None,
         _ => {}
     }
-    parent
-        .state
-        .is_terminal()
-        .then_some("the parent task has ended")
+    (parent.state == TaskState::Cancelled).then_some("the parent task has ended")
 }
 
 /// Whether a target can be told now.
@@ -1915,5 +1913,114 @@ mod tests {
             assert_eq!(sym_mod, vec!["committed.ts", sym_dirty.as_str()]);
             assert_eq!(sym_rev, vec![sym_reverted.as_str()]);
         }
+    }
+
+    #[tokio::test]
+    async fn prior_run_bot_completion_notice_still_reaches_lead_after_new_turn_and_run_end() {
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("ses_lead", 1)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let lead_parent = app
+            .tasks
+            .insert_for_test(&Task {
+                binding: TaskBinding::AgentSession {
+                    agent_id: "opencode".into(),
+                    asid: "ses_lead".into(),
+                },
+                ..child(TaskState::Working, None)
+            })
+            .await;
+        // File lead_parent under a finished run (`Approved`) whose attempt already ended
+        // while the Lead task itself stays open (the exact `close_run` state), AND
+        // verify a superseded Lead parent (`Done`) never drops a child Bot's result.
+        let lead_id = lead_parent.0.clone();
+        app.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, task_id, state_json) \
+                     VALUES('o_prev_done', 'd1', 'ref-1', \
+                            '{\"client_ref\":\"ref-1\",\"goal\":\"build\",\"cwd\":\"/tmp\",\"coordinator\":\"opencode\",\"asid\":\"ses_lead\"}', \
+                            10, ?1, '{\"mao_phase\":\"approved\",\"coder_asid\":\"ses_lead\"}')",
+                    [&lead_id],
+                )?;
+                c.execute(
+                    "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, end_reason) \
+                     VALUES(?1, 1, 'opencode', 'ses_lead', 10, 20, 'ended')",
+                    [&lead_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        app.tasks
+            .assign_run(&lead_parent, "o_prev_done")
+            .await
+            .unwrap();
+
+        let bot = app
+            .tasks
+            .insert_for_test(&Task {
+                parent: Some(lead_parent.clone()),
+                ..child(TaskState::Done, Some("Committed osuki-merchant fix"))
+            })
+            .await;
+        app.tasks.assign_run(&bot, "o_prev_done").await.unwrap();
+        let target = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_lead".into(),
+        };
+        app.tasks.notify(&bot, &target).await;
+
+        // `holds_notices` must NOT deadlock a finished run's Lead session.
+        assert!(
+            !app.tasks.holds_notices("ses_lead").await,
+            "finished run must not permanently hold notices for its Lead session"
+        );
+
+        // User sends a follow-up message ("status?") into `ses_lead`, making it temporarily Busy and stamping `person_prompted`.
+        app.tasks.detach_idle_callback_tasks(&app, "ses_lead").await;
+        let _ = app.tasks.person_prompted("ses_lead");
+        app.tasks
+            .follow(
+                &app,
+                &AgentDomainEvent::StatusChanged {
+                    asid: AgentSessionId("ses_lead".into()),
+                    status: AgentSessionStatus::Busy,
+                    error: None,
+                    seq: 1,
+                },
+            )
+            .await;
+
+        // While `ses_lead` is Busy answering the user, the Bot notice is queued, NOT dropped.
+        assert_eq!(deliver(&app).await, 0);
+        assert_eq!(
+            app.tasks.pending_notices(0, 10).await.unwrap().len(),
+            1,
+            "pending notice must stay queued while Lead is busy"
+        );
+
+        // Even if a new turn/run supersedes `lead_parent` to Done, `bot`'s notice still delivers
+        // once `ses_lead` becomes Idle.
+        let lead_now = app.tasks.task(&lead_parent).await.unwrap().unwrap();
+        assert!(app.tasks.supersede_task(&lead_now).await);
+        app.tasks
+            .follow(
+                &app,
+                &AgentDomainEvent::StatusChanged {
+                    asid: AgentSessionId("ses_lead".into()),
+                    status: AgentSessionStatus::Idle,
+                    error: None,
+                    seq: 2,
+                },
+            )
+            .await;
+
+        assert_eq!(deliver(&app).await, 1);
+        let sent = prompts.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("Committed osuki-merchant fix"), "{sent:?}");
     }
 }

@@ -2806,8 +2806,19 @@ impl TaskService {
         id: &TaskId,
         timeout: Duration,
     ) -> Result<Waited, TaskError> {
-        let deadline = Instant::now() + timeout.clamp(MIN_WAIT, MAX_WAIT);
         let task = self.owned(by, id).await?;
+        self.wait_authorized(state, by, task, timeout).await
+    }
+
+    /// Wait on a task whose caller authorization has already been verified.
+    pub(crate) async fn wait_authorized(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        task: Task,
+        timeout: Duration,
+    ) -> Result<Waited, TaskError> {
+        let deadline = Instant::now() + timeout.clamp(MIN_WAIT, MAX_WAIT);
         let view = match &task.binding {
             _ if task.state.is_terminal()
                 && !(task.kind == TaskKind::Command
@@ -3164,7 +3175,25 @@ impl TaskService {
                     }
                 }
             }
-            let mut view = json!(self.present(&task).await);
+            let presented = self.present(&task).await;
+            let peer_diag = match &task.binding {
+                TaskBinding::Peer { peer_name, .. } => Some((
+                    peer_name.clone(),
+                    presented.peer_reachable,
+                    presented.peer_last_seen_ms,
+                )),
+                _ => None,
+            };
+            let mut view = json!(presented);
+            if let Some((_, reachable, _)) = &peer_diag {
+                if let Some(status) = match reachable {
+                    Some(true) => Some("reachable"),
+                    Some(false) => Some("unreachable"),
+                    None => None,
+                } {
+                    view["peer_status"] = json!(status);
+                }
+            }
             if let Some(usage) = session_usage_json(state, &task.binding).await {
                 view["usage"] = usage;
             }
@@ -3244,6 +3273,22 @@ impl TaskService {
                 task.updated_ms
             };
             view["elapsed_ms"] = json!(end_ms.saturating_sub(start_ms));
+            if let Some((peer_name, reachable, last_seen)) = peer_diag {
+                let (_, offline_ms, waiting_reason) = crate::fleet::mirror::peer_reachability_note(
+                    &peer_name,
+                    reachable,
+                    last_seen,
+                    now_ms(),
+                );
+                if let Some(ms) = offline_ms {
+                    view["peer_offline_ms"] = json!(ms);
+                }
+                if !task.state.is_terminal() {
+                    if let Some(reason) = waiting_reason {
+                        view["waiting_reason"] = json!(reason);
+                    }
+                }
+            }
             view["cursor"] = json!(revision);
             return Ok(view);
         }
@@ -3338,6 +3383,25 @@ impl TaskService {
         id: &TaskId,
     ) -> Result<(TaskView, Result<(), String>), TaskError> {
         let task = self.owned(by, id).await?;
+        self.cancel_authorized_stopping(state, by, task).await
+    }
+
+    /// Cancel a task whose caller authorization has already been verified.
+    pub(crate) async fn cancel_authorized(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        task: Task,
+    ) -> Result<TaskView, TaskError> {
+        Ok(self.cancel_authorized_stopping(state, by, task).await?.0)
+    }
+
+    async fn cancel_authorized_stopping(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        task: Task,
+    ) -> Result<(TaskView, Result<(), String>), TaskError> {
         if task.kind == TaskKind::Command {
             if let Some(ref name) = task.label {
                 self.disable_resident_command(&task.created_by, name).await;
