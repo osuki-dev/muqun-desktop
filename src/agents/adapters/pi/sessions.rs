@@ -25,6 +25,7 @@ use crate::agents::ports::AgentError;
 const TITLE_CHARS: usize = 80;
 const UNTITLED: &str = "New session";
 pub(super) const MAX_SESSION_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MOVE_SESSION_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_SESSION_FILES: usize = 4096;
 const MAX_SESSION_DIRS: usize = 1024;
@@ -278,20 +279,27 @@ impl SessionStore {
         let input = open_regular(&file.path)
             .await
             .map_err(|e| not_found_or_io(e, &file.id))?;
-        let mut bytes = Vec::new();
-        input
-            .take((MAX_SESSION_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(io_err)?;
-        if bytes.len() > MAX_SESSION_BYTES {
+        let file_len = input.metadata().await.map_err(io_err)?.len();
+        if file_len > MAX_MOVE_SESSION_BYTES {
             return Err(AgentError::Protocol("pi session exceeds byte limit".into()));
         }
-        let newline = bytes
-            .iter()
-            .position(|b| *b == b'\n')
-            .unwrap_or(bytes.len());
-        let mut header: Value = serde_json::from_slice(&bytes[..newline])
+        let mut reader = BufReader::new(input);
+        let mut first = Vec::new();
+        (&mut reader)
+            .take((MAX_HEADER_BYTES + 1) as u64)
+            .read_until(b'\n', &mut first)
+            .await
+            .map_err(io_err)?;
+        if first.len() > MAX_HEADER_BYTES {
+            return Err(AgentError::Protocol("invalid pi session header".into()));
+        }
+        let has_newline = first.ends_with(b"\n");
+        let header_slice = if has_newline {
+            &first[..first.len() - 1]
+        } else {
+            &first[..]
+        };
+        let mut header: Value = serde_json::from_slice(header_slice)
             .map_err(|_| AgentError::Protocol("invalid pi session header".into()))?;
         if header.get("type").and_then(Value::as_str) != Some("session")
             || header.get("id").and_then(Value::as_str) != Some(file.id.as_str())
@@ -299,11 +307,10 @@ impl SessionStore {
             return Err(AgentError::Protocol("pi session header mismatch".into()));
         }
         header["cwd"] = Value::String(new_cwd.to_string());
-        let mut out =
+        let mut header_bytes =
             serde_json::to_vec(&header).map_err(|error| AgentError::Protocol(error.to_string()))?;
-        if newline < bytes.len() {
-            out.push(b'\n');
-            out.extend_from_slice(&bytes[newline + 1..]);
+        if has_newline {
+            header_bytes.push(b'\n');
         }
         let name = file
             .path
@@ -334,7 +341,17 @@ impl SessionStore {
                 .open(&temp)
                 .await
                 .map_err(io_err)?;
-            out_file.write_all(&out).await.map_err(io_err)?;
+            out_file.write_all(&header_bytes).await.map_err(io_err)?;
+            if has_newline {
+                let remaining_limit = MAX_MOVE_SESSION_BYTES.saturating_sub(first.len() as u64);
+                let mut tail = (&mut reader).take(remaining_limit + 1);
+                let copied = tokio::io::copy(&mut tail, &mut out_file)
+                    .await
+                    .map_err(io_err)?;
+                if copied > remaining_limit {
+                    return Err(AgentError::Protocol("pi session exceeds byte limit".into()));
+                }
+            }
             out_file.sync_all().await.map_err(io_err)?;
             #[cfg(unix)]
             {
@@ -1072,6 +1089,51 @@ mod tests {
         assert_eq!(info.tokens.unwrap().input, count as u64);
         assert_eq!(info.title, "Long conversation");
         assert_eq!(info.model.unwrap().model_id, "selected");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn move_file_streams_large_image_sessions_without_loading_whole_file() {
+        let root = std::env::temp_dir().join(format!("muqun-pi-move-{}", uuid::Uuid::new_v4()));
+        let old_cwd = root.join("old-workspace");
+        let new_cwd = root.join("new-workspace");
+        std::fs::create_dir_all(&old_cwd).unwrap();
+        std::fs::create_dir_all(&new_cwd).unwrap();
+        let bucket = root.join(SessionStore::dir_for_cwd(old_cwd.to_str().unwrap()));
+        let mut entries = vec![
+            header("heavy", old_cwd.to_str().unwrap()),
+            user("u1", None, "scanned homework"),
+        ];
+        for n in 0..6 {
+            entries.push(json!({
+                "type": "message",
+                "id": format!("img-{n}"),
+                "parentId": if n == 0 { "u1".to_string() } else { format!("img-{}", n - 1) },
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "image", "mimeType": "image/jpeg", "data": "A".repeat(3 * 1024 * 1024)}]
+                }
+            }));
+        }
+        let orig_path = write(&bucket, "2026-10-14T06-51-18-225Z_heavy.jsonl", &entries);
+        let orig_len = std::fs::metadata(&orig_path).unwrap().len();
+        assert!(orig_len > MAX_SESSION_BYTES as u64);
+
+        let store = SessionStore::new(root.clone());
+        let file = store.find("heavy").await.unwrap();
+        let moved = store
+            .move_file(&file, new_cwd.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(moved.cwd, new_cwd.to_str().unwrap());
+        assert!(!orig_path.exists());
+        assert!(moved.path.exists());
+        let info = store
+            .read_summary(&moved, AgentSessionStatus::Idle)
+            .await
+            .unwrap();
+        assert_eq!(info.title, "scanned homework");
+        assert!(info.error.is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -25,10 +25,23 @@ use tokio::sync::{broadcast, oneshot, watch, Notify, OwnedSemaphorePermit, Semap
 
 use crate::agents::ports::agent::AgentError;
 
-/// A record this long is not a protocol message we can use: holding it would
-/// let one runaway tool output pin unbounded memory, and resynchronising
-/// mid-stream is guesswork, so the child is treated as broken.
+/// Maximum retained size of one stdout protocol record after streaming
+/// compaction. Holding a non-compactable record past this limit would let a
+/// runaway child pin unbounded memory, so the child is treated as broken.
 pub(super) const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// Stdin commands (such as multi-page image prompts) may exceed the compacted
+/// stdout event ceiling, up to this hard framing limit.
+pub(super) const MAX_STDIN_BYTES: usize = 33 * 1024 * 1024;
+/// Ceiling on raw wire bytes consumed for a single oversized stdout JSONL line
+/// while streaming string compaction is active. Prevents a runaway stream
+/// without a newline from spinning the reader forever.
+pub(super) const MAX_WIRE_RECORD_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum string length preserved verbatim when compacting an oversized live
+/// stdout record (keeps long Markdown replies intact alongside elided images).
+const LIVE_STRING_LIMIT: usize = 256 * 1024;
+/// Threshold for `"data"` string values (such as base64 image payloads) when
+/// compacting an oversized live stdout record.
+const LIVE_DATA_STRING_LIMIT: usize = 8 * 1024;
 /// A blocked pipe must not hold shutdown or an approval response forever.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pi answers every command once it is handled (a `prompt` is answered on
@@ -676,7 +689,7 @@ impl PiChild {
         let mut line = serde_json::to_vec(record)
             .map_err(|_| AgentError::InvalidRequest("invalid pi record".into()))?;
         line.push(b'\n');
-        if line.len() > MAX_LINE_BYTES {
+        if line.len() > MAX_STDIN_BYTES {
             return Err(AgentError::InvalidRequest(
                 "pi command exceeds record limit".into(),
             ));
@@ -804,15 +817,19 @@ pub(super) enum Line {
     Eof,
 }
 
-/// Read up to the next LF into `line` (LF excluded). Stops with `TooLong`
-/// as soon as the line passes `max`, without buffering the rest; an
-/// unterminated tail at EOF still counts as a record.
-pub(super) async fn read_line<R: AsyncBufRead + Unpin>(
+/// Read up to the next LF into `line` (LF excluded). Fast-path buffers raw
+/// bytes up to `max_line`; if a single JSONL record exceeds `max_line` (for
+/// example `agent_end` or `tool_execution_end` echoing multi-page base64
+/// images), seamlessly switches to streaming JSON string compaction bounded by
+/// `max_line` compacted output and `max_wire` raw wire bytes.
+pub(super) async fn read_stdout_record<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut Vec<u8>,
-    max: usize,
+    max_line: usize,
+    max_wire: usize,
 ) -> std::io::Result<Line> {
     line.clear();
+    let mut raw_bytes: usize = 0;
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -826,12 +843,73 @@ pub(super) async fn read_line<R: AsyncBufRead + Unpin>(
             Some(at) => (&available[..at], at + 1, true),
             None => (available, available.len(), false),
         };
-        if line.len() + chunk.len() > max {
-            return Ok(Line::TooLong);
+        if line.len() + chunk.len() > max_line {
+            return compact_oversized_line(reader, line, raw_bytes, max_line, max_wire).await;
         }
         line.extend_from_slice(chunk);
+        raw_bytes = raw_bytes.saturating_add(chunk.len());
         reader.consume(used);
         if done {
+            return Ok(Line::Record);
+        }
+    }
+}
+
+async fn compact_oversized_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    mut raw_bytes: usize,
+    max_line: usize,
+    max_wire: usize,
+) -> std::io::Result<Line> {
+    if raw_bytes > max_wire {
+        return Ok(Line::TooLong);
+    }
+    // Release the fast-path prefix buffer once fed through the compactor so a
+    // single oversized record does not leave an 8 MiB allocation pinned.
+    let prefix = std::mem::take(line);
+    let mut compactor =
+        super::records::StringCompactor::new(LIVE_STRING_LIMIT, Some(LIVE_DATA_STRING_LIMIT));
+    if !compactor.push(&prefix, line, Some(max_line)) {
+        return Ok(Line::TooLong);
+    }
+    drop(prefix);
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !compactor.finish(line, Some(max_line)) {
+                return Ok(Line::TooLong);
+            }
+            tracing::debug!(
+                raw_bytes,
+                compacted_bytes = line.len(),
+                "compacted oversized pi stdout record"
+            );
+            return Ok(Line::Record);
+        }
+        let (chunk, used, done) = match available.iter().position(|b| *b == b'\n') {
+            Some(at) => (&available[..at], at + 1, true),
+            None => (available, available.len(), false),
+        };
+        raw_bytes = raw_bytes.saturating_add(chunk.len());
+        if raw_bytes > max_wire {
+            return Ok(Line::TooLong);
+        }
+        let ok = compactor.push(chunk, line, Some(max_line));
+        reader.consume(used);
+        if !ok {
+            return Ok(Line::TooLong);
+        }
+        if done {
+            if !compactor.finish(line, Some(max_line)) {
+                return Ok(Line::TooLong);
+            }
+            tracing::debug!(
+                raw_bytes,
+                compacted_bytes = line.len(),
+                "compacted oversized pi stdout record"
+            );
             return Ok(Line::Record);
         }
     }
@@ -848,13 +926,21 @@ async fn read_stdout<R: AsyncBufRead + Unpin>(
 ) {
     let mut line = Vec::new();
     loop {
-        match read_line(&mut reader, &mut line, MAX_LINE_BYTES).await {
+        match read_stdout_record(
+            &mut reader,
+            &mut line,
+            MAX_LINE_BYTES,
+            MAX_WIRE_RECORD_BYTES,
+        )
+        .await
+        {
             Ok(Line::Record) => {}
             Ok(Line::Eof) => break,
             Ok(Line::TooLong) => {
                 tracing::warn!(
                     ?pid,
                     limit_bytes = MAX_LINE_BYTES,
+                    wire_limit_bytes = MAX_WIRE_RECORD_BYTES,
                     "pi stdout record too long; killing"
                 );
                 alive.store(false, Ordering::SeqCst);
@@ -995,24 +1081,72 @@ async fn read_stdout<R: AsyncBufRead + Unpin>(
     shared.fail_all(AgentError::NotAvailable("pi exited".into()));
 }
 
-pub(super) fn omit_user_image_echo(record: &mut Value) -> bool {
-    let message_path = match record.get("type").and_then(Value::as_str) {
-        Some("message_start" | "message_end") => "/message",
-        Some("entry_appended") => "/entry/message",
-        _ => return false,
-    };
-    let Some(message) = record.pointer_mut(message_path) else {
-        return false;
-    };
-    if message.get("role").and_then(Value::as_str) != Some("user") {
-        return false;
-    }
-    let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+fn strip_image_blocks(content: Option<&mut Value>) -> bool {
+    let Some(blocks) = content.and_then(Value::as_array_mut) else {
         return false;
     };
     let before = blocks.len();
     blocks.retain(|block| block.get("type").and_then(Value::as_str) != Some("image"));
     blocks.len() != before
+}
+
+fn strip_message_images(message: &mut Value, allowed_roles: Option<&[&str]>) -> bool {
+    if let Some(roles) = allowed_roles {
+        let role = message.get("role").and_then(Value::as_str);
+        if !role.is_some_and(|r| roles.contains(&r)) {
+            return false;
+        }
+    }
+    strip_image_blocks(message.get_mut("content"))
+}
+
+pub(super) fn omit_user_image_echo(record: &mut Value) -> bool {
+    match record.get("type").and_then(Value::as_str) {
+        Some("message_start" | "message_end") => record
+            .pointer_mut("/message")
+            .is_some_and(|message| strip_message_images(message, Some(&["user", "toolResult"]))),
+        Some("entry_appended") => record
+            .pointer_mut("/entry/message")
+            .is_some_and(|message| strip_message_images(message, Some(&["user", "toolResult"]))),
+        Some("agent_end") => {
+            let mut stripped = false;
+            if let Some(messages) = record.get_mut("messages").and_then(Value::as_array_mut) {
+                for message in messages {
+                    if strip_message_images(message, None) {
+                        stripped = true;
+                    }
+                }
+            }
+            stripped
+        }
+        Some("turn_end") => {
+            let mut stripped = false;
+            if let Some(message) = record.get_mut("message") {
+                if strip_message_images(message, None) {
+                    stripped = true;
+                }
+            }
+            if let Some(results) = record.get_mut("toolResults").and_then(Value::as_array_mut) {
+                for result in results {
+                    if strip_message_images(result, None) {
+                        stripped = true;
+                    }
+                }
+            }
+            stripped
+        }
+        Some("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
+            let mut stripped = false;
+            if strip_image_blocks(record.pointer_mut("/result/content")) {
+                stripped = true;
+            }
+            if strip_image_blocks(record.pointer_mut("/partialResult/content")) {
+                stripped = true;
+            }
+            stripped
+        }
+        _ => false,
+    }
 }
 
 async fn log_stderr<R: AsyncBufRead + Unpin>(mut reader: R, pid: Option<u32>) {
@@ -1311,6 +1445,56 @@ for raw in sys.stdin.buffer:
         sys.exit(3)
     elif t == "flood":
         sys.stdout.write("x" * (17 * 1024 * 1024)); sys.stdout.flush()
+    elif t == "flood_tokens":
+        sys.stdout.write("[" + ("1," * (5 * 1024 * 1024)) + "1]\n"); sys.stdout.flush()
+    elif t == "large_homework_turn":
+        img = "A" * (11 * 1024 * 1024)
+        reply = cmd["reply"]
+        out({
+            "type": "message_end",
+            "message": {
+                "role": "user",
+                "timestamp": 1,
+                "content": [
+                    {"type": "text", "text": "请批改这两页扫描作业"},
+                    {"type": "image", "mimeType": "image/jpeg", "data": img},
+                    {"type": "image", "mimeType": "image/jpeg", "data": img},
+                ],
+            },
+        })
+        out({
+            "type": "tool_execution_end",
+            "toolCallId": "read-page",
+            "toolName": "read",
+            "isError": False,
+            "result": {
+                "content": [
+                    {"type": "text", "text": "Read scanned page"},
+                    {"type": "image", "mimeType": "image/jpeg", "data": img},
+                ]
+            },
+        })
+        out({
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "请批改这两页扫描作业"},
+                        {"type": "image", "mimeType": "image/jpeg", "data": img},
+                        {"type": "image", "mimeType": "image/jpeg", "data": img},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": reply},
+                    ],
+                },
+            ],
+        })
+        out({"type": "agent_settled"})
+        out({"id": rid, "type": "response", "command": t, "success": True})
     elif t == "stall":
         out({"type": "stall_ready"})
         time.sleep(120)
@@ -1712,5 +1896,187 @@ for raw in sys.stdin.buffer:
         let mut other = json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"image","data":"preserve provider output"}]}});
         assert!(!omit_user_image_echo(&mut other));
         assert!(other.pointer("/message/content/0/data").is_some());
+
+        let mut tool_msg = json!({"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"ok"},{"type":"image","data":"b64"}]}});
+        assert!(omit_user_image_echo(&mut tool_msg));
+        assert_eq!(
+            tool_msg["message"]["content"],
+            json!([{"type":"text","text":"ok"}])
+        );
+
+        let mut entry_tool = json!({"type":"entry_appended","entry":{"id":"e2","message":{"role":"toolResult","content":[{"type":"image","data":"b64"}]}}});
+        assert!(omit_user_image_echo(&mut entry_tool));
+        assert_eq!(entry_tool["entry"]["message"]["content"], json!([]));
+
+        let mut agent_end = json!({
+            "type": "agent_end",
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image", "data": "b64"}]},
+                {"role": "toolResult", "content": [{"type": "image", "data": "b64"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "answer"}]}
+            ]
+        });
+        assert!(omit_user_image_echo(&mut agent_end));
+        assert_eq!(
+            agent_end["messages"][0]["content"],
+            json!([{"type": "text", "text": "hi"}])
+        );
+        assert_eq!(agent_end["messages"][1]["content"], json!([]));
+        assert_eq!(
+            agent_end["messages"][2]["content"],
+            json!([{"type": "text", "text": "answer"}])
+        );
+
+        let mut turn_end = json!({
+            "type": "turn_end",
+            "message": {"role": "user", "content": [{"type": "image", "data": "b64"}, {"type": "text", "text": "keep"}]},
+            "toolResults": [{"role": "toolResult", "content": [{"type": "image", "data": "b64"}]}]
+        });
+        assert!(omit_user_image_echo(&mut turn_end));
+        assert_eq!(
+            turn_end["message"]["content"],
+            json!([{"type": "text", "text": "keep"}])
+        );
+        assert_eq!(turn_end["toolResults"][0]["content"], json!([]));
+
+        for kind in [
+            "tool_execution_start",
+            "tool_execution_update",
+            "tool_execution_end",
+        ] {
+            let mut tool_ev = json!({
+                "type": kind,
+                "result": {"content": [{"type": "text", "text": "done"}, {"type": "image", "data": "b64"}]},
+                "partialResult": {"content": [{"type": "image", "data": "b64"}]}
+            });
+            assert!(omit_user_image_echo(&mut tool_ev), "{kind}");
+            assert_eq!(
+                tool_ev["result"]["content"],
+                json!([{"type": "text", "text": "done"}])
+            );
+            assert_eq!(tool_ev["partialResult"]["content"], json!([]));
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_base64_stdout_records_compact_and_preserve_chinese_markdown_without_killing_child(
+    ) {
+        let Some((cmd, launch)) = fake_pi() else {
+            return;
+        };
+        let child = PiChild::spawn(&cmd, &launch).await.unwrap();
+        let mut events = child.events();
+        let chinese_reply = format!(
+            "# 语文与数学作业批改报告\n\n{}\n\n## 总结\n全部题目已核对完成。",
+            "- 第 1 题：书写工整，计算步骤清晰，答案正确。\n".repeat(400)
+        );
+        assert!(chinese_reply.len() > 20 * 1024);
+
+        child
+            .request(json!({
+                "type": "large_homework_turn",
+                "reply": chinese_reply,
+            }))
+            .await
+            .expect("22+ MiB base64 stdout records must compact instead of killing pi");
+
+        let mut saw_message_end = false;
+        let mut saw_tool_end = false;
+        let mut saw_agent_end = false;
+        let mut saw_settled = false;
+        for _ in 0..4 {
+            let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event.get("type").and_then(Value::as_str) {
+                Some("message_end") => {
+                    saw_message_end = true;
+                    assert_eq!(
+                        event["message"]["content"],
+                        json!([{"type": "text", "text": "请批改这两页扫描作业"}])
+                    );
+                }
+                Some("tool_execution_end") => {
+                    saw_tool_end = true;
+                    assert_eq!(
+                        event["result"]["content"],
+                        json!([{"type": "text", "text": "Read scanned page"}])
+                    );
+                }
+                Some("agent_end") => {
+                    saw_agent_end = true;
+                    assert_eq!(
+                        event["messages"][0]["content"],
+                        json!([{"type": "text", "text": "请批改这两页扫描作业"}])
+                    );
+                    assert_eq!(
+                        event["messages"][1]["content"][0]["text"].as_str(),
+                        Some(chinese_reply.as_str())
+                    );
+                }
+                Some("agent_settled") => {
+                    saw_settled = true;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(saw_message_end && saw_tool_end && saw_agent_end && saw_settled);
+        assert!(
+            child.is_alive(),
+            "pi child must stay alive after oversized base64 turn"
+        );
+        // Follow-up RPC succeeds on the same live child.
+        let state = child.request(json!({"type": "get_state"})).await.unwrap();
+        assert_eq!(state["sessionId"], "s-1");
+        child.close().await;
+    }
+
+    #[tokio::test]
+    async fn non_elidable_tokens_and_wire_ceiling_still_terminate_runaway_stream() {
+        // 1. Live child emitting > MAX_LINE_BYTES of non-elidable JSON tokens
+        //    still trips TooLong and kills the child.
+        if let Some((cmd, launch)) = fake_pi() {
+            let child = PiChild::spawn(&cmd, &launch).await.unwrap();
+            match child.request(json!({"type": "flood_tokens"})).await {
+                Err(AgentError::Protocol(msg)) => {
+                    assert!(
+                        msg.contains("pi stdout record exceeds"),
+                        "unexpected protocol error: {msg}"
+                    );
+                }
+                other => panic!("expected protocol error for non-elidable flood, got {other:?}"),
+            }
+            assert!(!child.is_alive());
+        }
+
+        // 2. Wire ceiling stops a runaway single string even when compacted
+        //    output would remain tiny.
+        let runaway = format!(r#"{{"type":"agent_end","data":"{}"}}"#, "A".repeat(4096));
+        let mut reader = tokio::io::BufReader::new(runaway.as_bytes());
+        let mut line = Vec::new();
+        assert!(matches!(
+            read_stdout_record(&mut reader, &mut line, 256, 2048)
+                .await
+                .unwrap(),
+            Line::TooLong
+        ));
+
+        // 3. Invalid escape inside an oversized compacted string stays invalid
+        //    JSON instead of being silently repaired.
+        let bad = format!(
+            r#"{{"type":"agent_end","data":"{}\x{}"}}"#,
+            "A".repeat(16 * 1024),
+            "B".repeat(16 * 1024)
+        );
+        let mut reader = tokio::io::BufReader::new(bad.as_bytes());
+        let mut line = Vec::new();
+        assert!(matches!(
+            read_stdout_record(&mut reader, &mut line, 1024, 1024 * 1024)
+                .await
+                .unwrap(),
+            Line::Record
+        ));
+        assert!(serde_json::from_slice::<Value>(&line).is_err());
     }
 }

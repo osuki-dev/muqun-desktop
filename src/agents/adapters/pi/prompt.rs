@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::agents::adapters::acp::operations::{prompt_parts, PreparedPrompt, PromptCapabilities};
 use crate::agents::ports::AgentError;
 
-const MAX_PROMPT_BYTES: usize = 7 * 1024 * 1024;
+const MAX_PROMPT_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct PiPrompt {
     message: String,
@@ -79,14 +79,14 @@ impl PiPrompt {
             command["streamingBehavior"] = json!(behavior);
         }
         // Include text, paths, MIME names, JSON escaping and image expansion.
-        // The remaining 1 MiB of the RPC limit covers IDs and native echoes.
+        // The remaining headroom below `MAX_STDIN_BYTES` covers IDs and framing.
         if serde_json::to_vec(&command)
             .map_err(|_| AgentError::InvalidRequest("invalid Pi prompt".into()))?
             .len()
             > MAX_PROMPT_BYTES
         {
             return Err(AgentError::InvalidRequest(
-                "Pi encoded prompt exceeds the 7 MiB byte budget".into(),
+                "Pi encoded prompt exceeds the 32 MiB byte budget".into(),
             ));
         }
         Ok(command)
@@ -162,7 +162,7 @@ mod tests {
                 .unwrap()
                 .contains(path.to_str().unwrap()));
             assert!(
-                serde_json::to_vec(&command).unwrap().len() < super::super::rpc::MAX_LINE_BYTES
+                serde_json::to_vec(&command).unwrap().len() < super::super::rpc::MAX_STDIN_BYTES
             );
         }
     }
@@ -181,6 +181,23 @@ mod tests {
         }
         .command("prompt", None)
         .is_err());
+        // Multi-page scanned homework images (> old 7 MiB limit) fit within 32 MiB.
+        let ten_pages: Vec<Value> = (0..10)
+            .map(|_| {
+                json!({
+                    "type": "image",
+                    "mimeType": "image/jpeg",
+                    "data": "A".repeat(1024 * 1024)
+                })
+            })
+            .collect();
+        let multi = PiPrompt {
+            message: "批改这些作业图片".into(),
+            images: ten_pages,
+        }
+        .command("prompt", None)
+        .unwrap();
+        assert!(serde_json::to_vec(&multi).unwrap().len() < super::super::rpc::MAX_STDIN_BYTES);
         assert!(PiPrompt {
             message: "x".repeat(MAX_PROMPT_BYTES - 256),
             images: vec![]
