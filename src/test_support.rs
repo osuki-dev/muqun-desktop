@@ -221,6 +221,7 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
             Vec::new(),
             Some(db.clone()),
         )),
+        agent_messaging: Arc::default(),
         fleet: Arc::default(),
         peers,
         tasks,

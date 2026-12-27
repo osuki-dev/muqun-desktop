@@ -1541,6 +1541,33 @@ impl AgentRuntime {
         }
     }
 
+    /// Fast, non-probing lookup of an agent's declared delivery features
+    /// (`inbox`, `promptSteering`) from cached discovery or attached defaults.
+    pub(crate) async fn delivery_features(&self, agent_id: &str) -> (bool, bool) {
+        if let Some((_, cached)) = self.discovery_cache.read().await.as_ref() {
+            if let Some(info) = cached.agents.iter().find(|a| a.id == agent_id) {
+                let steer = info
+                    .features
+                    .extra
+                    .get("promptSteering")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                return (info.features.inbox, steer);
+            }
+        }
+        let snapshot = self.attached_snapshot().await;
+        if let Some(info) = snapshot.agents.iter().find(|a| a.id == agent_id) {
+            let steer = info
+                .features
+                .extra
+                .get("promptSteering")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            return (info.features.inbox, steer);
+        }
+        (false, false)
+    }
+
     /// Cheap health facts from the supervisor's current attachments. An
     /// enabled provider without an attachment has not been probed by this
     /// request, so do not turn that absence into an offline verdict. Catalog

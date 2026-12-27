@@ -1261,11 +1261,11 @@ pub(crate) struct SessionsMoveArgs {
     pub machine: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct SessionsSendArgs {
     /// Target conversation session ID (asid) to deliver the message to.
     pub asid: String,
-    /// Non-empty message text (up to 32 KiB) delivered directly into that conversation.
+    /// Non-empty message text (up to 32 KiB) delivered silently into the target agent's context inside a `<muqun-agent-message>` envelope (hidden from the human chat UI).
     pub message: String,
     /// Optional agent_id hint when targeting an unrouted dormant session.
     #[serde(default)]
@@ -1273,9 +1273,15 @@ pub(crate) struct SessionsSendArgs {
     /// The computer where the session lives: "self" (default), or a linked computer's name or ID (e.g. "mini").
     #[serde(default)]
     pub machine: Option<String>,
-    /// Delivery mode when the target session is busy: "queue" (default, runs after its active turn finishes) or "steer" (injects into the active turn).
+    /// Delivery mode when the target session is busy: "queue" (default, runs after its active turn finishes) or "steer" (injects into the active turn if supported).
     #[serde(default)]
     pub delivery: Option<String>,
+    /// Optional caller-chosen key (1..=96 `[A-Za-z0-9._-]`) to deduplicate retries. When omitted, a 90-second automatic fingerprint prevents accidental double delivery.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Optional one-shot completion callback (default false). When true on a local attributed send, delivers one silent `<muqun-agent-notice kind="session_idle">` with the target's last assistant response once the target returns to Idle.
+    #[serde(default)]
+    pub notify_when_idle: Option<bool>,
 }
 
 impl CompleteArgs {
@@ -4516,7 +4522,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "sessions.send",
-        description = "Send a message directly to any existing conversation session by asid on this computer or a linked machine (machine: \"mini\" etc.), without creating a sub-task. Defaults to delivery: \"queue\" (waits for an active turn to finish) or pass delivery: \"steer\" to steer a running turn.",
+        description = "Send a silent cross-session message directly to another agent session by asid on this computer or a linked machine (machine: \"mini\" etc.), wrapped in a `<muqun-agent-message>` envelope and hidden from the human chat UI. Defaults to delivery: \"queue\" (waits for an active turn to finish) or pass delivery: \"steer\" where supported. Pass idempotency_key to deduplicate retries, or notify_when_idle: true for a one-shot silent callback when the target finishes its turn.",
         annotations(
             title = "Send to session",
             read_only_hint = false,
@@ -4537,33 +4543,85 @@ impl MuqunMcp {
             &config.label,
             &peers,
         );
+        let explicit_idem = match parse_idempotency_key(args.idempotency_key.as_deref()) {
+            Ok(key) => key,
+            Err(refused) => return Ok(refused),
+        };
         let call = lineage::Call {
             tool: "sessions.send",
             args: vec![("asid", &args.asid)],
         };
-        let caller_asid = match lineage::caller_session(&self.state, &self.session, &call).await {
-            Some(crate::tasks::domain::NoticeTarget::Session { asid, .. }) => Some(asid),
-            _ => None,
-        };
-        if local && caller_asid.as_deref() == Some(args.asid.trim()) {
+        let (from_agent, from_asid, verified) =
+            match lineage::caller_session(&self.state, &self.session, &call).await {
+                Some(crate::tasks::domain::NoticeTarget::Session { agent_id, asid }) => {
+                    (agent_id, Some(asid), true)
+                }
+                Some(crate::tasks::domain::NoticeTarget::Pane {
+                    session_id,
+                    pane_id,
+                }) => (
+                    "pane".to_owned(),
+                    Some(format!("{session_id}:{pane_id}")),
+                    true,
+                ),
+                None => {
+                    let fallback_agent = match &self.session.binding {
+                        super::tokens::TokenBinding::Agent { agent_id }
+                        | super::tokens::TokenBinding::Runtime { agent_id } => agent_id.clone(),
+                        _ => "unknown".to_owned(),
+                    };
+                    (fallback_agent, None, false)
+                }
+            };
+        if local && from_asid.as_deref() == Some(args.asid.trim()) {
             return Ok(invalid(
                 "cannot send a message to the calling session itself",
             ));
         }
-        let sender_label = match caller_asid {
+        let caller_task_id = match &self.session.binding {
+            super::tokens::TokenBinding::Run { .. } | super::tokens::TokenBinding::Task { .. } => {
+                super::run_tokens::bound_task(&self.state, &self.session.binding)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|task| task.id)
+            }
+            _ => None,
+        };
+        let sender_identity = super::sessions::SenderIdentity {
+            from_machine: config.label.clone(),
+            from_server_id: config.server_id.clone(),
+            from_agent: from_agent.clone(),
+            from_asid: from_asid.clone(),
+            verified,
+        };
+        let sender_label = match from_asid {
             Some(ref sid) => format!("{} ({sid})", config.label),
             None => format!("{} Agent", config.label),
         };
-        let req = super::sessions::SendSessionRequest {
-            asid: args.asid.clone(),
-            message: args.message,
-            agent_id: args.agent_id,
-            delivery: args.delivery,
-            sender: Some(sender_label.clone()),
-        };
         if local {
+            let req = super::sessions::SendSessionRequest {
+                asid: args.asid.clone(),
+                message: args.message,
+                agent_id: args.agent_id,
+                delivery: args.delivery,
+                sender: Some(sender_label),
+                from_agent: Some(from_agent),
+                from_asid,
+                from_verified: Some(verified),
+                hop: None,
+                idempotency_key: explicit_idem,
+                notify_when_idle: args.notify_when_idle,
+            };
             return Ok(
-                match super::sessions::send_local(&self.state, req, &sender_label).await {
+                match super::sessions::send_local(
+                    &self.state,
+                    req,
+                    sender_identity,
+                    caller_task_id.as_ref(),
+                )
+                .await
+                {
                     Ok(mut val) => {
                         redact_json_strings(&mut val);
                         ok(val)
@@ -4572,6 +4630,7 @@ impl MuqunMcp {
                 },
             );
         }
+
         let machine = args.machine.as_deref().unwrap_or_default().trim();
         let fwd_call = lineage::Call {
             tool: "sessions.send",
@@ -4588,10 +4647,87 @@ impl MuqunMcp {
         let Some(peer) = self.state.peers.resolve(machine).await else {
             return Ok(fail("unknown_machine", "Computer is not linked"));
         };
+
+        let target_asid = args.asid.trim();
+        let clean_msg = args.message.trim();
+        let delivery_mode = match args
+            .delivery
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None | Some("queue") => "queue",
+            Some("steer") => "steer",
+            Some(_) => return Ok(invalid("delivery must be 'queue' or 'steer'")),
+        };
+        let caller_key = sender_identity.caller_key();
+        let (dedup_key, dedup_ttl) = match &explicit_idem {
+            Some(key) => (
+                format!("idem:{key}"),
+                super::sessions::EXPLICIT_DEDUP_WINDOW,
+            ),
+            None => (
+                super::sessions::auto_dedup_key(
+                    &caller_key,
+                    &peer.server_id,
+                    target_asid,
+                    delivery_mode,
+                    clean_msg,
+                ),
+                super::sessions::AUTO_DEDUP_WINDOW,
+            ),
+        };
+        if let Some(mut cached) = self.state.agent_messaging.find_receipt(
+            &caller_key,
+            &peer.server_id,
+            target_asid,
+            &dedup_key,
+        ) {
+            cached["deduplicated"] = json!(true);
+            redact_json_strings(&mut cached);
+            return Ok(ok(cached));
+        }
+
+        let sender_hop = from_asid
+            .as_deref()
+            .map(|sid| self.state.agent_messaging.current_hop(&self.state, sid))
+            .unwrap_or(0);
+        let next_hop = sender_hop.saturating_add(1);
+        if next_hop > super::sessions::MAX_AGENT_MESSAGE_HOPS {
+            return Ok(fail(
+                "hop_limit_exceeded",
+                &format!(
+                    "Cross-session message hop limit ({}) exceeded; wait for the human owner or start a new turn",
+                    super::sessions::MAX_AGENT_MESSAGE_HOPS
+                ),
+            ));
+        }
+
+        let req = super::sessions::SendSessionRequest {
+            asid: args.asid.clone(),
+            message: args.message,
+            agent_id: args.agent_id,
+            delivery: args.delivery,
+            sender: Some(sender_label),
+            from_agent: Some(from_agent),
+            from_asid,
+            from_verified: Some(verified),
+            hop: Some(next_hop),
+            idempotency_key: explicit_idem,
+            notify_when_idle: args.notify_when_idle,
+        };
         let body = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
         Ok(
             match super::sessions::remote_call(&peer, "/api/mcp/sessions/send", &body).await {
                 Ok(mut val) => {
+                    self.state.agent_messaging.remember_receipt(
+                        caller_key,
+                        peer.server_id.clone(),
+                        target_asid.to_owned(),
+                        dedup_key,
+                        val.clone(),
+                        dedup_ttl,
+                    );
                     redact_json_strings(&mut val);
                     ok(val)
                 }

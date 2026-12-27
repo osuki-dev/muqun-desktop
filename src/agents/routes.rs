@@ -20,7 +20,9 @@ use crate::platform::vcs_routes::{
     self, VcsAiCommitBody, VcsAiCommitOutcome, VcsCheckoutBody, VcsCommitBody, VcsCommitsQuery,
     VcsDiscardBody, VcsFileQuery, VcsPrsQuery, VcsStageBody, VcsSyncBody,
 };
-use crate::tasks::transcript::{for_session, hide_in_event, hide_in_inbox, hide_in_items};
+use crate::tasks::transcript::{
+    for_session, hide_in_event, hide_in_inbox_with_plumbing, hide_in_items,
+};
 use crate::terminal::routes::git_error;
 use crate::{
     api_error, content_envelope, require_device, still_paired, stream_event, validate_text,
@@ -1250,9 +1252,7 @@ async fn socket_read_agent_session(
     apply_session_parent_links(state, std::slice::from_mut(&mut snapshot.info)).await;
     let plumbing = for_session(state, asid).await;
     hide_in_items(&mut snapshot.timeline, plumbing);
-    if plumbing.task {
-        hide_in_inbox(&mut snapshot.inbox);
-    }
+    hide_in_inbox_with_plumbing(&mut snapshot.inbox, plumbing);
     message_images::attach_to_items(state, asid, directory.as_deref(), &mut snapshot.timeline)
         .await;
     dedupe_redundant_tool_content(&mut snapshot.timeline);
@@ -1447,9 +1447,7 @@ async fn socket_history_window_grouped(
         state.preview_cache.maybe_save(&state.db, &snapshot);
         let plumbing = for_session(state, asid).await;
         hide_in_items(&mut snapshot.timeline, plumbing);
-        if plumbing.task {
-            hide_in_inbox(&mut snapshot.inbox);
-        }
+        hide_in_inbox_with_plumbing(&mut snapshot.inbox, plumbing);
         snapshot.timeline =
             super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
         let window = super::adapters::memory_mirror::history_window::HistoryWindow {
@@ -1601,9 +1599,7 @@ async fn project_history_window(
     if !already_filtered {
         hide_in_items(&mut snapshot.timeline, plumbing);
     }
-    if plumbing.task {
-        hide_in_inbox(&mut snapshot.inbox);
-    }
+    hide_in_inbox_with_plumbing(&mut snapshot.inbox, plumbing);
     message_images::attach_window(state, asid, snapshot).await;
     dedupe_redundant_tool_content(&mut snapshot.timeline);
     let mut data = json!(window);
@@ -2146,6 +2142,7 @@ async fn do_send_agent_prompt(
     state.tasks.detach_idle_callback_tasks(state, asid).await;
     // Stamped before it goes: the turn it starts may delegate at once.
     let prompted = state.tasks.person_prompted(asid);
+    state.agent_messaging.reset_hop(asid);
     let native_message_id = manager
         .prompts()
         .send_with_receipt(
@@ -2407,6 +2404,7 @@ async fn do_handoff_agent_session(
         .detach_idle_callback_tasks(state, &target_sid.0)
         .await;
     let prompted = state.tasks.person_prompted(&target_sid.0);
+    state.agent_messaging.reset_hop(&target_sid.0);
     let native_message_id = target_manager
         .prompts()
         .send_with_receipt(
@@ -5149,9 +5147,8 @@ async fn get_agent_inbox(
         .mirror()
         .set_inbox(&AgentSessionId(asid.clone()), items.clone())
         .await;
-    if for_session(&state, &asid).await.task {
-        hide_in_inbox(&mut items);
-    }
+    let plumbing = for_session(&state, &asid).await;
+    hide_in_inbox_with_plumbing(&mut items, plumbing);
     message_images::attach_to_inbox(&state, &asid, &mut items).await;
     Ok(Json(content_envelope(json!({ "items": items }))))
 }
