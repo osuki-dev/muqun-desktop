@@ -23,7 +23,9 @@ pub(crate) mod workspace;
 
 use kernel::types::{Gates, Hold, Item, Outgoing, Requirement};
 pub(crate) use routes::{mount, spawn_reconciler};
-pub(crate) use store::{all_session_parents, record_session_parent, MIGRATION};
+pub(crate) use store::{
+    all_session_parents, record_session_parent, superseded_attempt_sessions, MIGRATION,
+};
 pub(crate) const CAPABILITY: &str = "agent_orchestration_preview_v1";
 pub(crate) const POOL_CAPABILITY: &str = "agent_orchestration_pool_v1";
 pub(crate) const ROUTER_CAPABILITY: &str = "agent_orchestration_router_v1";
@@ -369,6 +371,15 @@ pub fn is_quota_or_capacity_error(text: &str) -> bool {
     if contains_http_429_token(&lower) {
         return true;
     }
+    if ((lower.contains("hit your ")
+        || lower.contains("reached your ")
+        || lower.contains("exceeded your "))
+        && lower.contains(" limit"))
+        || lower.contains(" limit · resets ")
+        || lower.contains(" limit - resets ")
+    {
+        return true;
+    }
     const PATTERNS: &[&str] = &[
         "rate limit",
         "rate_limit",
@@ -381,7 +392,14 @@ pub fn is_quota_or_capacity_error(text: &str) -> bool {
         "quota",
         "insufficient_quota",
         "usage limit",
+        "usage_limit_reached",
         "limit reached",
+        "cc_cli_limit_message",
+        "weekly limit",
+        "daily limit",
+        "monthly limit",
+        "session limit",
+        "plan limit",
         "out of credits",
         "no credits",
         "credit balance",
@@ -574,6 +592,32 @@ pub(crate) fn is_grok_limit_bucket(id: &str) -> bool {
     id.eq_ignore_ascii_case("grok") || id.eq_ignore_ascii_case("cursor")
 }
 
+pub(crate) fn is_claude_limit_bucket(id: &str) -> bool {
+    id.eq_ignore_ascii_case("claude")
+}
+
+/// Whether a Claude rate window (`five_hour`, `seven_day`, `seven_day_<model>`, …)
+/// governs `target_model`. Account-wide windows govern every model, while any
+/// `<window>_<tier>` model window governs only models matching `<tier>` without
+/// hardcoding any specific model list.
+fn claude_window_applies(window_id: &str, target_model: Option<&str>) -> bool {
+    let wid = window_id.trim().to_ascii_lowercase();
+    let tier = wid
+        .strip_prefix("seven_day_")
+        .or_else(|| wid.strip_prefix("five_hour_"));
+    let Some(tier) = tier else {
+        return true;
+    };
+    if matches!(tier, "oauth_apps" | "cowork" | "overage_included" | "all") {
+        return true;
+    }
+    let Some(model) = target_model else {
+        return false;
+    };
+    let bare = bare_model_name(model).to_ascii_lowercase();
+    !bare.is_empty() && bare != "default" && (bare.contains(tier) || tier.contains(&bare))
+}
+
 fn bucket_exhausted_reason(
     limit: &crate::agents::domain::account_limits::AccountLimit,
 ) -> Option<String> {
@@ -621,8 +665,12 @@ fn bucket_exhausted_reason_for_model(
         return Some("account credits exhausted".into());
     }
     let is_grok_bucket = is_grok_limit_bucket(&limit.id);
+    let is_claude_bucket = is_claude_limit_bucket(&limit.id);
     for w in &limit.windows {
         if is_grok_bucket && !grok_window_applies(&w.id, target_model) {
+            continue;
+        }
+        if is_claude_bucket && !claude_window_applies(&w.id, target_model) {
             continue;
         }
         let label = w.label.as_deref().unwrap_or(&w.id);
@@ -725,7 +773,27 @@ pub fn account_limits_min_remaining_pct(
             None => clamped,
         });
     };
+    let target_bare = target_model
+        .map(bare_model_name)
+        .filter(|m| !m.is_empty())
+        .map(str::to_ascii_lowercase);
     for limit in &limits.limits {
+        let model_scoped = limit
+            .model_id
+            .as_deref()
+            .map(bare_model_name)
+            .filter(|m| !m.is_empty());
+        if let Some(limit_model) = model_scoped {
+            let lm = limit_model.to_ascii_lowercase();
+            let Some(ref target) = target_bare else {
+                continue;
+            };
+            if target == "default"
+                || (lm != *target && !lm.contains(target.as_str()) && !target.contains(&lm))
+            {
+                continue;
+            }
+        }
         if let Some(group) = target_model.and_then(antigravity_model_group) {
             if let Some(bg) = antigravity_bucket_group(&limit.id) {
                 if bg != group {
@@ -741,8 +809,12 @@ pub fn account_limits_min_remaining_pct(
             observe(pct);
         }
         let is_grok_bucket = is_grok_limit_bucket(&limit.id);
+        let is_claude_bucket = is_claude_limit_bucket(&limit.id);
         for w in &limit.windows {
             if is_grok_bucket && !grok_window_applies(&w.id, target_model) {
+                continue;
+            }
+            if is_claude_bucket && !claude_window_applies(&w.id, target_model) {
                 continue;
             }
             if w.unit.eq_ignore_ascii_case("percent") {
@@ -855,14 +927,20 @@ pub fn is_account_limits_exhausted(
             .as_deref()
             .map(bare_model_name)
             .filter(|m| !m.is_empty());
-        if let (Some(limit_model), Some(target)) = (model_scoped, target_bare.as_deref()) {
+        if let Some(limit_model) = model_scoped {
             let lm = limit_model.to_ascii_lowercase();
-            if lm != target && !lm.contains(target) && !target.contains(&lm) {
+            let Some(ref target) = target_bare else {
+                continue;
+            };
+            if target == "default"
+                || (lm != *target && !lm.contains(target.as_str()) && !target.contains(&lm))
+            {
                 continue;
             }
         }
         let is_grok_split = is_grok_limit_bucket(&limit.id) && target_model.is_some();
-        let agent_wide = model_scoped.is_none() && !is_grok_split;
+        let is_claude_split = is_claude_limit_bucket(&limit.id) && target_model.is_some();
+        let agent_wide = model_scoped.is_none() && !is_grok_split && !is_claude_split;
         if let Some(reason) = bucket_exhausted_reason_for_model(limit, target_model) {
             return Some((reason, agent_wide));
         }

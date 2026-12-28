@@ -1043,6 +1043,7 @@ pub(crate) async fn list_local(
         }
     }
 
+    crate::agents::routes::filter_superseded_bot_sessions(state, &mut sessions).await;
     crate::agents::routes::apply_session_parent_links(state, &mut sessions).await;
     sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
 

@@ -36,6 +36,7 @@ const OAUTH_WINDOW_SLOTS: &[&str] = &[
     "seven_day_sonnet",
     "seven_day_oauth_apps",
     "seven_day_cowork",
+    "seven_day_overage_included",
 ];
 const MAX_WINDOWS: usize = 16;
 const MAX_CREDENTIAL_FILE_BYTES: usize = 256 * 1024;
@@ -85,8 +86,229 @@ enum CredentialLookup {
 }
 
 pub(crate) fn observe_usage_update(store: &ObservedLimitsStore, update: &Value) {
+    observe_usage_update_for_model(store, None, update);
+}
+
+pub(crate) fn observe_usage_update_for_model(
+    store: &ObservedLimitsStore,
+    model_id: Option<&str>,
+    update: &Value,
+) {
     if let Some(info) = update.get("_meta").and_then(|m| m.get("_claude/rateLimit")) {
-        observe_rate_limit_at(store, info, crate::tasks::domain::now_ms());
+        let now_ms = crate::tasks::domain::now_ms();
+        observe_rate_limit_at(store, info, now_ms);
+        let status = info.get("status").and_then(Value::as_str);
+        let overage_covers = matches!(
+            info.get("overageStatus").and_then(Value::as_str),
+            Some("allowed" | "allowed_warning")
+        );
+        if status == Some("rejected") && !overage_covers {
+            let explicit_model = info
+                .get("limit_model")
+                .or_else(|| info.get("model"))
+                .and_then(|v| bounded_str(v, 128));
+            if let Some(target_model) = explicit_model.as_deref().or(model_id) {
+                let reason = bounded_str(&info["rateLimitType"], 128)
+                    .unwrap_or_else(|| "usage_limit_reached".into());
+                let resets_at_ms = info.get("resetsAt").and_then(epoch_to_ms);
+                record_model_rejection_at(store, target_model, &reason, resets_at_ms, now_ms);
+            }
+        }
+    }
+}
+
+pub(crate) fn observe_turn_end_for_model(store: &ObservedLimitsStore, model_id: Option<&str>) {
+    let Some(key) = model_id.and_then(normalize_model_key) else {
+        return;
+    };
+    store.update(|state| {
+        let Some(rejected) = state
+            .as_object_mut()
+            .and_then(|root| root.get_mut("rejected_models"))
+            .and_then(Value::as_object_mut)
+        else {
+            return false;
+        };
+        rejected.remove(&key).is_some()
+    });
+}
+
+pub(crate) fn observe_model_quota_rejection(
+    store: &ObservedLimitsStore,
+    model_id: Option<&str>,
+    error: Option<&Value>,
+    _text: &str,
+) {
+    let now_ms = crate::tasks::domain::now_ms();
+    let explicit_model = error.and_then(|err| {
+        err.pointer("/data/apiErrorParams/limit_model")
+            .or_else(|| err.pointer("/data/limit_model"))
+            .or_else(|| err.pointer("/data/rateLimit/limit_model"))
+            .and_then(|v| bounded_str(v, 128))
+    });
+    let Some(target_model) = explicit_model.as_deref().or(model_id) else {
+        return;
+    };
+    let reason = error
+        .and_then(|err| {
+            err.pointer("/data/rateLimit/rateLimitType")
+                .or_else(|| err.pointer("/data/apiErrorParams/rate_limit_info/rateLimitType"))
+                .or_else(|| err.pointer("/data/quotaLimits/rateLimitType"))
+                .or_else(|| err.pointer("/data/errorKind"))
+                .and_then(|v| bounded_str(v, 128))
+        })
+        .unwrap_or_else(|| "usage_limit_reached".into());
+    let resets_at_ms = error.and_then(|err| {
+        err.pointer("/data/rateLimit/resetsAt")
+            .or_else(|| err.pointer("/data/apiErrorParams/rate_limit_info/resetsAt"))
+            .or_else(|| err.pointer("/data/quotaLimits/resetsAt"))
+            .and_then(epoch_to_ms)
+    });
+    record_model_rejection_at(store, target_model, &reason, resets_at_ms, now_ms);
+}
+
+fn normalize_model_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let bare = trimmed
+        .rsplit_once('/')
+        .map(|(_, tail)| tail)
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    (!bare.is_empty() && bare != "default").then_some(bare)
+}
+
+pub(crate) fn record_model_rejection_at(
+    store: &ObservedLimitsStore,
+    model_id: &str,
+    reason: &str,
+    resets_at_ms: Option<u64>,
+    now_ms: u64,
+) {
+    let Some(key) = normalize_model_key(model_id) else {
+        return;
+    };
+    // Default to a 5-minute cooldown when the provider omitted `resetsAt`;
+    // cleared immediately on a normal turn end or once `now_ms >= effective_reset`.
+    let effective_reset = resets_at_ms
+        .filter(|at| *at > now_ms)
+        .unwrap_or_else(|| now_ms.saturating_add(5 * 60 * 1000));
+    store.update(|state| {
+        if !state.is_object() {
+            *state = json!({});
+        }
+        let Some(root) = state.as_object_mut() else {
+            return false;
+        };
+        let mut map = root
+            .remove("rejected_models")
+            .and_then(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default();
+        map.retain(|_, v| {
+            v.get("resetsAtMs")
+                .and_then(Value::as_u64)
+                .is_some_and(|at| at > now_ms)
+        });
+        if map.len() >= MAX_WINDOWS && !map.contains_key(&key) {
+            return false;
+        }
+        map.insert(
+            key.clone(),
+            json!({
+                "modelId": model_id.trim(),
+                "reason": reason,
+                "resetsAtMs": effective_reset,
+                "observedAtMs": now_ms,
+            }),
+        );
+        root.insert("rejected_models".into(), Value::Object(map));
+        true
+    });
+}
+
+fn merge_observed_model_rejections(
+    limits: &mut AccountLimits,
+    store: &ObservedLimitsStore,
+    now_ms: u64,
+) {
+    let extra_buckets: Vec<AccountLimit> = store.read(|state| {
+        let Some(map) = state
+            .as_object()
+            .and_then(|root| root.get("rejected_models"))
+            .and_then(Value::as_object)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (key, entry) in map {
+            let Some(resets_at_ms) = entry
+                .get("resetsAtMs")
+                .and_then(Value::as_u64)
+                .filter(|at| *at > now_ms)
+            else {
+                continue;
+            };
+            let model_id = entry
+                .get("modelId")
+                .and_then(|v| bounded_str(v, 128))
+                .unwrap_or_else(|| key.clone());
+            let reason = entry
+                .get("reason")
+                .and_then(|v| bounded_str(v, 128))
+                .unwrap_or_else(|| "usage_limit_reached".into());
+            out.push(AccountLimit {
+                id: format!("claude-model:{key}"),
+                name: Some(pretty_tier_label(key)),
+                provider_ids: Vec::new(),
+                plan_type: None,
+                model_id: Some(model_id),
+                credits: None,
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: Some(reason),
+                windows: vec![AccountLimitWindow {
+                    id: format!("model_{key}"),
+                    label: Some(pretty_tier_label(key)),
+                    unit: "percent".into(),
+                    used: Some(100.0),
+                    limit: Some(100.0),
+                    remaining: Some(0.0),
+                    window_duration_minutes: None,
+                    resets_at_ms: Some(resets_at_ms),
+                }],
+            });
+        }
+        out
+    });
+    if extra_buckets.is_empty() {
+        return;
+    }
+    if limits.status != "available" {
+        *limits = AccountLimits {
+            status: "available",
+            reason: None,
+            observed_at_ms: now_ms,
+            ordinary_usage_allowed: Some(true),
+            reset_credits: None,
+            limits: extra_buckets,
+        };
+        return;
+    }
+    for extra in extra_buckets {
+        let dup = limits.limits.iter().any(|existing| {
+            existing.model_id.as_deref().and_then(normalize_model_key)
+                == extra.model_id.as_deref().and_then(normalize_model_key)
+                && existing.model_id.is_some()
+        });
+        if !dup {
+            limits.limits.push(extra);
+        }
     }
 }
 
@@ -309,6 +531,24 @@ fn parse_money_obj(v: &Value) -> Option<(String, Option<String>, i64)> {
     Some((formatted, currency, minor))
 }
 
+fn pretty_tier_label(raw: &str) -> String {
+    raw.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = first.to_uppercase().collect::<String>();
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn window_metadata(id: &str) -> (Option<u64>, Option<String>) {
     match id {
         "five_hour" => (Some(300), None),
@@ -319,7 +559,15 @@ fn window_metadata(id: &str) -> (Option<u64>, Option<String>) {
         "seven_day_cowork" => (Some(10_080), Some("Cowork".into())),
         "seven_day_overage_included" => (Some(10_080), Some("Included models".into())),
         "overage" => (None, Some("Extra usage".into())),
-        other => (None, Some(other.to_owned())),
+        other => {
+            if let Some(rest) = other.strip_prefix("seven_day_") {
+                (Some(10_080), Some(pretty_tier_label(rest)))
+            } else if let Some(rest) = other.strip_prefix("five_hour_") {
+                (Some(300), Some(pretty_tier_label(rest)))
+            } else {
+                (None, Some(other.to_owned()))
+            }
+        }
     }
 }
 
@@ -330,9 +578,27 @@ pub(crate) fn map_oauth_usage_response(
 ) -> Option<AccountLimits> {
     let root = value.as_object()?;
     let mut windows = Vec::new();
+    let mut model_scoped_buckets: Vec<AccountLimit> = Vec::new();
     let mut first_locked_reason: Option<String> = None;
 
-    for &slot in OAUTH_WINDOW_SLOTS {
+    let mut slot_names: Vec<&str> = OAUTH_WINDOW_SLOTS.to_vec();
+    let mut dynamic_slots: Vec<&str> = root
+        .iter()
+        .filter_map(|(k, v)| {
+            let key = k.as_str();
+            if matches!(key, "extra_usage" | "spend" | "limits")
+                || OAUTH_WINDOW_SLOTS.contains(&key)
+            {
+                return None;
+            }
+            let obj = v.as_object()?;
+            (obj.contains_key("utilization") || obj.contains_key("resets_at")).then_some(key)
+        })
+        .collect();
+    dynamic_slots.sort_unstable();
+    slot_names.extend(dynamic_slots);
+
+    for slot in slot_names.into_iter().take(MAX_WINDOWS) {
         let Some(entry) = root.get(slot).and_then(Value::as_object) else {
             continue;
         };
@@ -363,50 +629,70 @@ pub(crate) fn map_oauth_usage_response(
         });
     }
 
-    if windows.is_empty() {
-        if let Some(items) = root.get("limits").and_then(Value::as_array) {
-            for (idx, item) in items.iter().take(MAX_WINDOWS).enumerate() {
-                if item.get("is_active").and_then(Value::as_bool) != Some(true) {
-                    continue;
-                }
-                let used = item
-                    .get("percent")
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v >= 0.0);
-                let resets_at_ms = item
-                    .get("resets_at")
-                    .and_then(Value::as_str)
-                    .and_then(parse_rfc3339_ms);
-                if used.is_none() && resets_at_ms.is_none() {
-                    continue;
-                }
-                let group = item.get("group").and_then(Value::as_str).unwrap_or("");
-                let model_label = item
-                    .pointer("/scope/model/display_name")
-                    .and_then(|v| bounded_str(v, 256));
-                let window_duration_minutes = if group.eq_ignore_ascii_case("weekly") {
-                    Some(10_080)
-                } else if group.eq_ignore_ascii_case("five_hour")
-                    || group.eq_ignore_ascii_case("5h")
-                {
-                    Some(300)
-                } else {
-                    None
-                };
-                let id = item
-                    .get("kind")
-                    .and_then(|v| bounded_str(v, 64))
-                    .unwrap_or_else(|| format!("limit-{}", idx + 1));
-                windows.push(AccountLimitWindow {
-                    id,
-                    label: model_label,
-                    unit: "percent".into(),
-                    used,
-                    limit: Some(100.0),
-                    remaining: used.map(|u| (100.0 - u).clamp(0.0, 100.0)),
-                    window_duration_minutes,
-                    resets_at_ms,
+    if let Some(items) = root.get("limits").and_then(Value::as_array) {
+        for (idx, item) in items.iter().take(MAX_WINDOWS).enumerate() {
+            if item.get("is_active").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let used = item
+                .get("percent")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let resets_at_ms = item
+                .get("resets_at")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339_ms);
+            if used.is_none() && resets_at_ms.is_none() {
+                continue;
+            }
+            let group = item.get("group").and_then(Value::as_str).unwrap_or("");
+            let scoped_model_id = item
+                .pointer("/scope/model/id")
+                .or_else(|| item.pointer("/scope/model/slug"))
+                .or_else(|| item.pointer("/scope/model/display_name"))
+                .and_then(|v| bounded_str(v, 128));
+            let model_label = item
+                .pointer("/scope/model/display_name")
+                .and_then(|v| bounded_str(v, 256))
+                .or_else(|| scoped_model_id.clone());
+            let window_duration_minutes = if group.eq_ignore_ascii_case("weekly") {
+                Some(10_080)
+            } else if group.eq_ignore_ascii_case("five_hour") || group.eq_ignore_ascii_case("5h") {
+                Some(300)
+            } else {
+                None
+            };
+            let id = item
+                .get("kind")
+                .and_then(|v| bounded_str(v, 64))
+                .unwrap_or_else(|| format!("limit-{}", idx + 1));
+            let win = AccountLimitWindow {
+                id: id.clone(),
+                label: model_label.clone(),
+                unit: "percent".into(),
+                used,
+                limit: Some(100.0),
+                remaining: used.map(|u| (100.0 - u).clamp(0.0, 100.0)),
+                window_duration_minutes,
+                resets_at_ms,
+            };
+            if let Some(scope_model) = scoped_model_id {
+                let exhausted =
+                    win.remaining.is_some_and(|r| r <= 0.0) || win.used.is_some_and(|u| u >= 99.5);
+                model_scoped_buckets.push(AccountLimit {
+                    id: format!("claude-scope:{id}:{}", idx + 1),
+                    name: model_label,
+                    provider_ids: Vec::new(),
+                    plan_type: None,
+                    model_id: Some(scope_model),
+                    credits: None,
+                    individual_limit: None,
+                    spend_control_reached: None,
+                    limit_reached_reason: exhausted.then_some(id),
+                    windows: vec![win],
                 });
+            } else if !windows.iter().any(|existing| existing.id == id) {
+                windows.push(win);
             }
         }
     }
@@ -522,6 +808,7 @@ pub(crate) fn map_oauth_usage_response(
     };
 
     if windows.is_empty()
+        && model_scoped_buckets.is_empty()
         && credits.is_none()
         && individual_limit.is_none()
         && spend_control_reached.is_none()
@@ -530,24 +817,27 @@ pub(crate) fn map_oauth_usage_response(
         return None;
     }
 
+    let mut all_limits = vec![AccountLimit {
+        id: "claude".into(),
+        name: None,
+        provider_ids: Vec::new(),
+        plan_type,
+        model_id: None,
+        credits,
+        individual_limit,
+        spend_control_reached,
+        limit_reached_reason,
+        windows,
+    }];
+    all_limits.extend(model_scoped_buckets);
+
     Some(AccountLimits {
         status: "available",
         reason: None,
         observed_at_ms: now_ms,
         ordinary_usage_allowed,
         reset_credits: None,
-        limits: vec![AccountLimit {
-            id: "claude".into(),
-            name: None,
-            provider_ids: Vec::new(),
-            plan_type,
-            model_id: None,
-            credits,
-            individual_limit,
-            spend_control_reached,
-            limit_reached_reason,
-            windows,
-        }],
+        limits: all_limits,
     })
 }
 
@@ -651,11 +941,14 @@ pub(crate) async fn read_account_limits(
         return account_limits(store, signin_failure);
     };
 
-    if let Some(projected) = map_oauth_usage_response(&val, cred.plan_type, now_ms) {
+    if let Some(mut projected) = map_oauth_usage_response(&val, cred.plan_type, now_ms) {
+        merge_observed_model_rejections(&mut projected, store, now_ms);
         return projected;
     }
 
-    account_limits(store, signin_failure)
+    let mut fallback = account_limits(store, signin_failure);
+    merge_observed_model_rejections(&mut fallback, store, now_ms);
+    fallback
 }
 
 fn upsert_window(windows: &mut serde_json::Map<String, Value>, key: &str, src: &Value) {
@@ -768,7 +1061,9 @@ pub(crate) fn account_limits(
     store: &ObservedLimitsStore,
     signin_failure: Option<u64>,
 ) -> AccountLimits {
-    store.read(|state| project(state, signin_failure))
+    let mut projected = store.read(|state| project(state, signin_failure));
+    merge_observed_model_rejections(&mut projected, store, crate::tasks::domain::now_ms());
+    projected
 }
 
 fn project(state: &Value, signin_failure: Option<u64>) -> AccountLimits {
@@ -1177,5 +1472,101 @@ mod tests {
         assert_eq!(monthly.remaining_percent, Some(87.5));
 
         server.abort();
+    }
+
+    #[test]
+    fn map_oauth_usage_response_and_observed_rejections_handle_any_dynamic_model_without_hardcoding(
+    ) {
+        let payload = json!({
+            "five_hour": {
+                "utilization": 77.0,
+                "resets_at": "2026-12-28T23:00:00.000000+00:00",
+                "locked_reason": null
+            },
+            "seven_day": {
+                "utilization": 77.0,
+                "resets_at": "2026-12-31T10:00:00.000000+00:00",
+                "locked_reason": null
+            },
+            "seven_day_custom_tier": {
+                "utilization": 40.0,
+                "resets_at": "2026-12-31T10:00:00.000000+00:00",
+                "locked_reason": null
+            },
+            "limits": [
+                {
+                    "is_active": true,
+                    "kind": "weekly_model_cap",
+                    "group": "weekly",
+                    "percent": 100.0,
+                    "resets_at": "2026-12-31T10:00:00.000000+00:00",
+                    "scope": {
+                        "model": {
+                            "id": "arbitrary-model-x",
+                            "display_name": "Arbitrary Model X"
+                        }
+                    }
+                }
+            ]
+        });
+        let now_ms = 1_800_000_000_000u64;
+        let mut mapped = map_oauth_usage_response(&payload, Some("Max 20x".into()), now_ms)
+            .expect("mapped limits");
+        assert_eq!(mapped.ordinary_usage_allowed, Some(true));
+        let custom = mapped.limits[0]
+            .windows
+            .iter()
+            .find(|w| w.id == "seven_day_custom_tier")
+            .expect("dynamic window key must be parsed");
+        assert_eq!(custom.label.as_deref(), Some("Custom Tier"));
+        assert_eq!(custom.remaining, Some(60.0));
+
+        // Scoped `limits[]` entry creates a model-scoped AccountLimit even when `five_hour` exists!
+        assert!(
+            mapped
+                .limits
+                .iter()
+                .any(|b| b.model_id.as_deref() == Some("arbitrary-model-x")),
+            "{mapped:?}"
+        );
+
+        // Runtime rejection on ANY arbitrary model merges into `/api/oauth/usage` until `resetsAt`!
+        let store = ObservedLimitsStore::default();
+        record_model_rejection_at(
+            &store,
+            "claude/brand-new-model-9",
+            "seven_day_overage_included",
+            Some(now_ms + 60_000),
+            now_ms,
+        );
+        merge_observed_model_rejections(&mut mapped, &store, now_ms);
+        assert!(
+            crate::orchestration::is_account_limits_exhausted(
+                &mapped,
+                Some("claude/brand-new-model-9")
+            )
+            .is_some(),
+            "rejected model must report exhausted: {mapped:?}"
+        );
+        assert!(
+            crate::orchestration::is_account_limits_exhausted(
+                &mapped,
+                Some("claude/another-healthy-model")
+            )
+            .is_none(),
+            "other models on the same account must remain healthy: {mapped:?}"
+        );
+        // Once `now_ms` passes `resetsAt`, the rejection expires automatically.
+        let mut after_reset =
+            map_oauth_usage_response(&payload, Some("Max 20x".into()), now_ms + 61_000).unwrap();
+        merge_observed_model_rejections(&mut after_reset, &store, now_ms + 61_000);
+        assert!(
+            crate::orchestration::is_account_limits_exhausted(
+                &after_reset,
+                Some("claude/brand-new-model-9")
+            )
+            .is_none(),
+            "expired model rejection must automatically clear: {after_reset:?}"
+        );
     }
 }

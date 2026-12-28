@@ -14,8 +14,26 @@ impl AcpProvider for ClaudeProvider {
     fn observe_usage_update(store: &ObservedLimitsStore, update: &Value) {
         super::account_limits::observe_usage_update(store, update);
     }
+    fn observe_usage_update_for_model(
+        store: &ObservedLimitsStore,
+        model_id: Option<&str>,
+        update: &Value,
+    ) {
+        super::account_limits::observe_usage_update_for_model(store, model_id, update);
+    }
+    fn observe_turn_end_for_model(store: &ObservedLimitsStore, model_id: Option<&str>) {
+        super::account_limits::observe_turn_end_for_model(store, model_id);
+    }
     fn observe_rpc_error(store: &ObservedLimitsStore, error: &Value) {
         super::account_limits::observe_rpc_error(store, error);
+    }
+    fn observe_model_quota_rejection(
+        store: &ObservedLimitsStore,
+        model_id: Option<&str>,
+        error: Option<&Value>,
+        text: &str,
+    ) {
+        super::account_limits::observe_model_quota_rejection(store, model_id, error, text);
     }
     fn quota_of_rpc_error(
         error: &Value,

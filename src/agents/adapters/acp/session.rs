@@ -244,6 +244,13 @@ pub trait AcpProvider: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
     fn observe_usage_update(_store: &ObservedLimitsStore, _update: &Value) {}
+    fn observe_usage_update_for_model(
+        store: &ObservedLimitsStore,
+        _model_id: Option<&str>,
+        update: &Value,
+    ) {
+        Self::observe_usage_update(store, update);
+    }
     fn observe_notice(_store: &ObservedLimitsStore, _update: &Value) {}
     /// Whether an error notice proves this ACP child's in-memory model catalog
     /// lost the session's active model mapping (for example `agy acp`'s
@@ -259,6 +266,9 @@ pub trait AcpProvider: Send + Sync + 'static {
         None
     }
     fn observe_turn_end(_store: &ObservedLimitsStore) {}
+    fn observe_turn_end_for_model(store: &ObservedLimitsStore, _model_id: Option<&str>) {
+        Self::observe_turn_end(store);
+    }
     /// The agent's own out-of-quota signal in the JSON-RPC `error` it
     /// refused a prompt with, typed by the agent (never the Gateway reading
     /// its prose): `None` for any other refusal.
@@ -266,6 +276,13 @@ pub trait AcpProvider: Send + Sync + 'static {
         None
     }
     fn observe_rpc_error(_store: &ObservedLimitsStore, _error: &Value) {}
+    fn observe_model_quota_rejection(
+        _store: &ObservedLimitsStore,
+        _model_id: Option<&str>,
+        _error: Option<&Value>,
+        _text: &str,
+    ) {
+    }
     fn account_limits<'a>(
         _binary: &'a str,
         _directory: &'a str,
@@ -4407,7 +4424,12 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         match params["update"]["sessionUpdate"].as_str() {
             Some("usage_update") => {
-                P::observe_usage_update(&session.limits_store, &params["update"])
+                let active_model = state.info.model.as_ref().map(|m| m.model_id.clone());
+                P::observe_usage_update_for_model(
+                    &session.limits_store,
+                    active_model.as_deref(),
+                    &params["update"],
+                )
             }
             Some("notice") => {
                 P::observe_notice(&session.limits_store, &params["update"]);
@@ -6130,22 +6152,44 @@ impl<P: AcpProvider> AcpDriver<P> {
                         };
                         if remaining > 0 {
                             if let Err(rejected) = result {
-                                session.state.lock().await.steered_prompt_error =
-                                    Some(prompt_failed::<P>(&rejected));
+                                let mut state = session.state.lock().await;
+                                let active_model =
+                                    state.info.model.as_ref().map(|m| m.model_id.clone());
+                                if rejected
+                                    .error
+                                    .as_ref()
+                                    .and_then(P::quota_of_rpc_error)
+                                    .is_some()
+                                    || crate::orchestration::is_quota_or_capacity_error(
+                                        &rejected.text,
+                                    )
+                                {
+                                    P::observe_model_quota_rejection(
+                                        &session.limits_store,
+                                        active_model.as_deref(),
+                                        rejected.error.as_ref(),
+                                        &rejected.text,
+                                    );
+                                }
+                                state.steered_prompt_error = Some(prompt_failed::<P>(&rejected));
                             }
                             continue;
                         }
                         let normal_end = result.as_ref().is_ok_and(|value| value["stopReason"].as_str() == Some("end_turn"));
-                        if normal_end {
-                            P::observe_turn_end(&session.limits_store);
-                        }
-                        let (refused_permission, steered_error) = {
+                        let (refused_permission, steered_error, active_model) = {
                             let mut state = session.state.lock().await;
                             (
                                 state.refused_permission.take(),
                                 state.steered_prompt_error.take(),
+                                state.info.model.as_ref().map(|m| m.model_id.clone()),
                             )
                         };
+                        if normal_end && steered_error.is_none() {
+                            P::observe_turn_end_for_model(
+                                &session.limits_store,
+                                active_model.as_deref(),
+                            );
+                        }
                         let (status, error) = match result {
                             Ok(value) => match value["stopReason"].as_str() {
                                 Some("cancelled") => (AgentSessionStatus::Interrupted, None),
@@ -6157,7 +6201,25 @@ impl<P: AcpProvider> AcpDriver<P> {
                                 },
                                 _ => (AgentSessionStatus::Unknown, Some(AgentErrorInfo { name: "AcpUnknownStop".into(), message: "ACP returned no recognized stop reason".into(), status: None, retry_after_ms: None })),
                             },
-                            Err(rejected) => (AgentSessionStatus::Failed, Some(prompt_failed::<P>(&rejected))),
+                            Err(rejected) => {
+                                if rejected
+                                    .error
+                                    .as_ref()
+                                    .and_then(P::quota_of_rpc_error)
+                                    .is_some()
+                                    || crate::orchestration::is_quota_or_capacity_error(
+                                        &rejected.text,
+                                    )
+                                {
+                                    P::observe_model_quota_rejection(
+                                        &session.limits_store,
+                                        active_model.as_deref(),
+                                        rejected.error.as_ref(),
+                                        &rejected.text,
+                                    );
+                                }
+                                (AgentSessionStatus::Failed, Some(prompt_failed::<P>(&rejected)))
+                            }
                         };
                         Self::clear_permissions(&session, &mirror, &tx).await;
                         if session.connected.load(Ordering::Acquire) {

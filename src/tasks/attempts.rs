@@ -851,6 +851,53 @@ impl TaskService {
         if let Some(title) = opened.session_title.as_deref() {
             self.session_named(&opened.asid.0, title).await;
         }
+        // Preserve parent-session grouping across child Bot failover attempts so
+        // replacement Bot sessions stay folded under their Lead session instead of
+        // leaking out as top-level project sessions.
+        let mut inherited_parent_asid: Option<String> = None;
+        if let Some(ref pid) = stored.parent {
+            if let Ok(Some(parent_task)) = self.store.get(pid).await {
+                if let TaskBinding::AgentSession { asid: p_asid, .. } = parent_task.binding {
+                    if p_asid != opened.asid.0
+                        && !earlier.iter().any(|r| r.asid.as_deref() == Some(&p_asid))
+                    {
+                        inherited_parent_asid = Some(p_asid);
+                    }
+                }
+            }
+        }
+        if inherited_parent_asid.is_none() {
+            if let Ok(parents) = crate::orchestration::all_session_parents(&state.db).await {
+                inherited_parent_asid = earlier
+                    .iter()
+                    .filter_map(|r| r.asid.as_deref())
+                    .find_map(|old_asid| parents.get(old_asid).cloned())
+                    .filter(|p_asid| {
+                        p_asid != &opened.asid.0
+                            && !earlier.iter().any(|r| r.asid.as_deref() == Some(p_asid))
+                    });
+            }
+        }
+        if let Some(parent_asid) = inherited_parent_asid {
+            let _ = crate::orchestration::record_session_parent(
+                &state.db,
+                opened.asid.0.clone(),
+                parent_asid.clone(),
+                Some(task.0.clone()),
+                now_ms(),
+            )
+            .await;
+            let _ = manager
+                .mirror()
+                .merge_session_fields(
+                    &opened.asid,
+                    crate::agents::adapters::memory_mirror::SessionPatch {
+                        parent_id: Some(parent_asid),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
         let working = TaskChange {
             to: TaskState::Working,
             source: SOURCE.into(),

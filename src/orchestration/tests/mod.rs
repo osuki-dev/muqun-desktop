@@ -1935,3 +1935,116 @@ fn a_run_stored_with_the_workspace_readings_of_its_start_still_loads() {
     let state: super::RunState = serde_json::from_value(stored).unwrap();
     assert_eq!(state, super::RunState::default());
 }
+
+#[test]
+fn dynamic_model_limit_exhausts_only_matching_model_and_matches_any_model_cli_limit_text() {
+    use crate::agents::domain::account_limits::{AccountLimit, AccountLimitWindow, AccountLimits};
+
+    for arbitrary_model in ["Fable", "Mythos 6", "Custom Tier Pro", "Future-Model-X"] {
+        let msg = format!(
+            "You've hit your {arbitrary_model} limit · resets Dec 31, 6pm (Asia/Shanghai). Switch to another model to continue."
+        );
+        assert!(
+            super::is_quota_or_capacity_error(&msg),
+            "must recognize limit text for any model `{arbitrary_model}` without hardcoding"
+        );
+    }
+
+    let limits = AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: 1,
+        ordinary_usage_allowed: Some(true),
+        reset_credits: None,
+        limits: vec![
+            AccountLimit {
+                id: "claude".into(),
+                name: None,
+                provider_ids: Vec::new(),
+                plan_type: Some("Max 20x".into()),
+                model_id: None,
+                credits: None,
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: None,
+                windows: vec![
+                    AccountLimitWindow {
+                        id: "five_hour".into(),
+                        label: None,
+                        unit: "percent".into(),
+                        used: Some(77.0),
+                        limit: Some(100.0),
+                        remaining: Some(23.0),
+                        window_duration_minutes: Some(300),
+                        resets_at_ms: Some(1_800_010_000_000),
+                    },
+                    AccountLimitWindow {
+                        id: "seven_day".into(),
+                        label: None,
+                        unit: "percent".into(),
+                        used: Some(77.0),
+                        limit: Some(100.0),
+                        remaining: Some(23.0),
+                        window_duration_minutes: Some(10_080),
+                        resets_at_ms: Some(1_800_200_000_000),
+                    },
+                    AccountLimitWindow {
+                        id: "seven_day_custommodel".into(),
+                        label: Some("Custommodel".into()),
+                        unit: "percent".into(),
+                        used: Some(100.0),
+                        limit: Some(100.0),
+                        remaining: Some(0.0),
+                        window_duration_minutes: Some(10_080),
+                        resets_at_ms: Some(1_800_200_000_000),
+                    },
+                ],
+            },
+            AccountLimit {
+                id: "claude-model:rejected-alpha".into(),
+                name: Some("Rejected Alpha".into()),
+                provider_ids: Vec::new(),
+                plan_type: None,
+                model_id: Some("provider/rejected-alpha".into()),
+                credits: None,
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: Some("seven_day_overage_included".into()),
+                windows: vec![AccountLimitWindow {
+                    id: "model_rejected-alpha".into(),
+                    label: Some("Rejected Alpha".into()),
+                    unit: "percent".into(),
+                    used: Some(100.0),
+                    limit: Some(100.0),
+                    remaining: Some(0.0),
+                    window_duration_minutes: None,
+                    resets_at_ms: Some(1_800_200_000_000),
+                }],
+            },
+        ],
+    };
+
+    for exhausted_model in ["claude/custommodel", "claude/rejected-alpha"] {
+        let ex = super::is_account_limits_exhausted(&limits, Some(exhausted_model))
+            .unwrap_or_else(|| panic!("{exhausted_model} must be exhausted"));
+        assert!(
+            !ex.1,
+            "model-scoped exhaustion for {exhausted_model} must not mark entire agent exhausted"
+        );
+        assert_eq!(
+            super::account_limits_min_remaining_pct(&limits, Some(exhausted_model)),
+            Some(0.0)
+        );
+    }
+
+    for healthy_model in ["claude/default", "claude/other-model"] {
+        assert_eq!(
+            super::is_account_limits_exhausted(&limits, Some(healthy_model)),
+            None
+        );
+        assert_eq!(
+            super::account_limits_min_remaining_pct(&limits, Some(healthy_model)),
+            Some(23.0)
+        );
+    }
+}

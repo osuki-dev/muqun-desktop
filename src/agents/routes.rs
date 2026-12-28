@@ -3726,18 +3726,22 @@ pub async fn get_global_agent_catalog(
 // Global route handlers
 // ---------------------------------------------------------------------------
 
-async fn filter_superseded_bot_sessions(
+pub(crate) async fn filter_superseded_bot_sessions(
     state: &AppState,
     sessions: &mut Vec<super::domain::AgentSessionInfo>,
 ) {
-    if let Ok(superseded) =
-        crate::orchestration::bots::store::superseded_bot_sessions(&state.db).await
-    {
-        if !superseded.is_empty() {
-            sessions.retain(|s| {
-                !superseded.contains(&(s.agent_id.to_ascii_lowercase(), s.asid.0.clone()))
-            });
-        }
+    if sessions.is_empty() {
+        return;
+    }
+    let mut superseded = crate::orchestration::bots::store::superseded_bot_sessions(&state.db)
+        .await
+        .unwrap_or_default();
+    if let Ok(dead_attempts) = crate::orchestration::superseded_attempt_sessions(&state.db).await {
+        superseded.extend(dead_attempts.into_keys());
+    }
+    if !superseded.is_empty() {
+        sessions
+            .retain(|s| !superseded.contains(&(s.agent_id.to_ascii_lowercase(), s.asid.0.clone())));
     }
 }
 
@@ -4450,6 +4454,7 @@ async fn do_list_agent_session_descendants(
                     }
                 };
                 append_linked_children(state, &q, Some(kind), &mut list).await;
+                filter_superseded_bot_sessions(state, &mut list).await;
                 apply_session_parent_links(state, &mut list).await;
                 list.retain(|info| q.keeps_parent(info.parent_id.as_deref()));
                 any_success = true;

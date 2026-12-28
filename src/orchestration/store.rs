@@ -374,23 +374,237 @@ pub(crate) async fn record_session_parent(
     .await
 }
 
+fn has_sqlite_table(db: &rusqlite::Connection, name: &str) -> bool {
+    db.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        [name],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn would_create_parent_cycle(
+    parents: &std::collections::HashMap<String, String>,
+    child: &str,
+    candidate_parent: &str,
+) -> bool {
+    if child == candidate_parent {
+        return true;
+    }
+    let mut cursor = candidate_parent;
+    let mut hops = 0usize;
+    while let Some(next) = parents.get(cursor) {
+        if next == child {
+            return true;
+        }
+        cursor = next;
+        hops += 1;
+        if hops > 64 {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct AttemptTopology {
+    parents: std::collections::HashMap<String, String>,
+    /// Dead/superseded empty takeover attempt sessions `(agent_lower, dead_asid) -> canonical_asid`
+    /// that failed or were replaced without delegating any children of their own.
+    superseded_dead: std::collections::HashMap<(String, String), String>,
+}
+
+fn resolve_attempt_topology(db: &rusqlite::Connection) -> rusqlite::Result<AttemptTopology> {
+    let mut out = AttemptTopology::default();
+    let mut task_to_parent: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut parents_with_children: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    if has_sqlite_table(db, "session_parent_links") {
+        let mut stmt = db.prepare(
+            "SELECT child_asid, parent_asid, task_id FROM session_parent_links LIMIT 4000",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for item in rows {
+            let (child, parent, task_id) = item?;
+            if !child.is_empty() && !parent.is_empty() && child != parent {
+                out.parents.insert(child, parent.clone());
+                parents_with_children.insert(parent.clone());
+                if let Some(tid) = task_id.filter(|s| !s.is_empty()) {
+                    task_to_parent.entry(tid).or_insert(parent);
+                }
+            }
+        }
+    }
+
+    if !has_sqlite_table(db, "task_attempts") {
+        return Ok(out);
+    }
+
+    #[derive(Clone)]
+    struct Row {
+        agent: String,
+        asid: String,
+        ended_ms: Option<i64>,
+        end_reason: Option<String>,
+    }
+
+    let mut by_task: Vec<(String, Vec<Row>)> = Vec::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT task_id, agent, asid, ended_ms, end_reason \
+             FROM task_attempts \
+             WHERE asid IS NOT NULL AND asid != '' \
+             ORDER BY task_id ASC, n ASC \
+             LIMIT 8000",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Row {
+                    agent: r.get::<_, String>(1)?,
+                    asid: r.get::<_, String>(2)?,
+                    ended_ms: r.get::<_, Option<i64>>(3)?,
+                    end_reason: r.get::<_, Option<String>>(4)?,
+                },
+            ))
+        })?;
+        for item in rows {
+            let (task_id, row) = item?;
+            if let Some(last) = by_task.last_mut().filter(|(tid, _)| *tid == task_id) {
+                if !last.1.iter().any(|existing| existing.asid == row.asid) {
+                    last.1.push(row);
+                }
+            } else {
+                by_task.push((task_id, vec![row]));
+            }
+        }
+    }
+
+    let has_tasks = has_sqlite_table(db, "tasks");
+    for (task_id, attempts) in by_task {
+        if attempts.is_empty() {
+            continue;
+        }
+        let own_asids: std::collections::HashSet<&str> =
+            attempts.iter().map(|r| r.asid.as_str()).collect();
+        let mut external_parent = task_to_parent
+            .get(&task_id)
+            .filter(|p| !own_asids.contains(p.as_str()))
+            .cloned()
+            .or_else(|| {
+                attempts.iter().find_map(|r| {
+                    out.parents
+                        .get(&r.asid)
+                        .filter(|p| !own_asids.contains(p.as_str()))
+                        .cloned()
+                })
+            });
+        if external_parent.is_none() && has_tasks {
+            external_parent = db
+                .query_row(
+                    "SELECT json_extract(p.binding, '$.asid') \
+                     FROM tasks t \
+                     JOIN tasks p ON p.id = t.parent_task_id \
+                     WHERE t.id = ?1 AND json_extract(p.binding, '$.kind') = 'agent_session'",
+                    [&task_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .flatten()
+                .filter(|p| !p.is_empty() && !own_asids.contains(p.as_str()));
+        }
+
+        // Canonical session of `task_id`: latest live -> latest completed ->
+        // latest owning children -> first attempt (`n = 1`).
+        let canonical_idx = attempts
+            .iter()
+            .rposition(|r| r.ended_ms.is_none())
+            .or_else(|| {
+                attempts
+                    .iter()
+                    .rposition(|r| r.end_reason.as_deref() == Some("completed"))
+            })
+            .or_else(|| {
+                attempts
+                    .iter()
+                    .rposition(|r| parents_with_children.contains(&r.asid))
+            })
+            .unwrap_or(0);
+        let canonical_asid = attempts[canonical_idx].asid.clone();
+
+        if let Some(ext_parent) = external_parent {
+            for (idx, row) in attempts.iter().enumerate() {
+                if idx != canonical_idx
+                    && row.ended_ms.is_some()
+                    && row.end_reason.as_deref() != Some("completed")
+                    && !parents_with_children.contains(&row.asid)
+                {
+                    out.superseded_dead.insert(
+                        (row.agent.to_ascii_lowercase(), row.asid.clone()),
+                        canonical_asid.clone(),
+                    );
+                } else if !would_create_parent_cycle(&out.parents, &row.asid, &ext_parent) {
+                    out.parents
+                        .entry(row.asid.clone())
+                        .or_insert_with(|| ext_parent.clone());
+                }
+            }
+            continue;
+        }
+
+        if attempts.len() < 2 {
+            continue;
+        }
+        for (idx, row) in attempts.iter().enumerate() {
+            if idx == canonical_idx || row.asid == canonical_asid {
+                continue;
+            }
+            let dead_empty = row.ended_ms.is_some()
+                && row.end_reason.as_deref() != Some("completed")
+                && !parents_with_children.contains(&row.asid);
+            if dead_empty {
+                out.superseded_dead.insert(
+                    (row.agent.to_ascii_lowercase(), row.asid.clone()),
+                    canonical_asid.clone(),
+                );
+            } else if !would_create_parent_cycle(&out.parents, &row.asid, &canonical_asid) {
+                out.parents
+                    .entry(row.asid.clone())
+                    .or_insert_with(|| canonical_asid.clone());
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 pub(crate) async fn all_session_parents(
     db: &SqliteStore,
 ) -> anyhow::Result<std::collections::HashMap<String, String>> {
-    db.call(|db| {
-        let mut stmt =
-            db.prepare("SELECT child_asid, parent_asid FROM session_parent_links LIMIT 2000")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let mut map = std::collections::HashMap::new();
-        for item in rows {
-            let (child, parent) = item?;
-            if !child.is_empty() && !parent.is_empty() && child != parent {
-                map.insert(child, parent);
-            }
-        }
-        Ok(map)
-    })
-    .await
+    db.call(|db| Ok(resolve_attempt_topology(db)?.parents))
+        .await
+}
+
+/// Empty failed/superseded takeover attempt sessions `(agent_lower, dead_asid) -> canonical_asid`
+/// that must not appear as duplicate root rows in App, Desktop, or MCP listings.
+pub(crate) async fn superseded_attempt_sessions(
+    db: &SqliteStore,
+) -> anyhow::Result<std::collections::HashMap<(String, String), String>> {
+    db.call(|db| Ok(resolve_attempt_topology(db)?.superseded_dead))
+        .await
 }
 
 #[cfg(test)]
@@ -487,5 +701,108 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.tasks.run_of(&under_filed).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn multi_attempt_topology_hides_dead_quota_attempts_folds_prior_lead_and_keeps_bot_parent(
+    ) {
+        let state = test_state("admin", vec![test_device("owner", "token")]);
+        // Lead task `t_lead` has attempt 1 (`d242d764`, owning 1 child Bot `bot_a1`)
+        // plus 3 dead 3-second quota/failed takeover attempts (`ee37dda4`, `d16db9b7`, `e2c84419`).
+        super::record_session_parent(
+            &state.db,
+            "bot_a1".into(),
+            "d242d764".into(),
+            Some("t_bot_failover".into()),
+            10,
+        )
+        .await
+        .unwrap();
+        state
+            .db
+            .call(|c| {
+                for (n, asid, reason) in [
+                    (1, "d242d764", "quota"),
+                    (2, "ee37dda4", "quota"),
+                    (3, "d16db9b7", "failed"),
+                    (4, "e2c84419", "quota"),
+                ] {
+                    c.execute(
+                        "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, end_reason) \
+                         VALUES('t_lead', ?1, 'claude', ?2, ?3, ?4, ?5)",
+                        rusqlite::params![n, asid, n * 10, n * 10 + 3, reason],
+                    )?;
+                }
+                // Child Bot `t_bot_failover` failed over from `bot_a1` (ended) to live `bot_a2`.
+                c.execute(
+                    "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, end_reason) \
+                     VALUES('t_bot_failover', 1, 'claude', 'bot_a1', 10, 15, 'quota')",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, end_reason) \
+                     VALUES('t_bot_failover', 2, 'opencode', 'bot_a2', 16, NULL, NULL)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let dead = super::superseded_attempt_sessions(&state.db).await.unwrap();
+        let parents = super::all_session_parents(&state.db).await.unwrap();
+
+        // All 3 dead quota-failed takeover attempts of `t_lead` are hidden and mapped to `d242d764`,
+        // while `d242d764` itself remains the sole root session!
+        for dead_asid in ["ee37dda4", "d16db9b7", "e2c84419"] {
+            assert_eq!(
+                dead.get(&("claude".into(), dead_asid.into()))
+                    .map(String::as_str),
+                Some("d242d764"),
+                "expected {dead_asid} in superseded_attempt_sessions: {dead:?}"
+            );
+        }
+        assert!(!dead.contains_key(&("claude".into(), "d242d764".into())));
+        assert!(!parents.contains_key("d242d764"));
+
+        // Child Bot failover: `bot_a2` inherits `parent_asid = d242d764` (never leaks to root!),
+        // and dead `bot_a1` is marked superseded.
+        assert_eq!(parents.get("bot_a2").map(String::as_str), Some("d242d764"));
+        assert_eq!(
+            dead.get(&("claude".into(), "bot_a1".into()))
+                .map(String::as_str),
+            Some("bot_a2")
+        );
+
+        // Now `attempt 5` (`codex_live`) takes over `t_lead` live:
+        // `d242d764` (which owns child Bots) folds under `codex_live` (`parent_id = codex_live`),
+        // and `codex_live` becomes the single root session!
+        state
+            .db
+            .call(|c| {
+                c.execute(
+                    "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, end_reason) \
+                     VALUES('t_lead', 5, 'codex', 'codex_live', 60, NULL, NULL)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let dead_after = super::superseded_attempt_sessions(&state.db).await.unwrap();
+        let parents_after = super::all_session_parents(&state.db).await.unwrap();
+        assert!(!parents_after.contains_key("codex_live"));
+        assert_eq!(
+            parents_after.get("d242d764").map(String::as_str),
+            Some("codex_live")
+        );
+        for dead_asid in ["ee37dda4", "d16db9b7", "e2c84419"] {
+            assert_eq!(
+                dead_after
+                    .get(&("claude".into(), dead_asid.into()))
+                    .map(String::as_str),
+                Some("codex_live")
+            );
+        }
     }
 }
