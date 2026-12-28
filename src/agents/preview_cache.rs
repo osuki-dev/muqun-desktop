@@ -143,10 +143,18 @@ fn encode_bounded_preview(
     max_items: usize,
     max_bytes: usize,
 ) -> Option<String> {
-    let start = snapshot.timeline.len().saturating_sub(max_items);
+    let filtered: Vec<_> = snapshot
+        .timeline
+        .iter()
+        .filter(|item| !crate::tasks::transcript::is_always_hidden_row(item))
+        .collect();
+    let start = filtered.len().saturating_sub(max_items);
     let mut preview = AgentSessionSnapshot {
         info: snapshot.info.clone(),
-        timeline: snapshot.timeline[start..].to_vec(),
+        timeline: filtered[start..]
+            .iter()
+            .map(|item| (*item).clone())
+            .collect(),
         permissions: Vec::new(),
         forms: Vec::new(),
         inbox: Vec::new(),

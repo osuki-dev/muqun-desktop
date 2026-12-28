@@ -374,16 +374,10 @@ pub(crate) async fn admit(
     remote: bool,
 ) -> Result<Option<String>, Refusal> {
     let Some(standing) = standing(state, caller, caller_asid, parent_task_id).await else {
-        if spec.purpose == WorkPurpose::Review {
-            return Err(Refusal::Pool(PoolRefusal::new(
-                PoolReason::Unplaced,
-                "Review delegation requires an active Shepherd run and its configured strong pool"
-                    .into(),
-            )));
-        }
-        // A person can continue the Lead's conversation after a run ends.
-        // Its next delegation is ordinary work, but the saved Bot selection
-        // still applies; stale model arguments in its context are not settings.
+        // A person can continue the Lead's conversation after a run ends (or in
+        // an ordinary Lead conversation without an active Shepherd run).
+        // `WorkPurpose::Review` selects from the configured `shepherd_pool`,
+        // while ordinary work selects from `agent_pool`.
         let current = super::pools::for_caller(&state.db, caller_asid, parent_task_id)
             .await
             .map_err(|_| {
@@ -392,6 +386,55 @@ pub(crate) async fn admit(
                     "Current Bot settings could not be read; no Bot was started".into(),
                 ))
             })?;
+        if spec.purpose == WorkPurpose::Review {
+            if current.shepherd_pool.is_empty() {
+                if current.rev > 0 || request.agent_id.is_none() {
+                    return Err(Refusal::Pool(PoolRefusal::new(
+                        PoolReason::Unplaced,
+                        "Review requires a configured Shepherd pool; no coding Bot was started"
+                            .into(),
+                    )));
+                }
+                return Ok(None);
+            }
+            let here = Here::of(state);
+            let health =
+                super::candidates::probe_specs(state, current.shepherd_pool.clone(), false).await;
+            let pool = &current.shepherd_pool;
+            let req_agent = normalized_opt(request.agent_id.as_deref());
+            let req_model = normalized_opt(request.model.as_deref());
+            let matches_request = |entry: &&ReviewerSpec| -> bool {
+                req_agent.is_none_or(|agent| agent.eq_ignore_ascii_case(&entry.agent))
+                    && req_model.is_none_or(|model| {
+                        entry
+                            .model
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case(model))
+                    })
+                    && here.bound(entry).allows(remote, request.machine.as_deref())
+            };
+            let usable: Vec<&ReviewerSpec> = super::candidates::usable_in_order(pool, &health, &[])
+                .into_iter()
+                .filter(matches_request)
+                .collect();
+            let selected = usable
+                .into_iter()
+                .next()
+                .or_else(|| pool.iter().find(matches_request))
+                .ok_or_else(|| {
+                    Refusal::Pool(PoolRefusal::new(
+                        PoolReason::Unplaced,
+                        "No matching model in the Shepherd pool is available for review; no coding Bot was started"
+                            .into(),
+                    ))
+                })?;
+            request.agent_id = Some(selected.agent.clone());
+            request.model = selected.model.clone();
+            if request.variant.is_none() {
+                request.variant = selected.variant.clone();
+            }
+            return Ok(None);
+        }
         if current.rev > 0 {
             let here = Here::of(state);
             let health =
@@ -2099,5 +2142,52 @@ mod admission_tests {
             admit(&state, &caller(&frozen, Role::Lead)).await,
             Err(RUN_PAUSED.into())
         );
+    }
+
+    #[tokio::test]
+    async fn review_delegation_without_active_run_selects_from_configured_shepherd_pool() {
+        let state = crate::test_state("admin", Vec::new());
+        super::super::settings::write(
+            &state.db,
+            super::super::settings::Patch {
+                shepherd_pool: Some(vec![ReviewerSpec {
+                    agent: "claude".into(),
+                    model: Some("claude/fable".into()),
+                    variant: Some("high".into()),
+                    machine: None,
+                }]),
+                agent_pool: Some(vec![opencode()]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+
+        let mut request = DelegateRequest {
+            goal: "review passkey gate".into(),
+            ..Default::default()
+        };
+        let review_spec = WorkSpec {
+            purpose: WorkPurpose::Review,
+            ..Default::default()
+        };
+        let run_id = admit_delegation(
+            &state,
+            None,
+            Some("ordinary-lead-session"),
+            None,
+            &mut request,
+            &review_spec,
+            false,
+        )
+        .await
+        .expect(
+            "review delegation without an active Shepherd run should use configured shepherd_pool",
+        );
+        assert!(run_id.is_none());
+        assert_eq!(request.agent_id.as_deref(), Some("claude"));
+        assert_eq!(request.model.as_deref(), Some("claude/fable"));
+        assert_eq!(request.variant.as_deref(), Some("high"));
     }
 }

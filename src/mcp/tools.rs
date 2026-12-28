@@ -1244,7 +1244,8 @@ pub(crate) struct SessionsListArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct SessionsReadArgs {
-    /// Target conversation session ID (asid) from sessions.list.
+    /// Target session selector: accepts session ID (`asid`), session title (e.g. `"Osuki 商家运营 App"`), Named Bot name/ID, or `task_id` (`"t_..."`). Also accepts JSON alias `"to"`.
+    #[serde(alias = "to")]
     pub asid: String,
     /// Optional agent_id hint when reading an unrouted dormant session.
     #[serde(default)]
@@ -1276,7 +1277,8 @@ pub(crate) struct SessionsMoveArgs {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct SessionsSendArgs {
-    /// Target conversation session ID (asid) to deliver the message to.
+    /// Target session selector: accepts session ID (`asid`), session title (e.g. `"Osuki 商家运营 App"`), Named Bot name/ID, or `task_id` (`"t_..."`) directly without needing `sessions.list` first. Also accepts JSON alias `"to"`.
+    #[serde(alias = "to")]
     pub asid: String,
     /// Non-empty message text (up to 32 KiB) delivered silently into the target agent's context inside a `<muqun-agent-message>` envelope (hidden from the human chat UI).
     pub message: String,
@@ -1289,7 +1291,7 @@ pub(crate) struct SessionsSendArgs {
     /// Delivery mode when the target session is busy: "queue" (default, runs after its active turn finishes) or "steer" (injects into the active turn if supported).
     #[serde(default)]
     pub delivery: Option<String>,
-    /// Optional caller-chosen key (1..=96 `[A-Za-z0-9._-]`) to deduplicate retries. When omitted, a 90-second automatic fingerprint prevents accidental double delivery.
+    /// Optional caller-chosen key (1..=96 `[A-Za-z0-9._-]`) to deduplicate retries. When omitted, a 15-second automatic fingerprint prevents accidental double delivery.
     #[serde(default)]
     pub idempotency_key: Option<String>,
     /// Optional one-shot completion callback (default false). When true on a local attributed send, delivers one silent `<muqun-agent-notice kind="session_idle">` with the target's last assistant response once the target returns to Idle.
@@ -5056,7 +5058,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "sessions.read",
-        description = "Read recent messages and status of any conversation session by asid on this computer or a linked machine (machine: \"mini\" etc.). Supports cursor for incremental reads.",
+        description = "Read recent messages and status of any conversation session by asid, session title, Named Bot name, or task_id on this computer or a linked machine (machine: \"mini\" etc.). Supports cursor for incremental reads.",
         annotations(title = "Read session", read_only_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn sessions_read(
@@ -5181,7 +5183,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "sessions.send",
-        description = "Send a silent cross-session message directly to another agent session by asid on this computer or a linked machine (machine: \"mini\" etc.), wrapped in a `<muqun-agent-message>` envelope and hidden from the human chat UI. Defaults to delivery: \"queue\" (waits for an active turn to finish) or pass delivery: \"steer\" where supported. Pass idempotency_key to deduplicate retries, or notify_when_idle: true for a one-shot silent callback when the target finishes its turn.",
+        description = "Send a silent cross-session message directly to another agent session by asid, session title (e.g. \"Osuki 商家运营 App\"), Named Bot name, or task_id on this computer or a linked machine (machine: \"mini\" etc.), wrapped in a `<muqun-agent-message>` envelope and hidden from the human chat UI. Available to Leads and local Bots alike. Defaults to delivery: \"queue\" (waits for an active turn to finish) or pass delivery: \"steer\" where supported. Pass notify_when_idle: true for a one-shot silent callback when the target finishes its turn.",
         annotations(
             title = "Send to session",
             read_only_hint = false,

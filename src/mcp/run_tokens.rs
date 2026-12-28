@@ -98,8 +98,10 @@ INSERT OR IGNORE INTO run_token_sessions(token_id, agent_id, asid, created_ms)
 /// a task-session token's, so no label-keyed path takes one for the other.
 const LABEL_SUFFIX: &str = " (run session)";
 
-/// What a Bot, reviewer or verifier may call: its own work, never more work
-/// for someone else (no delegate, send, wait or cancel).
+/// What a Bot, reviewer or verifier may call: its own work plus cross-session
+/// discovery and silent agent-to-agent messaging (`sessions.list`,
+/// `sessions.read`, `sessions.send`), never delegating or managing tasks
+/// (`tasks.delegate`, `tasks.send`, `tasks.wait`, `tasks.cancel`).
 pub(crate) const BOT_TOOLS: &[&str] = &[
     "exec.run",
     "tasks.read",
@@ -107,6 +109,9 @@ pub(crate) const BOT_TOOLS: &[&str] = &[
     "skills.read",
     "hub.search_tools",
     "hub.call_tool",
+    "sessions.list",
+    "sessions.read",
+    "sessions.send",
 ];
 
 /// The gateway's listen address, from which the `/mcp` address run sessions

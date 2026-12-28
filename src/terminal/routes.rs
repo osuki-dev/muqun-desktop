@@ -1360,6 +1360,21 @@ async fn deliver_agent_completion(state: &AppState, asid: &str) {
     {
         return;
     }
+    if snapshot.as_ref().is_some_and(|snap| {
+        snap.timeline
+            .iter()
+            .rev()
+            .find(|item| item.role == agents::TimelineRole::User)
+            .is_some_and(|item| {
+                matches!(
+                    &item.part,
+                    agents::AgentPart::Text { text }
+                        if crate::tasks::transcript::is_agent_message_envelope(text)
+                )
+            })
+    }) {
+        return;
+    }
     let agent_id = manager.agent().kind();
     let title = info.and_then(|info| {
         crate::connectivity::push::push_session_title(&info.title, asid, agent_id)

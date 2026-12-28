@@ -1004,8 +1004,24 @@ async fn refresh(
         // `peer_reachable`/`peer_last_seen_ms` (§10.12) reach the phone and
         // a blocked `tasks.wait` wakes to them.
         Err(error) => {
-            if matches!(error, PeerError::Unreachable(_) | PeerError::NoAnswer(_)) {
-                state.peers.presence.down(&peer.peer_id);
+            match error {
+                PeerError::Unreachable(_) => {
+                    state.peers.presence.down(&peer.peer_id);
+                }
+                PeerError::NoAnswer(_) => {
+                    let probe_alive = match PeerClient::for_peer_probe(peer) {
+                        Ok(probe) => tokio::time::timeout(Duration::from_secs(3), probe.ping())
+                            .await
+                            .is_ok_and(|res| res.is_ok()),
+                        Err(_) => false,
+                    };
+                    if probe_alive {
+                        state.peers.mark_seen(&peer.peer_id).await;
+                    } else {
+                        state.peers.presence.down(&peer.peer_id);
+                    }
+                }
+                _ => {}
             }
             state.tasks.republish(mirror).await;
             Some(false)
