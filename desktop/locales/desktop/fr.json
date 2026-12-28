@@ -1787,5 +1787,8 @@
   "Halo": "Halo",
   "Outline": "Contour",
   "Config sync": "Synchro config",
-  "MCP capability": "Capacité MCP"
+  "MCP capability": "Capacité MCP",
+  "Continue with another agent": "Continuer avec un autre agent",
+  "Handed over to another agent": "Transféré à un autre agent",
+  "Sign-in expired": "Connexion expirée"
 }

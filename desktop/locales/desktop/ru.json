@@ -1787,5 +1787,8 @@
   "Halo": "Ореол",
   "Outline": "Контур",
   "Config sync": "Синхронизация настроек",
-  "MCP capability": "Возможность MCP"
+  "MCP capability": "Возможность MCP",
+  "Continue with another agent": "Продолжить с другим агентом",
+  "Handed over to another agent": "Передано другому агенту",
+  "Sign-in expired": "Срок входа истёк"
 }

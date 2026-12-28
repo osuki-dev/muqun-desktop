@@ -2912,6 +2912,232 @@ fn model_led_run_suppresses_unused_reviewer_and_recommended_setup_skips_low_quot
     assert_eq!(recovered.as_ref(), full_reply_text);
 }
 
+#[test]
+fn sign_in_expired_timeline_overrides_done_shepherd_banner_and_manual_handover_preserves_progress()
+{
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.agents = vec![
+        test_agent("claude", "Claude Code"),
+        test_agent("codex", "Codex"),
+        test_agent("opencode", "OpenCode"),
+        test_agent("cursor", "Cursor"),
+    ];
+    let mut sess = test_session("sess-auth-1", "claude", "第三次验证文档");
+    sess.directory = Some("/home/ryu/Work/osuki".into());
+    sess.status = AgentSessionStatus::Idle;
+    let mut prose_sess = test_session("sess-prose-ok", "claude", "Auth bug discussion");
+    prose_sess.status = AgentSessionStatus::Idle;
+    s.sessions = vec![sess, prose_sess];
+    s.selected = Some("sess-auth-1".into());
+    s.cfg.ui.mao.shepherd_pool = vec![MaoRoleConfig {
+        agent: "codex".into(),
+        model: Some(ModelRef {
+            provider_id: "openai".into(),
+            model_id: "gpt-6.3-astra".into(),
+            variant: Some("high".into()),
+        }),
+        machine: None,
+    }];
+    // Mark cursor exhausted so manual handover excludes it while keeping codex + opencode.
+    s.account_limits.insert(
+        "cursor".into(),
+        Some(serde_json::json!({
+            "status": "available",
+            "observed_at_ms": 1,
+            "ordinary_usage_allowed": false,
+            "limits": []
+        })),
+    );
+
+    // Earlier Shepherd turn on this session finished (`Approved` / `Done`), which previously
+    // masked any subsequent quota or sign-in failure banner when the user kept chatting.
+    s.orchestration.runs = vec![MaoRun {
+        id: "o_done_prev".into(),
+        coder_asid: "sess-auth-1".into(),
+        coder: MaoRole {
+            agent: "claude".into(),
+            model: None,
+            machine: None,
+        },
+        phase: MaoPhase::Approved {
+            round: 1,
+            summary: "Completed, not verified".into(),
+        },
+        updated_ms: 100,
+        ..Default::default()
+    }];
+
+    let user_msg: muqun_gateway::agents::TimelineItem = serde_json::from_value(serde_json::json!({
+        "id": "u-1",
+        "message_id": "mu-1",
+        "role": "user",
+        "part": { "type": "text", "text": "跑完合并前检查并更新 test 环境" },
+        "updated_ms": 101u64,
+        "seq": 1u64,
+    }))
+    .unwrap();
+    let real_progress: muqun_gateway::agents::TimelineItem =
+        serde_json::from_value(serde_json::json!({
+            "id": "a-1",
+            "message_id": "ma-1",
+            "role": "assistant",
+            "part": {
+                "type": "text",
+                "text": "合并前的全套检查通过了（8,001 项测试，0 失败），现在合并到主线。"
+            },
+            "updated_ms": 102u64,
+            "seq": 2u64,
+        }))
+        .unwrap();
+    let auth_err: muqun_gateway::agents::TimelineItem = serde_json::from_value(serde_json::json!({
+        "id": "a-2",
+        "message_id": "ma-2",
+        "role": "assistant",
+        "part": {
+            "type": "text",
+            "text": "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again, or use claude setup-token and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs"
+        },
+        "updated_ms": 103u64,
+        "seq": 3u64,
+    }))
+    .unwrap();
+    s.timelines
+        .entry("sess-auth-1".into())
+        .or_default()
+        .replace(vec![user_msg, real_progress, auth_err]);
+
+    let k = Kit::neutral(true);
+    let normal_prose: muqun_gateway::agents::TimelineItem =
+        serde_json::from_value(serde_json::json!({
+            "id": "p-1",
+            "message_id": "mp-1",
+            "role": "assistant",
+            "part": {
+                "type": "text",
+                "text": "Fixed the quota display and 401 unauthorized handling in auth.rs; all tests pass."
+            },
+            "updated_ms": 99u64,
+            "seq": 1u64,
+        }))
+        .unwrap();
+    s.timelines
+        .entry("sess-prose-ok".into())
+        .or_default()
+        .replace(vec![normal_prose]);
+    assert!(
+        session_banner_for(&s, &k, "sess-prose-ok", false).is_none(),
+        "normal idle assistant prose mentioning quota or 401 must not trigger a switch banner"
+    );
+    assert!(
+        session_banner_for(&s, &k, "sess-auth-1", false).is_some(),
+        "sign-in expired session must render switch banner even over Done Shepherd run"
+    );
+    let (tx_rt, _rx_rt) = crate::model::commands::channel();
+    let mut rt_state = UiState::new(tx_rt);
+    rt_state.cfg = s.cfg.clone();
+    rt_state.agents = s.agents.clone();
+    rt_state.sessions = s.sessions.clone();
+    rt_state.selected = s.selected.clone();
+    rt_state.account_limits = s.account_limits.clone();
+    rt_state.orchestration.runs = s.orchestration.runs.clone();
+    if let Some(tl) = s.timelines.get("sess-auth-1") {
+        rt_state
+            .timelines
+            .entry("sess-auth-1".into())
+            .or_default()
+            .replace(tl.items.clone());
+    }
+    let mut rt = rune::Runtime::new(
+        rt_state,
+        |state: &UiState, _: &mut rune::Cx<UiState>| {
+            let kit = Kit::neutral(true);
+            session_banner_for(state, &kit, "sess-auth-1", false).unwrap_or_else(rune::el)
+        },
+        (960.0, 60.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let keys: Vec<String> = rt.elements().into_iter().filter_map(|n| n.key).collect();
+    assert!(
+        keys.iter().any(|k| k == "mao-quota-switch-banner"),
+        "expected mao-quota-switch-banner over Done Shepherd banner, got {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|k| k == "mao-quota-switch-btn"),
+        "expected 1-click Switch button in banner, got {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k == "mao-banner-phase"),
+        "passive Done Shepherd banner must not mask active sign-in expiry switch banner"
+    );
+
+    let handovers = available_handover_roles(&s, "claude");
+    let handover_agents: Vec<&str> = handovers.iter().map(|r| r.agent.as_str()).collect();
+    assert_eq!(handover_agents, vec!["codex", "opencode"]);
+    assert!(
+        handover_role_menu_label(&s, &handovers[0]).contains("Codex"),
+        "menu label should identify target agent and configured model"
+    );
+
+    // Clicking Switch hands over to Codex with the real assistant progress, not the auth error.
+    switch_session_to_fallback(&mut s, "sess-auth-1");
+    let mut saw_auth_handoff = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Compose(ComposeCommand::Submit {
+            target: Target::New {
+                agent, model, cwd, ..
+            },
+            deliver: Deliver::Prompt(prompt),
+            ..
+        }) = cmd
+        {
+            assert_eq!(agent, "codex");
+            assert_eq!(
+                model.as_ref().map(|m| m.model_id.as_str()),
+                Some("gpt-6.3-astra")
+            );
+            assert_eq!(cwd, PathBuf::from("/home/ryu/Work/osuki"));
+            assert!(
+                prompt.contains("lost authentication / sign-in session"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("8,001 项测试，0 失败"), "{prompt}");
+            assert!(
+                !prompt.contains("Failed to authenticate"),
+                "handoff progress must skip trailing auth error lines: {prompt}"
+            );
+            saw_auth_handoff = true;
+        }
+    }
+    assert!(saw_auth_handoff);
+
+    // Manual "Continue with another agent" handover works on any healthy idle session.
+    switch_session_to_role(
+        &mut s,
+        "sess-auth-1",
+        handovers[1].clone(),
+        SwitchReasonKind::Manual,
+    );
+    let mut saw_manual_handoff = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Compose(ComposeCommand::Submit {
+            target: Target::New { agent, .. },
+            deliver: Deliver::Prompt(prompt),
+            ..
+        }) = cmd
+        {
+            assert_eq!(agent, "opencode");
+            assert!(
+                prompt.contains("Handing over this ongoing session from Claude Code to OpenCode."),
+                "{prompt}"
+            );
+            saw_manual_handoff = true;
+        }
+    }
+    assert!(saw_manual_handoff);
+}
+
 mod control;
 mod intake;
 mod items;

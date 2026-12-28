@@ -1787,5 +1787,8 @@
   "Halo": "แสงฟุ้ง",
   "Outline": "เส้นขอบ",
   "Config sync": "ซิงค์การตั้งค่า",
-  "MCP capability": "ความสามารถ MCP"
+  "MCP capability": "ความสามารถ MCP",
+  "Continue with another agent": "ดำเนินการต่อด้วยเอเจนต์อื่น",
+  "Handed over to another agent": "ส่งต่อให้เอเจนต์อื่นแล้ว",
+  "Sign-in expired": "การลงชื่อเข้าใช้หมดอายุ"
 }

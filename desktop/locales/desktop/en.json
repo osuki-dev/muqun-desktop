@@ -1783,5 +1783,8 @@
   "Halo": "Halo",
   "Outline": "Outline",
   "Config sync": "Config sync",
-  "MCP capability": "MCP capability"
+  "MCP capability": "MCP capability",
+  "Continue with another agent": "Continue with another agent",
+  "Handed over to another agent": "Handed over to another agent",
+  "Sign-in expired": "Sign-in expired"
 }

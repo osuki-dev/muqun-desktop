@@ -999,18 +999,201 @@ pub(crate) fn agent_limits_exhausted(
     None
 }
 
-fn session_quota_exhausted_reason(s: &UiState, asid: &str) -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchReasonKind {
+    Quota,
+    Auth,
+    Manual,
+}
+
+pub fn is_auth_or_login_expired_error(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "failed to authenticate",
+        "authentication failed",
+        "login reached its time limit",
+        "sign in again",
+        "claude auth login",
+        "claude setup-token",
+        "not_authenticated",
+        "not authenticated",
+        "auth_required",
+        "authentication required",
+        "oauth token expired",
+        "token has expired",
+        "invalid_api_key",
+        "invalid api key",
+        "401 unauthorized",
+    ];
+    PATTERNS.iter().any(|needle| lower.contains(needle))
+}
+
+fn is_short_plain_cli_notice(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= 360
+        && trimmed.lines().count() <= 3
+        && !trimmed.contains("```")
+}
+
+/// Unmistakable CLI / adapter auth-expiry notice emitted as a trailing `Text`
+/// item on a session that settled to `Idle` (guarded against normal assistant
+/// prose that merely discusses authentication or HTTP 401 bugs).
+fn is_cli_auth_expiry_notice(text: &str) -> bool {
+    if !is_short_plain_cli_notice(text) {
+        return false;
+    }
+    let lower = text.trim().to_ascii_lowercase();
+    lower.starts_with("failed to authenticate")
+        || lower.starts_with("error: failed to authenticate")
+        || lower.starts_with("authentication failed")
+        || lower.starts_with("api error: 401")
+        || lower.starts_with("not authenticated")
+        || lower.starts_with("authentication required")
+        || lower.contains("login reached its time limit")
+        || lower.contains("claude auth login")
+        || lower.contains("claude setup-token")
+}
+
+/// Unmistakable CLI quota-rejection banner emitted as a trailing `Text` item on
+/// a session that settled to `Idle` (guarded against normal assistant prose
+/// mentioning the word "quota" or "rate limit").
+fn is_cli_quota_limit_notice(text: &str) -> bool {
+    if !is_short_plain_cli_notice(text) {
+        return false;
+    }
+    let lower = text.trim().to_ascii_lowercase();
+    ((lower.contains("you've hit your ")
+        || lower.contains("you have hit your ")
+        || lower.contains("you've reached your ")
+        || lower.contains("you have reached your ")
+        || lower.contains("you've exceeded your "))
+        && lower.contains(" limit"))
+        || lower.contains(" limit · resets ")
+        || lower.starts_with("usage limit reached")
+        || lower.starts_with("rate limit exceeded")
+}
+
+fn agent_limits_not_authenticated(s: &UiState, agent_id: &str) -> bool {
+    let Some(limits) = s
+        .account_limits
+        .get(agent_id)
+        .and_then(Option::as_ref)
+        .or_else(|| {
+            s.account_limits.iter().find_map(|(k, v)| {
+                k.eq_ignore_ascii_case(agent_id)
+                    .then_some(v.as_ref())
+                    .flatten()
+            })
+        })
+    else {
+        return false;
+    };
+    limits.get("status").and_then(|v| v.as_str()) == Some("unavailable")
+        && matches!(
+            limits.get("reason").and_then(|v| v.as_str()),
+            Some("not_authenticated" | "auth_required")
+        )
+}
+
+fn latest_meaningful_assistant_progress(
+    timelines: &HashMap<String, super::timeline::SessionTimeline>,
+    asid: &str,
+) -> Option<String> {
+    let tl = timelines.get(asid)?;
+    let last_item = tl.items.iter().rev().find(|item| {
+        if item.role != TimelineRole::Assistant {
+            return false;
+        }
+        let AgentPart::Text { text } = &item.part else {
+            return false;
+        };
+        let t = text.trim();
+        !t.is_empty()
+            && !is_auth_or_login_expired_error(t)
+            && !muqun_gateway::orchestration::is_quota_or_capacity_error(t)
+    })?;
+    let target_msg = &last_item.message_id;
+    let mut combined = String::new();
+    for item in &tl.items {
+        if item.role == TimelineRole::Assistant && &item.message_id == target_msg {
+            if let AgentPart::Text { text: chunk } = &item.part {
+                if !combined.is_empty() && !chunk.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(chunk);
+            }
+        }
+    }
+    let trimmed = combined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn session_switch_banner_reason(s: &UiState, asid: &str) -> Option<(SwitchReasonKind, String)> {
     if asid.is_empty() || asid.starts_with("new-") {
         return None;
     }
     let info = s.session_by_id(asid)?;
     if let Some(reason) = agent_limits_exhausted(s, &info.agent_id, info.model.as_ref()) {
-        return Some(reason);
+        return Some((SwitchReasonKind::Quota, reason));
     }
-    if info.status == AgentSessionStatus::Failed {
-        if let Some((_, last_text)) = latest_assistant_entry(&s.timelines, asid) {
-            if muqun_gateway::orchestration::is_quota_or_capacity_error(&last_text) {
-                return Some(concise_excerpt(&last_text, 120));
+    if agent_limits_not_authenticated(s, &info.agent_id) {
+        return Some((
+            SwitchReasonKind::Auth,
+            tr(s.cfg.general.language, "Sign-in expired"),
+        ));
+    }
+    if let Some(ref err) = info.error {
+        if is_auth_or_login_expired_error(&err.message) {
+            return Some((SwitchReasonKind::Auth, concise_excerpt(&err.message, 120)));
+        }
+        if err.status == Some(429)
+            || muqun_gateway::orchestration::is_quota_or_capacity_error(&err.message)
+        {
+            return Some((SwitchReasonKind::Quota, concise_excerpt(&err.message, 120)));
+        }
+    }
+    if matches!(
+        info.status,
+        AgentSessionStatus::Busy | AgentSessionStatus::Retry
+    ) {
+        return None;
+    }
+    if let Some(tl) = s.timelines.get(asid) {
+        // Inspect the trailing non-empty Text / Status item of the finished turn:
+        // Claude CLI and native adapters surface expired OAuth login or CLI
+        // rate-limit notices at the end of the timeline even when the session
+        // settles back to `Idle`.
+        if let Some((is_status_part, tail_text)) = tl.items.iter().rev().find_map(|item| {
+            if item.role == TimelineRole::User {
+                return Some((false, ""));
+            }
+            match &item.part {
+                AgentPart::Status { text } if !text.trim().is_empty() => Some((true, text.trim())),
+                AgentPart::Text { text } if !text.trim().is_empty() => Some((false, text.trim())),
+                _ => None,
+            }
+        }) {
+            if !tail_text.is_empty() {
+                let is_failed = info.status == AgentSessionStatus::Failed;
+                if if is_failed || is_status_part {
+                    is_auth_or_login_expired_error(tail_text)
+                } else {
+                    is_cli_auth_expiry_notice(tail_text)
+                } {
+                    return Some((SwitchReasonKind::Auth, concise_excerpt(tail_text, 120)));
+                }
+                if if is_failed || is_status_part {
+                    muqun_gateway::orchestration::is_quota_or_capacity_error(tail_text)
+                } else {
+                    is_cli_quota_limit_notice(tail_text)
+                } {
+                    return Some((SwitchReasonKind::Quota, concise_excerpt(tail_text, 120)));
+                }
             }
         }
     }
@@ -1033,74 +1216,145 @@ fn desktop_fallback_rank(agent: &str) -> u8 {
     }
 }
 
-pub fn next_healthy_fallback_role(s: &UiState, current_agent: &str) -> Option<MaoRole> {
+/// Ordered healthy alternative agents that can take over `current_agent`'s
+/// session right now (configured `shepherd_pool` first, then `agent_pool`,
+/// then other attached usable agents on this computer), deduplicated to one
+/// best `MaoRole` per target agent so menus stay crisp.
+pub fn available_handover_roles(s: &UiState, current_agent: &str) -> Vec<MaoRole> {
+    let mut out: Vec<MaoRole> = Vec::new();
+    let mut seen_agents: HashSet<String> = HashSet::new();
     let pools = [&s.cfg.ui.mao.shepherd_pool, &s.cfg.ui.mao.agent_pool];
     for pool in pools {
-        for prefer_different in [true, false] {
-            for entry in pool {
-                if entry.agent.trim().is_empty() {
-                    continue;
-                }
-                let same = entry.agent.eq_ignore_ascii_case(current_agent);
-                if prefer_different && same {
-                    continue;
-                }
-                if !prefer_different && !same {
-                    continue;
-                }
-                if entry.machine.is_none()
-                    && !s.agents.iter().any(|a| {
-                        a.id.eq_ignore_ascii_case(&entry.agent)
-                            && Standing::of(a) == Standing::Usable
-                    })
-                {
-                    continue;
-                }
-                if entry.machine.is_none()
-                    && agent_limits_exhausted(s, &entry.agent, entry.model.as_ref()).is_some()
-                {
-                    continue;
-                }
-                return Some(MaoRole {
-                    agent: entry.agent.clone(),
+        for entry in pool {
+            let agent_trimmed = entry.agent.trim();
+            if agent_trimmed.is_empty() || agent_trimmed.eq_ignore_ascii_case(current_agent) {
+                continue;
+            }
+            if entry.machine.is_none()
+                && !s.agents.iter().any(|a| {
+                    a.id.eq_ignore_ascii_case(agent_trimmed) && Standing::of(a) == Standing::Usable
+                })
+            {
+                continue;
+            }
+            if entry.machine.is_none()
+                && (agent_limits_exhausted(s, agent_trimmed, entry.model.as_ref()).is_some()
+                    || agent_limits_not_authenticated(s, agent_trimmed))
+            {
+                continue;
+            }
+            let lower = agent_trimmed.to_ascii_lowercase();
+            if seen_agents.insert(lower) {
+                out.push(MaoRole {
+                    agent: agent_trimmed.to_owned(),
                     model: entry.model.clone(),
                     machine: entry.machine.clone(),
                 });
             }
         }
     }
-    let mut candidates: Vec<(u8, u8, String)> = Vec::new();
+    let mut extra: Vec<(u8, u8, String)> = Vec::new();
     for agent in usable_agents(s) {
         if agent.id.eq_ignore_ascii_case(current_agent) {
             continue;
         }
-        if agent_limits_exhausted(s, &agent.id, None).is_some() {
+        let lower = agent.id.to_ascii_lowercase();
+        if seen_agents.contains(&lower) {
+            continue;
+        }
+        if agent_limits_exhausted(s, &agent.id, None).is_some()
+            || agent_limits_not_authenticated(s, &agent.id)
+        {
             continue;
         }
         let low_tier = match agent_min_remaining_pct(s, &agent.id, None) {
             Some(pct) if pct < 5.0 => 1,
             _ => 0,
         };
-        candidates.push((low_tier, desktop_fallback_rank(&agent.id), agent.id));
+        extra.push((low_tier, desktop_fallback_rank(&agent.id), agent.id));
     }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    candidates.into_iter().next().map(|(_, _, agent)| MaoRole {
-        agent,
-        model: None,
-        machine: None,
-    })
+    extra.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, agent) in extra {
+        if seen_agents.insert(agent.to_ascii_lowercase()) {
+            out.push(MaoRole {
+                agent,
+                model: None,
+                machine: None,
+            });
+        }
+    }
+    out
+}
+
+pub fn handover_role_menu_label(s: &UiState, role: &MaoRole) -> String {
+    let name = s.agent_name(&role.agent);
+    match role
+        .model
+        .as_ref()
+        .map(|m| format_model_name(m, "Default", None))
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("Default"))
+    {
+        Some(model) => format!("{name} · {model}"),
+        None => name,
+    }
+}
+
+pub fn next_healthy_fallback_role(s: &UiState, current_agent: &str) -> Option<MaoRole> {
+    if let Some(diff) = available_handover_roles(s, current_agent)
+        .into_iter()
+        .next()
+    {
+        return Some(diff);
+    }
+    // Same-agent alternative model in configured pools (e.g. Fable -> Sonnet).
+    for pool in [&s.cfg.ui.mao.shepherd_pool, &s.cfg.ui.mao.agent_pool] {
+        for entry in pool {
+            if !entry.agent.eq_ignore_ascii_case(current_agent) {
+                continue;
+            }
+            if entry.machine.is_none()
+                && (!s.agents.iter().any(|a| {
+                    a.id.eq_ignore_ascii_case(&entry.agent) && Standing::of(a) == Standing::Usable
+                }) || agent_limits_exhausted(s, &entry.agent, entry.model.as_ref()).is_some()
+                    || agent_limits_not_authenticated(s, &entry.agent))
+            {
+                continue;
+            }
+            return Some(MaoRole {
+                agent: entry.agent.clone(),
+                model: entry.model.clone(),
+                machine: entry.machine.clone(),
+            });
+        }
+    }
+    None
 }
 
 pub fn switch_session_to_fallback(s: &mut UiState, asid: &str) {
     let Some(info) = s.session_by_id(asid).cloned() else {
         return;
     };
+    let kind = session_switch_banner_reason(s, asid)
+        .map(|(k, _)| k)
+        .unwrap_or(SwitchReasonKind::Quota);
     let Some(fallback) = next_healthy_fallback_role(s, &info.agent_id) else {
         s.notify(
             ToastLevel::Warning,
             tr(s.cfg.general.language, "No backup agent available"),
             None,
         );
+        return;
+    };
+    switch_session_to_role(s, asid, fallback, kind);
+}
+
+pub fn switch_session_to_role(
+    s: &mut UiState,
+    asid: &str,
+    fallback: MaoRole,
+    reason_kind: SwitchReasonKind,
+) {
+    let Some(info) = s.session_by_id(asid).cloned() else {
         return;
     };
     let cwd = info.directory.clone().unwrap_or_default();
@@ -1130,16 +1384,27 @@ pub fn switch_session_to_fallback(s: &mut UiState, asid: &str) {
                 t.to_string()
             }
         });
-    let prev_summary = latest_assistant_entry(&s.timelines, asid)
-        .map(|(_, t)| {
+    let prev_summary = latest_meaningful_assistant_progress(&s.timelines, asid)
+        .map(|t| {
             format!(
                 "\n\nLatest progress from {prev_name}:\n{}",
                 concise_excerpt(&t, 900)
             )
         })
         .unwrap_or_default();
+    let intro = match reason_kind {
+        SwitchReasonKind::Quota => {
+            format!("Previous agent ({prev_name}) reached its quota/usage limit.")
+        }
+        SwitchReasonKind::Auth => {
+            format!("Previous agent ({prev_name}) lost authentication / sign-in session.")
+        }
+        SwitchReasonKind::Manual => {
+            format!("Handing over this ongoing session from {prev_name} to {next_name}.")
+        }
+    };
     let handoff_prompt = format!(
-        "Previous agent ({prev_name}) reached its quota/usage limit. Inspect `git status` and `git diff` in this workspace so all completed edits are preserved, avoid redoing finished work, and continue the task:\n\n{orig_goal}{prev_summary}"
+        "{intro} Inspect `git status` and `git diff` in this workspace so all completed edits are preserved, avoid redoing finished work, and continue the task:\n\n{orig_goal}{prev_summary}"
     );
 
     s.orchestration
@@ -1201,9 +1466,14 @@ pub fn switch_session_to_fallback(s: &mut UiState, asid: &str) {
             auto_approve: is_session_mao_enabled(s, asid),
         }));
     }
+    let toast_title = if reason_kind == SwitchReasonKind::Manual {
+        tr(s.cfg.general.language, "Handed over to another agent")
+    } else {
+        tr(s.cfg.general.language, "Switched to backup agent")
+    };
     s.notify(
         ToastLevel::Info,
-        tr(s.cfg.general.language, "Switched to backup agent"),
+        toast_title,
         Some(format!("{prev_name} → {next_name}")),
     );
 }
@@ -1217,7 +1487,7 @@ pub(super) fn quota_exhausted_banner_for(
     if s.orchestration.dismissed_quota_banners.contains(asid) {
         return None;
     }
-    let reason = session_quota_exhausted_reason(s, asid)?;
+    let (reason_kind, reason) = session_switch_banner_reason(s, asid)?;
     let info = s.session_by_id(asid)?;
     let fallback = next_healthy_fallback_role(s, &info.agent_id)?;
     let language = s.cfg.general.language;
@@ -1231,6 +1501,10 @@ pub(super) fn quota_exhausted_banner_for(
         Some(m) if !compact => format!("{next_name} ({m})"),
         _ => next_name.clone(),
     };
+    let pill_badge = match reason_kind {
+        SwitchReasonKind::Auth => tr_ref(language, "Sign-in expired"),
+        SwitchReasonKind::Quota | SwitchReasonKind::Manual => tr_ref(language, "Quota limited"),
+    };
     let (p_fill, _, p_ink) = gate_status_colors(k, "warning");
     let pill = row()
         .key("mao-quota-pill")
@@ -1243,13 +1517,10 @@ pub(super) fn quota_exhausted_banner_for(
         .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.warning.icon))
         .child(agents::mark(&info.agent_id, 11.0, s.dark))
         .child(
-            text(format!(
-                "{cur_name} · {}",
-                tr_ref(language, "Quota limited")
-            ))
-            .font(k.ty.small_medium)
-            .color(p_ink)
-            .single_line(),
+            text(format!("{cur_name} · {pill_badge}"))
+                .font(k.ty.small_medium)
+                .color(p_ink)
+                .single_line(),
         );
     let detail = if compact {
         format!("→ {next_target}")

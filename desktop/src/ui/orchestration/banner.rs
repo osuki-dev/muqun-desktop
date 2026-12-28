@@ -15,6 +15,11 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
     if !run.is_active() && s.orchestration.dismissed_runs.contains(&run.id) {
         return quota_exhausted_banner_for(s, k, asid, compact);
     }
+    if matches!(run.phase, MaoPhase::Approved { .. } | MaoPhase::Cancelled) {
+        if let Some(urgent) = quota_exhausted_banner_for(s, k, asid, compact) {
+            return Some(urgent);
+        }
+    }
     let language = s.cfg.general.language;
     if asid != run.coder_asid {
         let item = run

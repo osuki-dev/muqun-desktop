@@ -1787,5 +1787,8 @@
   "Halo": "Hào quang",
   "Outline": "Viền chữ",
   "Config sync": "Đồng bộ cấu hình",
-  "MCP capability": "Năng lực MCP"
+  "MCP capability": "Năng lực MCP",
+  "Continue with another agent": "Tiếp tục với agent khác",
+  "Handed over to another agent": "Đã bàn giao sang agent khác",
+  "Sign-in expired": "Phiên đăng nhập đã hết hạn"
 }

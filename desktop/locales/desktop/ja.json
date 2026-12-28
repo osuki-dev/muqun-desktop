@@ -1787,5 +1787,8 @@
   "Halo": "ハロー",
   "Outline": "輪郭",
   "Config sync": "設定同期",
-  "MCP capability": "MCP 機能"
+  "MCP capability": "MCP 機能",
+  "Continue with another agent": "別のエージェントで続行",
+  "Handed over to another agent": "別のエージェントに引き継ぎました",
+  "Sign-in expired": "サインインの有効期限切れ"
 }

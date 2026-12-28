@@ -1787,5 +1787,8 @@
   "Halo": "柔光",
   "Outline": "描邊",
   "Config sync": "設定同步",
-  "MCP capability": "MCP 能力"
+  "MCP capability": "MCP 能力",
+  "Continue with another agent": "切換到其他 Agent 繼續",
+  "Handed over to another agent": "已交接至其他 Agent 繼續",
+  "Sign-in expired": "登入已過期"
 }

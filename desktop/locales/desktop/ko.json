@@ -1787,5 +1787,8 @@
   "Halo": "후광",
   "Outline": "윤곽선",
   "Config sync": "설정 동기화",
-  "MCP capability": "MCP 기능"
+  "MCP capability": "MCP 기능",
+  "Continue with another agent": "다른 에이전트로 계속",
+  "Handed over to another agent": "다른 에이전트로 인계됨",
+  "Sign-in expired": "로그인 만료됨"
 }

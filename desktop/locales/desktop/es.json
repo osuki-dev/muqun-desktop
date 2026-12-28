@@ -1787,5 +1787,8 @@
   "Halo": "Halo",
   "Outline": "Contorno",
   "Config sync": "Sincronizar config",
-  "MCP capability": "Capacidad MCP"
+  "MCP capability": "Capacidad MCP",
+  "Continue with another agent": "Continuar con otro agente",
+  "Handed over to another agent": "Transferido a otro agente",
+  "Sign-in expired": "Sesión caducada"
 }

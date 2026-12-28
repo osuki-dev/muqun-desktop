@@ -774,42 +774,80 @@ fn mount_session_menu(
             },
         ));
     }
-    menu.item(
-        MenuItem::new(if pinned { t("Unpin") } else { t("Pin") }).on_select(
-            move |s: &mut UiState| {
+    menu = menu
+        .item(
+            MenuItem::new(if pinned { t("Unpin") } else { t("Pin") }).on_select(
+                move |s: &mut UiState| {
+                    s.menu = None;
+                    s.edit(ConfigEdit::TogglePin(pin_id.clone()));
+                },
+            ),
+        )
+        .item(
+            MenuItem::new(t("Add to split view")).on_select(move |s: &mut UiState| {
                 s.menu = None;
-                s.edit(ConfigEdit::TogglePin(pin_id.clone()));
-            },
-        ),
-    )
-    .item(
-        MenuItem::new(t("Add to split view")).on_select(move |s: &mut UiState| {
-            s.menu = None;
-            s.open_in_tile_on(&split_comp, &split_id);
-        }),
-    )
-    .item(MenuItem::new(t("Fork")).on_select(move |s: &mut UiState| {
-        s.menu = None;
-        if !s.in_split() && s.current_computer() != fork_comp {
-            s.switch_computer(fork_comp.clone());
-        } else {
-            s.sync_session_computer(&fork_comp, &fork_id);
-        }
-        s.send(Command::ForkSession {
-            asid: AgentSessionId(fork_id.clone()),
-            message_id: None,
-        });
-    }))
-    .separator()
-    .item(
-        MenuItem::new(t("Delete"))
-            .danger(true)
-            .on_select(move |s: &mut UiState| {
-                s.menu = None;
-                s.delete_session_on(&delete_comp, &delete_id);
+                s.open_in_tile_on(&split_comp, &split_id);
             }),
-    )
-    .build_overlay(k, layer);
+        )
+        .item(MenuItem::new(t("Fork")).on_select(move |s: &mut UiState| {
+            s.menu = None;
+            if !s.in_split() && s.current_computer() != fork_comp {
+                s.switch_computer(fork_comp.clone());
+            } else {
+                s.sync_session_computer(&fork_comp, &fork_id);
+            }
+            s.send(Command::ForkSession {
+                asid: AgentSessionId(fork_id.clone()),
+                message_id: None,
+            });
+        }));
+    let info_opt = s
+        .session_on_computer(computer, asid)
+        .or_else(|| s.session_by_id(asid));
+    let busy = info_opt.is_some_and(|x| {
+        matches!(
+            x.status,
+            muqun_gateway::agents::AgentSessionStatus::Busy
+                | muqun_gateway::agents::AgentSessionStatus::Retry
+        )
+    });
+    if computer == s.current_computer() {
+        if let Some(cur_agent) = info_opt.map(|x| x.agent_id.as_str()) {
+            let handovers = super::orchestration::available_handover_roles(s, cur_agent);
+            if !handovers.is_empty() {
+                menu = menu
+                    .separator()
+                    .group_label(super::copy::tr(language, "Continue with another agent"));
+                for role in handovers.into_iter().take(4) {
+                    let label = super::orchestration::handover_role_menu_label(s, &role);
+                    let ho_id = id.clone();
+                    let ho_comp = comp.clone();
+                    menu = menu.item(MenuItem::new(label).disabled(busy).on_select(
+                        move |s: &mut UiState| {
+                            s.menu = None;
+                            s.sync_session_computer(&ho_comp, &ho_id);
+                            super::orchestration::switch_session_to_role(
+                                s,
+                                &ho_id,
+                                role.clone(),
+                                super::orchestration::SwitchReasonKind::Manual,
+                            );
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    menu.separator()
+        .item(
+            MenuItem::new(t("Delete"))
+                .danger(true)
+                .on_select(move |s: &mut UiState| {
+                    s.menu = None;
+                    s.delete_session_on(&delete_comp, &delete_id);
+                }),
+        )
+        .build_overlay(k, layer);
 }
 
 /// The agent's mark with a small lit dot at its corner: breathing in the
