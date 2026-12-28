@@ -667,6 +667,13 @@ impl RemoteHub {
             .await?;
         // Taken, not cloned: a long session's window is tens of megabytes.
         let data = json.get_mut("data").map(Value::take).unwrap_or(Value::Null);
+        let is_retained = pairs.iter().any(|(k, v)| *k == "retained" && *v == "true");
+        let earlier_exhausted = match data.get("history_cursor") {
+            Some(Value::Null) => Some(true),
+            Some(Value::String(_)) => Some(false),
+            None if !is_retained => Some(true),
+            _ => None,
+        };
         {
             let mut cursors = self.cursors.lock().unwrap();
             match data.get("history_cursor").and_then(Value::as_str) {
@@ -675,6 +682,9 @@ impl RemoteHub {
             };
         }
         let mut snapshot: AgentSessionSnapshot = decode(data)?;
+        if snapshot.earlier_exhausted.is_none() {
+            snapshot.earlier_exhausted = earlier_exhausted;
+        }
         if self.targets_local_machine() {
             enrich_local_media(&mut snapshot);
         }
@@ -1814,10 +1824,97 @@ impl SessionHub for RemoteHub {
                 }
                 body["computer_ids"] = json!(computer_ids);
             }
-            Self::unit(
+            let primary = Self::unit(
                 self.session_call(Method::POST, asid, &["prompt"], &[], Some(body))
                     .await,
-            )
+            );
+            // Older Gateways returned 503 `computer_tools_not_ready` (`delivery: "not_sent"`)
+            // on plain chat prompts when an ACP/Pi session child had been spawned earlier
+            // without Muqun MCP servers. Fall back to `POST /api/tasks/{id}/send` when a
+            // task is bound to `asid` and no `@computer` reference requires `/prompt`, so
+            // plain follow-ups (including staged local upload paths) still deliver and
+            // rebuild idle task credentials.
+            if let Err(ref err) = primary {
+                if computer_ids.is_empty()
+                    && err
+                        .to_string()
+                        .contains("Computer tools are not ready in this conversation")
+                {
+                    let mut matched_task_id = self
+                        .call(Method::GET, &["api", "tasks"], &[("limit", "200")], None)
+                        .await
+                        .ok()
+                        .and_then(|json| task_rows(&json).ok())
+                        .and_then(|tasks| {
+                            tasks
+                                .into_iter()
+                                .filter(|t| {
+                                    !t.id.is_empty() && t.asid.as_deref() == Some(asid.0.as_str())
+                                })
+                                .max_by_key(|t| t.updated_ms)
+                                .map(|t| t.id)
+                        });
+                    if matched_task_id.is_none() {
+                        if let Ok(orch) = self
+                            .call(Method::GET, &["api", "orchestrations"], &[], None)
+                            .await
+                        {
+                            let runs = orch
+                                .get("runs")
+                                .or_else(|| orch.get("data"))
+                                .and_then(Value::as_array);
+                            if let Some(runs) = runs {
+                                matched_task_id = runs.iter().find_map(|run| {
+                                    let req_asid =
+                                        run.pointer("/request/asid").and_then(Value::as_str);
+                                    let coder_asid =
+                                        run.pointer("/state/coder_asid").and_then(Value::as_str);
+                                    if req_asid == Some(asid.0.as_str())
+                                        || coder_asid == Some(asid.0.as_str())
+                                    {
+                                        run.pointer("/state/lead_task_id")
+                                            .or_else(|| run.get("task_id"))
+                                            .and_then(Value::as_str)
+                                            .filter(|id| !id.is_empty())
+                                            .map(str::to_owned)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if let Some(task_id) = matched_task_id {
+                        let wire_message = if attachments.is_empty() {
+                            text.to_owned()
+                        } else {
+                            let files = attachments
+                                .iter()
+                                .map(|p| format!("- {p}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            format!("{text}\n\nAttached files (on this host):\n{files}")
+                        };
+                        let mut task_body = json!({ "message": wire_message });
+                        if let Some(delivery) = delivery {
+                            task_body["delivery"] = json!(delivery);
+                        }
+                        if self
+                            .call(
+                                Method::POST,
+                                &["api", "tasks", &task_id, "send"],
+                                &[],
+                                Some(task_body),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            primary
         })
     }
 
@@ -2085,6 +2182,11 @@ impl SessionHub for RemoteHub {
         directory: &'a str,
     ) -> HubFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
+            if !self.has_capability("agent_session_move_v1").await? {
+                return Err(HubError::Agent(AgentError::Unsupported(
+                    "This Gateway cannot change a session's working directory (agent_session_move_v1); update Muqun Gateway".into(),
+                )));
+            }
             let json = self
                 .session_call(
                     Method::POST,
@@ -3384,16 +3486,75 @@ impl SessionHub for RemoteHub {
             capabilities: self.orchestration_capabilities.subscribe(),
         })
     }
+
+    fn present_peer_file<'a>(
+        &'a self,
+        peer_id: &'a str,
+        path: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<super::PresentedAsset, super::FileProbe>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.present_file_via_peer(peer_id, path).await })
+    }
+
+    fn peer_asset_bytes_within<'a>(
+        &'a self,
+        peer_id: &'a str,
+        asset_id: &'a str,
+        limit: Option<u64>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<u8>, super::FileProbe>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.peer_asset_content_within(peer_id, asset_id, limit)
+                .await
+        })
+    }
 }
 
-/// The file a `files.present` answer offers.
-pub(crate) struct PresentedAsset {
-    pub(crate) id: String,
-    /// The file the gateway resolved the path to (canonical), when it says.
-    pub(crate) path: Option<String>,
-    pub(crate) name: String,
-    pub(crate) mime: Option<String>,
-    pub(crate) size: Option<u64>,
+use super::PresentedAsset;
+
+fn parse_presented_asset(
+    server_id: &str,
+    path: &str,
+    answer: &Value,
+) -> Result<PresentedAsset, super::FileProbe> {
+    use super::FileProbe;
+    if answer.get("server_id").and_then(Value::as_str) != Some(server_id) {
+        return Err(FileProbe::Refused);
+    }
+    let file = answer.pointer("/files/0").ok_or(FileProbe::Missing)?;
+    let id = file
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+        .ok_or(FileProbe::Missing)?;
+    let name = file
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_owned())
+        });
+    Ok(PresentedAsset {
+        id: id.to_owned(),
+        path: file.get("path").and_then(Value::as_str).map(str::to_owned),
+        name,
+        mime: file
+            .get("mime")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned),
+        size: file.get("size").and_then(Value::as_u64),
+    })
 }
 
 /// A `files.present` answer's status, as a [`super::FileProbe`].
@@ -3447,37 +3608,84 @@ impl RemoteHub {
         if !(200..300).contains(&status) {
             return Err(probe_of_status(status));
         }
-        if answer.get("server_id").and_then(Value::as_str) != Some(server_id) {
-            return Err(FileProbe::Refused);
+        parse_presented_asset(server_id, path, &answer)
+    }
+
+    async fn offers_peer_file_preview(&self) -> Result<bool, super::FileProbe> {
+        use super::FileProbe;
+        const PEER_FILE_PREVIEW_CAPABILITY: &str = "peer_file_preview_v1";
+        if let Ok(true) = self.has_capability(PEER_FILE_PREVIEW_CAPABILITY).await {
+            return Ok(true);
         }
-        let file = answer.pointer("/files/0").ok_or(FileProbe::Missing)?;
-        let id = file
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty() && !id.contains('/'))
-            .ok_or(FileProbe::Missing)?;
-        let name = file
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|n| !n.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                Path::new(path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_owned())
-            });
-        Ok(PresentedAsset {
-            id: id.to_owned(),
-            path: file.get("path").and_then(Value::as_str).map(str::to_owned),
-            name,
-            mime: file
-                .get("mime")
-                .and_then(Value::as_str)
-                .filter(|m| !m.is_empty())
-                .map(str::to_owned),
-            size: file.get("size").and_then(Value::as_u64),
-        })
+        let (status, meta) = self
+            .status_json(Method::GET, &["api", "meta"], &[], None)
+            .await
+            .map_err(|_| FileProbe::Unreachable)?;
+        if !(200..300).contains(&status) {
+            return Err(probe_of_status(status));
+        }
+        Ok(meta
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|caps| {
+                caps.iter()
+                    .any(|c| c.as_str() == Some(PEER_FILE_PREVIEW_CAPABILITY))
+            }))
+    }
+
+    pub(crate) async fn present_file_via_peer(
+        &self,
+        peer_id: &str,
+        path: &str,
+    ) -> Result<PresentedAsset, super::FileProbe> {
+        use super::FileProbe;
+        if !self.offers_peer_file_preview().await? {
+            return Err(FileProbe::Unsupported);
+        }
+        let (status, answer) = self
+            .status_json(
+                Method::POST,
+                &["api", "peers", peer_id, "files", "present"],
+                &[],
+                Some(json!({ "path": path })),
+            )
+            .await
+            .map_err(|_| FileProbe::Unreachable)?;
+        if !(200..300).contains(&status) {
+            return Err(probe_of_status(status));
+        }
+        parse_presented_asset(peer_id, path, &answer)
+    }
+
+    pub(crate) async fn peer_asset_content_within(
+        &self,
+        peer_id: &str,
+        id: &str,
+        limit: Option<u64>,
+    ) -> Result<Vec<u8>, super::FileProbe> {
+        if !self.offers_peer_file_preview().await? {
+            return Err(super::FileProbe::Unsupported);
+        }
+        let (status, bytes) = self
+            .call_bytes_within(
+                Method::GET,
+                &["api", "peers", peer_id, "assets", id, "content"],
+                &[],
+                None,
+                None,
+                limit,
+            )
+            .await
+            .map_err(|err| match err {
+                HubError::Agent(AgentError::Network(m)) if m == TOO_LARGE => {
+                    super::FileProbe::TooLarge
+                }
+                _ => super::FileProbe::Unreachable,
+            })?;
+        if !(200..300).contains(&status) {
+            return Err(probe_of_status(status));
+        }
+        Ok(bytes)
     }
 
     /// The bytes of an asset [`Self::present_file`] offered.
@@ -6732,6 +6940,136 @@ mod tests {
         assert_eq!(raw_group.len(), 2);
         assert_eq!(raw_group[0].id, "t1");
         assert_eq!(raw_group[1].id, "t2");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_window_maps_history_cursor_presence_to_earlier_exhausted() {
+        let base_info = |asid: &str| {
+            json!({
+                "asid": asid,
+                "agent_id": "opencode",
+                "title": "Session",
+                "status": "idle",
+                "updated_ms": 1
+            })
+        };
+        let (url, server) = spawn_http_mock(move |method, path, _body| {
+            let info_empty = base_info("s-empty");
+            let info_paged = base_info("s-paged");
+            let info_cold = base_info("s-cold");
+            let info_legacy = base_info("s-legacy");
+            async move {
+                match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/meta") => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "gatewayVersion": "0.14.2",
+                            "capabilities": ["agent_timeline_groups_v1"]
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/api/agent-sessions/s-empty/timeline/window?grouped=1") => (
+                        200,
+                        json!({
+                            "data": {
+                                "info": info_empty,
+                                "timeline": [],
+                                "permissions": [],
+                                "forms": [],
+                                "inbox": [],
+                                "seq": 1,
+                                "history_cursor": null
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/api/agent-sessions/s-paged/timeline/window?grouped=1") => (
+                        200,
+                        json!({
+                            "data": {
+                                "info": info_paged,
+                                "timeline": [],
+                                "permissions": [],
+                                "forms": [],
+                                "inbox": [],
+                                "seq": 1,
+                                "history_cursor": "cur-older"
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    (
+                        "GET",
+                        "/api/agent-sessions/s-cold/timeline/window?retained=true&grouped=1",
+                    ) => (
+                        200,
+                        json!({
+                            "data": {
+                                "info": info_cold,
+                                "timeline": [],
+                                "permissions": [],
+                                "forms": [],
+                                "inbox": [],
+                                "seq": 1
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/api/agent-sessions/s-legacy/timeline/window?grouped=1") => (
+                        200,
+                        json!({
+                            "data": {
+                                "info": info_legacy,
+                                "timeline": [],
+                                "permissions": [],
+                                "forms": [],
+                                "inbox": [],
+                                "seq": 1
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    _ => (404, json!({"error": {"message": path}}).to_string()),
+                }
+            }
+        })
+        .await;
+
+        let hub = RemoteHub::for_gateway(LocalGateway {
+            url,
+            token: "tok".into(),
+            device_id: None,
+            transport_key: None,
+        })
+        .unwrap();
+
+        let empty = hub
+            .snapshot(&AgentSessionId("s-empty".into()))
+            .await
+            .unwrap();
+        assert_eq!(empty.earlier_exhausted, Some(true));
+
+        let paged = hub
+            .snapshot(&AgentSessionId("s-paged".into()))
+            .await
+            .unwrap();
+        assert_eq!(paged.earlier_exhausted, Some(false));
+
+        let cold = hub
+            .peek(&AgentSessionId("s-cold".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cold.earlier_exhausted, None);
+
+        let legacy = hub
+            .snapshot(&AgentSessionId("s-legacy".into()))
+            .await
+            .unwrap();
+        assert_eq!(legacy.earlier_exhausted, Some(true));
 
         server.abort();
     }

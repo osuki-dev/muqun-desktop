@@ -122,6 +122,7 @@ fn open(s: &mut UiState, items: Vec<TimelineItem>) {
             forms: vec![],
             inbox: vec![],
             seq: 1,
+            earlier_exhausted: None,
         },
     ))]);
     s.mode = Mode::Session;

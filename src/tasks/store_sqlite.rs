@@ -79,6 +79,21 @@ CREATE TABLE task_reports(
   report TEXT NOT NULL,
   updated_ms INTEGER NOT NULL
 );
+", "
+CREATE TABLE IF NOT EXISTS resident_commands(
+  name TEXT NOT NULL,
+  principal_kind TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  command TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  machine TEXT,
+  ready TEXT,
+  run_id TEXT,
+  restart_on_boot INTEGER NOT NULL DEFAULT 0,
+  last_task_id TEXT NOT NULL,
+  updated_ms INTEGER NOT NULL,
+  PRIMARY KEY(principal_kind, principal_id, name)
+);
 "],
 };
 
@@ -365,6 +380,12 @@ impl TaskStore for SqliteTaskStore {
                     change.clear_round,
                 ],
             )?;
+            if change.clear_round {
+                tx.execute(
+                    "DELETE FROM task_reports WHERE task_id = ?1",
+                    params![task.id.0],
+                )?;
+            }
             append_event(
                 &tx,
                 &task.id,

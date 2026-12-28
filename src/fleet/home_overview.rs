@@ -46,14 +46,22 @@ fn bounded(text: &str) -> String {
 }
 
 fn session_row(row: AgentSessionInfo) -> Value {
-    let project = row.directory.as_deref().map(|directory| {
-        let path = std::path::Path::new(directory);
-        path.ancestors()
-            .find(|parent| parent.join(".git").exists())
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned()
-    });
+    let project = row
+        .git_info
+        .as_ref()
+        .and_then(|git| git.repo_root.clone())
+        .or_else(|| {
+            row.directory.as_deref().map(|directory| {
+                if crate::agents::domain::session::is_fs_path_stalled(std::path::Path::new(
+                    directory,
+                )) {
+                    return directory.to_owned();
+                }
+                crate::agents::domain::session::inspect_session_git_info(directory)
+                    .and_then(|git| git.repo_root)
+                    .unwrap_or_else(|| directory.to_owned())
+            })
+        });
     let branch = row.git_info.as_ref().and_then(|git| git.branch.clone());
     let mut result = json!({"asid":row.asid, "agentId":row.agent_id,
         "title":bounded(&row.title), "status":row.status,

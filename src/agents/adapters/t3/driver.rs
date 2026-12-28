@@ -482,6 +482,15 @@ impl AgentPort for T3Driver {
         })
     }
 
+    fn release_session_runtime<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(error) = self.interrupt(session_id).await {
+                tracing::debug!(session_id, %error, "t3 release interrupt ignored");
+            }
+            Ok(())
+        })
+    }
+
     fn switch_model<'a>(&'a self, session_id: &'a str, model: &'a ModelRef) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             let id = validate_id(session_id, "session id")?;

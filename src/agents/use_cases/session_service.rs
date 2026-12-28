@@ -103,6 +103,11 @@ impl SessionService {
     async fn overlay_one(&self, session: &mut AgentSessionInfo) {
         use crate::agents::domain::AgentSessionStatus;
         self.stamp(session);
+        if let Some(override_dir) =
+            crate::orchestration::bots::cwd_tracker::active_cwd_override(&session.asid.0)
+        {
+            session.directory = Some(override_dir);
+        }
         self.overlay_git_info(session);
         self.observe_runtime(session).await;
         if let Some(memory) = &self.memory {
@@ -133,9 +138,7 @@ impl SessionService {
 
     fn overlay_git_info(&self, info: &mut AgentSessionInfo) {
         if let Some(dir) = info.directory.as_deref() {
-            if std::path::Path::new(dir).exists() {
-                info.git_info = crate::agents::domain::session::inspect_session_git_info(dir);
-            }
+            info.git_info = crate::agents::domain::session::inspect_session_git_info(dir);
         }
     }
 
@@ -293,6 +296,7 @@ impl SessionService {
             forms: Vec::new(),
             inbox: Vec::new(),
             seq: 0,
+            earlier_exhausted: None,
         })
     }
 
@@ -426,6 +430,7 @@ impl SessionService {
                 forms: Vec::new(),
                 inbox: Vec::new(),
                 seq: 1,
+                earlier_exhausted: None,
             })
         }
     }
@@ -481,6 +486,7 @@ impl SessionService {
             forms,
             inbox,
             seq: 0,
+            earlier_exhausted: None,
         };
         memory
             .refresh_prepared_history(snapshot, (expected, incarnation), prepared.commit)
@@ -753,6 +759,9 @@ impl SessionService {
                     Err(_) => break,
                 }
             }
+        }
+        if upstream_exhausted {
+            memory.mark_history_exhausted(asid).await;
         }
         let mut window = memory
             .history_window_grouped(asid, cursor, limit, if_seq, upstream_exhausted, plumbing)

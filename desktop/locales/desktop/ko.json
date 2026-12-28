@@ -1557,6 +1557,7 @@
   "Pause": "일시 정지",
   "Freeze": "동결",
   "Skip": "건너뛰기",
+  "Skip all": "모두 건너뛰기",
   "Retry with": "다음으로 재시도",
   "Optional note for the agents when they resume…": "재개할 때 에이전트에게 전할 메모 (선택)…",
   "Shepherd action failed": "Shepherd 작업 실패",
@@ -1779,5 +1780,12 @@
   "Interactive": "Interactive",
   "Rendering…": "Rendering…",
   "Loaded plugin": "Loaded plugin",
-  "Reloaded plugin": "Reloaded plugin"
+  "Reloaded plugin": "Reloaded plugin",
+  "Text contrast": "텍스트 선명도",
+  "Keep text crisp over wallpapers at low window opacity.": "낮은 창 투명도에서도 배경화면 위의 텍스트 가독성을 선명하게 유지합니다.",
+  "Crisp": "선명하게",
+  "Halo": "후광",
+  "Outline": "윤곽선",
+  "Config sync": "설정 동기화",
+  "MCP capability": "MCP 기능"
 }

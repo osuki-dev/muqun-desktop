@@ -33,6 +33,44 @@ CREATE TABLE bot_dispatch_queue(
      payload TEXT NOT NULL,
      created_ms INTEGER NOT NULL);
 CREATE INDEX bot_dispatch_queue_by_bot ON bot_dispatch_queue(bot_id, seq);",
+        "CREATE TABLE bot_agent_homes(
+     bot_id TEXT NOT NULL,
+     agent_id_key TEXT NOT NULL,
+     agent_id TEXT NOT NULL,
+     asid TEXT NOT NULL,
+     cwd TEXT NOT NULL DEFAULT '',
+     role_rev INTEGER NOT NULL DEFAULT 0,
+     updated_ms INTEGER NOT NULL,
+     PRIMARY KEY(bot_id, agent_id_key));
+INSERT OR IGNORE INTO bot_agent_homes(bot_id, agent_id_key, agent_id, asid, cwd, role_rev, updated_ms)
+SELECT bs.bot_id, lower(bs.agent_id), bs.agent_id, bs.asid, '', bs.role_rev, bs.updated_ms
+FROM bot_sessions bs
+WHERE bs.rowid = (
+    SELECT bs2.rowid
+    FROM bot_sessions bs2
+    WHERE bs2.bot_id = bs.bot_id AND lower(bs2.agent_id) = lower(bs.agent_id)
+    ORDER BY bs2.updated_ms DESC, bs2.rowid DESC
+    LIMIT 1
+);
+INSERT OR REPLACE INTO bot_agent_homes(bot_id, agent_id_key, agent_id, asid, cwd, role_rev, updated_ms)
+SELECT bot_id, lower(agent_id), agent_id, asid, cwd, role_rev, updated_ms
+FROM bot_homes;
+CREATE TABLE bot_pending_handoffs(
+     asid TEXT PRIMARY KEY,
+     bot_id TEXT NOT NULL,
+     from_agent_id TEXT NOT NULL,
+     from_asid TEXT NOT NULL,
+     context TEXT NOT NULL,
+     created_ms INTEGER NOT NULL);
+CREATE INDEX bot_pending_handoffs_by_bot ON bot_pending_handoffs(bot_id);
+CREATE TABLE bot_name_aliases(
+     bot_id TEXT NOT NULL,
+     name_key TEXT NOT NULL,
+     PRIMARY KEY(bot_id, name_key));
+INSERT OR IGNORE INTO bot_name_aliases(bot_id, name_key)
+SELECT id, name_key FROM bots;
+CREATE INDEX bot_homes_by_asid ON bot_homes(asid);
+CREATE INDEX bot_sessions_by_asid ON bot_sessions(asid);",
     ],
 };
 
@@ -45,6 +83,18 @@ pub(crate) struct BotHome {
     pub cwd: String,
     pub role_rev: u64,
     pub updated_ms: u64,
+}
+
+/// Deferred `<handoff_context>` saved when a Named Bot switches agents (for
+/// instance via `/open` or re-adoption) and delivered on the first real turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingHandoff {
+    pub asid: String,
+    pub bot_id: String,
+    pub from_agent_id: String,
+    pub from_asid: String,
+    pub context: String,
+    pub created_ms: u64,
 }
 
 /// What a write did.
@@ -88,8 +138,29 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
     })
 }
 
-fn legacy_bot_task_sessions(db: &rusqlite::Connection, bot_name: &str) -> Vec<(String, String)> {
-    let wanted_prefix = format!("@{}:", name_key(bot_name));
+fn legacy_bot_task_sessions(
+    db: &rusqlite::Connection,
+    bot_id: &str,
+    bot_name: &str,
+) -> Vec<(String, String)> {
+    let mut prefixes = vec![format!("@{}:", name_key(bot_name))];
+    if let Ok(mut alias_stmt) = db.prepare(
+        "SELECT a.name_key
+         FROM bot_name_aliases a
+         WHERE a.bot_id = ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM bots b WHERE b.name_key = a.name_key AND b.id != ?1
+           )",
+    ) {
+        if let Ok(rows) = alias_stmt.query_map([bot_id], |r| r.get::<_, String>(0)) {
+            for alias in rows.flatten() {
+                let prefix = format!("@{alias}:");
+                if !prefixes.contains(&prefix) {
+                    prefixes.push(prefix);
+                }
+            }
+        }
+    }
     let Ok(mut stmt) = db.prepare(
         "SELECT label,
                 json_extract(binding, '$.agent_id'),
@@ -113,7 +184,8 @@ fn legacy_bot_task_sessions(db: &rusqlite::Connection, bot_name: &str) -> Vec<(S
     let mut out = Vec::new();
     for (label, agent_id, asid) in rows.flatten() {
         if let (Some(agent_id), Some(asid)) = (agent_id, asid) {
-            if !asid.is_empty() && name_key(&label).starts_with(&wanted_prefix) {
+            let normalized = name_key(&label);
+            if !asid.is_empty() && prefixes.iter().any(|p| normalized.starts_with(p)) {
                 let pair = (agent_id, asid);
                 if !out.contains(&pair) {
                     out.push(pair);
@@ -130,6 +202,17 @@ fn collect_bot_session_pairs(
     bot_name: &str,
 ) -> rusqlite::Result<Vec<(String, String)>> {
     let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut home_stmt = db.prepare(
+        "SELECT agent_id, asid FROM bot_agent_homes WHERE bot_id=?1 ORDER BY updated_ms DESC, asid ASC",
+    )?;
+    for item in home_stmt.query_map([bot_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let pair = item?;
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
     let mut stmt = db.prepare(
         "SELECT agent_id, asid FROM bot_sessions WHERE bot_id=?1 ORDER BY updated_ms DESC, asid ASC",
     )?;
@@ -141,7 +224,7 @@ fn collect_bot_session_pairs(
             pairs.push(pair);
         }
     }
-    for pair in legacy_bot_task_sessions(db, bot_name) {
+    for pair in legacy_bot_task_sessions(db, bot_id, bot_name) {
         if !pairs.iter().any(|(_, asid)| asid == &pair.1) {
             pairs.push(pair);
         }
@@ -278,6 +361,10 @@ pub(crate) async fn create(
             backing_asids: Vec::new(),
         };
         save(&tx, &bot, &key, &by_device)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO bot_name_aliases(bot_id, name_key) VALUES(?1, ?2)",
+            params![bot.id, key],
+        )?;
         tx.commit()?;
         Ok(Wrote::Created(bot))
     })
@@ -327,6 +414,14 @@ pub(crate) async fn update(
         save(&tx, &next, &key, &by_device)?;
         if next.name != stored.name {
             tx.execute(
+                "INSERT OR IGNORE INTO bot_name_aliases(bot_id, name_key) VALUES(?1, ?2)",
+                params![next.id, name_key(&stored.name)],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO bot_name_aliases(bot_id, name_key) VALUES(?1, ?2)",
+                params![next.id, key],
+            )?;
+            tx.execute(
                 "UPDATE bot_sessions SET bot_name=?1 WHERE bot_id=?2",
                 params![next.name, next.id],
             )?;
@@ -354,6 +449,9 @@ pub(crate) async fn delete(
         }
         tx.execute("DELETE FROM bots WHERE id=?1", [&id])?;
         tx.execute("DELETE FROM bot_homes WHERE bot_id=?1", [&id])?;
+        tx.execute("DELETE FROM bot_agent_homes WHERE bot_id=?1", [&id])?;
+        tx.execute("DELETE FROM bot_pending_handoffs WHERE bot_id=?1", [&id])?;
+        tx.execute("DELETE FROM bot_name_aliases WHERE bot_id=?1", [&id])?;
         tx.execute("DELETE FROM bot_dispatch_queue WHERE bot_id=?1", [&id])?;
         tx.commit()?;
         Ok(Wrote::Deleted(Bot {
@@ -364,6 +462,17 @@ pub(crate) async fn delete(
     .await
 }
 
+fn bot_home_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotHome> {
+    Ok(BotHome {
+        bot_id: r.get(0)?,
+        agent_id: r.get(1)?,
+        asid: r.get(2)?,
+        cwd: r.get(3)?,
+        role_rev: r.get::<_, i64>(4)? as u64,
+        updated_ms: r.get::<_, i64>(5)? as u64,
+    })
+}
+
 pub(crate) async fn bot_home(db: &SqliteStore, bot_id: &str) -> anyhow::Result<Option<BotHome>> {
     let bot_id = bot_id.to_owned();
     db.call(move |db| {
@@ -372,14 +481,146 @@ pub(crate) async fn bot_home(db: &SqliteStore, bot_id: &str) -> anyhow::Result<O
                 "SELECT bot_id, agent_id, asid, cwd, role_rev, updated_ms
                  FROM bot_homes WHERE bot_id=?1",
                 [&bot_id],
+                bot_home_row,
+            )
+            .optional()?)
+    })
+    .await
+}
+
+pub(crate) async fn bot_agent_home(
+    db: &SqliteStore,
+    bot_id: &str,
+    agent_id: &str,
+) -> anyhow::Result<Option<BotHome>> {
+    let (bot_id, agent_key) = (bot_id.to_owned(), agent_id.to_ascii_lowercase());
+    db.call(move |db| {
+        Ok(db
+            .query_row(
+                "SELECT bot_id, agent_id, asid, cwd, role_rev, updated_ms
+                 FROM bot_agent_homes WHERE bot_id=?1 AND agent_id_key=?2",
+                params![bot_id, agent_key],
+                bot_home_row,
+            )
+            .optional()?)
+    })
+    .await
+}
+
+/// Prior primary resident sessions for `bot_id` (excluding `exclude_asid`),
+/// ordered chronologically oldest -> newest.
+pub(crate) async fn prior_bot_agent_homes(
+    db: &SqliteStore,
+    bot_id: &str,
+    exclude_asid: &str,
+) -> anyhow::Result<Vec<BotHome>> {
+    let (bot_id, exclude_asid) = (bot_id.to_owned(), exclude_asid.to_owned());
+    db.call(move |db| {
+        let mut stmt = db.prepare(
+            "SELECT bot_id, agent_id, asid, cwd, role_rev, updated_ms
+             FROM bot_agent_homes
+             WHERE bot_id=?1 AND asid != ?2
+             ORDER BY updated_ms ASC, asid ASC",
+        )?;
+        let rows = stmt.query_map(params![bot_id, exclude_asid], bot_home_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+    .await
+}
+
+/// Look up the Named Bot whose currently active resident home is `asid`.
+pub(crate) async fn bot_for_home_asid(
+    db: &SqliteStore,
+    asid: &str,
+) -> anyhow::Result<Option<(Bot, BotHome)>> {
+    let asid = asid.to_owned();
+    db.call(move |db| {
+        let Some(home) = db
+            .query_row(
+                "SELECT bot_id, agent_id, asid, cwd, role_rev, updated_ms
+                 FROM bot_homes WHERE asid=?1",
+                [&asid],
+                bot_home_row,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let Some(bot) = by(db, "id", &home.bot_id)? else {
+            return Ok(None);
+        };
+        Ok(Some((bot, home)))
+    })
+    .await
+}
+
+/// Whether `asid` belongs to any Named Bot (active home or retained Bot session).
+pub(crate) async fn is_bot_session(db: &SqliteStore, asid: &str) -> bool {
+    let asid = asid.to_owned();
+    db.call(move |db| {
+        let found: Option<i64> = db
+            .query_row(
+                "SELECT 1 FROM bot_homes WHERE asid=?1
+                 UNION ALL
+                 SELECT 1 FROM bot_sessions WHERE asid=?1
+                 LIMIT 1",
+                [&asid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+pub(crate) async fn set_pending_handoff(
+    db: &SqliteStore,
+    asid: &str,
+    bot_id: &str,
+    from_agent_id: &str,
+    from_asid: &str,
+    context: &str,
+) -> anyhow::Result<()> {
+    let (asid, bot_id, from_agent_id, from_asid, context) = (
+        asid.to_owned(),
+        bot_id.to_owned(),
+        from_agent_id.to_owned(),
+        from_asid.to_owned(),
+        context.to_owned(),
+    );
+    let now = crate::tasks::domain::now_ms() as i64;
+    db.call(move |db| {
+        db.execute(
+            "INSERT OR REPLACE INTO bot_pending_handoffs(
+                 asid, bot_id, from_agent_id, from_asid, context, created_ms
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![asid, bot_id, from_agent_id, from_asid, context, now],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn pending_handoff(
+    db: &SqliteStore,
+    asid: &str,
+) -> anyhow::Result<Option<PendingHandoff>> {
+    let asid = asid.to_owned();
+    db.call(move |db| {
+        Ok(db
+            .query_row(
+                "SELECT asid, bot_id, from_agent_id, from_asid, context, created_ms
+                 FROM bot_pending_handoffs WHERE asid=?1",
+                [&asid],
                 |r| {
-                    Ok(BotHome {
-                        bot_id: r.get(0)?,
-                        agent_id: r.get(1)?,
-                        asid: r.get(2)?,
-                        cwd: r.get(3)?,
-                        role_rev: r.get::<_, i64>(4)? as u64,
-                        updated_ms: r.get::<_, i64>(5)? as u64,
+                    Ok(PendingHandoff {
+                        asid: r.get(0)?,
+                        bot_id: r.get(1)?,
+                        from_agent_id: r.get(2)?,
+                        from_asid: r.get(3)?,
+                        context: r.get(4)?,
+                        created_ms: r.get::<_, i64>(5)? as u64,
                     })
                 },
             )
@@ -388,7 +629,31 @@ pub(crate) async fn bot_home(db: &SqliteStore, bot_id: &str) -> anyhow::Result<O
     .await
 }
 
-/// Bind `bot_id`'s single active resident session to `(agent_id, asid)` and
+pub(crate) async fn clear_pending_handoff(
+    db: &SqliteStore,
+    asid: &str,
+    expected_created_ms: Option<u64>,
+) -> anyhow::Result<()> {
+    let asid = asid.to_owned();
+    db.call(move |db| {
+        match expected_created_ms {
+            Some(ts) => {
+                db.execute(
+                    "DELETE FROM bot_pending_handoffs WHERE asid=?1 AND created_ms=?2",
+                    params![asid, ts as i64],
+                )?;
+            }
+            None => {
+                db.execute("DELETE FROM bot_pending_handoffs WHERE asid=?1", [&asid])?;
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Bind `bot_id`'s single active resident session to `(agent_id, asid)`,
+/// record it as the Bot's primary home for `agent_id` in `bot_agent_homes`, and
 /// retain `(agent_id, asid)` in `bot_sessions` so even retired backing
 /// sessions remain attributed to this Bot and hidden from ordinary session trees.
 pub(crate) async fn set_bot_home(
@@ -405,12 +670,24 @@ pub(crate) async fn set_bot_home(
         asid.to_owned(),
         cwd.to_owned(),
     );
+    let agent_id_key = agent_id.to_ascii_lowercase();
     let now = crate::tasks::domain::now_ms() as i64;
     db.call(move |db| {
         let tx = db.transaction()?;
         let Some(stored) = by(&tx, "id", &bot_id)? else {
             return Ok(None);
         };
+        // Keep per-agent chronological ordering strictly monotonic even when
+        // switches happen within the same millisecond.
+        let max_other: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(updated_ms) FROM bot_agent_homes WHERE bot_id=?1 AND asid != ?2",
+                params![bot_id, asid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let effective_ms = max_other.map_or(now, |m| now.max(m.saturating_add(1)));
         tx.execute(
             "INSERT INTO bot_homes(bot_id, agent_id, asid, cwd, role_rev, updated_ms)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)
@@ -420,7 +697,26 @@ pub(crate) async fn set_bot_home(
                cwd=excluded.cwd,
                role_rev=excluded.role_rev,
                updated_ms=excluded.updated_ms",
-            params![bot_id, agent_id, asid, cwd, role_rev as i64, now],
+            params![bot_id, agent_id, asid, cwd, role_rev as i64, effective_ms],
+        )?;
+        tx.execute(
+            "INSERT INTO bot_agent_homes(bot_id, agent_id_key, agent_id, asid, cwd, role_rev, updated_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(bot_id, agent_id_key) DO UPDATE SET
+               agent_id=excluded.agent_id,
+               asid=excluded.asid,
+               cwd=excluded.cwd,
+               role_rev=excluded.role_rev,
+               updated_ms=excluded.updated_ms",
+            params![
+                bot_id,
+                agent_id_key,
+                agent_id,
+                asid,
+                cwd,
+                role_rev as i64,
+                effective_ms
+            ],
         )?;
         tx.execute(
             "INSERT INTO bot_sessions(agent_id, asid, bot_id, bot_name, role_rev, updated_ms)
@@ -430,7 +726,7 @@ pub(crate) async fn set_bot_home(
                bot_name=excluded.bot_name,
                role_rev=excluded.role_rev,
                updated_ms=excluded.updated_ms",
-            params![agent_id, asid, bot_id, stored.name, role_rev as i64, now],
+            params![agent_id, asid, bot_id, stored.name, role_rev as i64, effective_ms],
         )?;
         let hydrated = by(&tx, "id", &bot_id)?;
         tx.commit()?;
@@ -441,9 +737,9 @@ pub(crate) async fn set_bot_home(
 
 /// Record a secondary/overflow session `(agent_id, asid)` created for `bot_id`
 /// (for instance when `tasks.delegate(bot=...)` fans out while the Bot's
-/// resident session is already busy). Preserves an existing `bot_homes` row so
-/// the Bot keeps one primary resident session while Gateway deduplicates all
-/// secondary sessions from session listings.
+/// resident session is already busy). Preserves an existing `bot_homes` and
+/// `bot_agent_homes` row so the Bot keeps one primary resident session per
+/// agent while Gateway deduplicates all secondary sessions from session listings.
 pub(crate) async fn record_bot_session(
     db: &SqliteStore,
     bot_id: &str,
@@ -458,6 +754,7 @@ pub(crate) async fn record_bot_session(
         asid.to_owned(),
         cwd.to_owned(),
     );
+    let agent_id_key = agent_id.to_ascii_lowercase();
     let now = crate::tasks::domain::now_ms() as i64;
     db.call(move |db| {
         let tx = db.transaction()?;
@@ -468,6 +765,11 @@ pub(crate) async fn record_bot_session(
             "INSERT OR IGNORE INTO bot_homes(bot_id, agent_id, asid, cwd, role_rev, updated_ms)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![bot_id, agent_id, asid, cwd, role_rev as i64, now],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO bot_agent_homes(bot_id, agent_id_key, agent_id, asid, cwd, role_rev, updated_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![bot_id, agent_id_key, agent_id, asid, cwd, role_rev as i64, now],
         )?;
         tx.execute(
             "INSERT INTO bot_sessions(agent_id, asid, bot_id, bot_name, role_rev, updated_ms)
@@ -535,6 +837,10 @@ pub(crate) async fn mark_role_delivered(
         tx.execute(
             "UPDATE bot_homes SET role_rev=?1, updated_ms=?2 WHERE bot_id=?3 AND asid=?4",
             params![role_rev as i64, now, bot_id, asid],
+        )?;
+        tx.execute(
+            "UPDATE bot_agent_homes SET role_rev=?1 WHERE bot_id=?2 AND asid=?3",
+            params![role_rev as i64, bot_id, asid],
         )?;
         tx.execute(
             "UPDATE bot_sessions SET role_rev=?1, updated_ms=?2 WHERE agent_id=?3 AND asid=?4",
@@ -605,4 +911,21 @@ pub(crate) async fn queued_bot_ids(db: &SqliteStore) -> anyhow::Result<Vec<Strin
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })
     .await
+}
+
+/// Whether `asid` is a Named Bot's persistent resident session in `bot_homes`.
+pub(crate) async fn is_bot_home(db: &SqliteStore, asid: &str) -> bool {
+    let asid = asid.to_owned();
+    db.call(move |db| {
+        Ok(db
+            .query_row(
+                "SELECT 1 FROM bot_homes WHERE asid=?1 LIMIT 1",
+                [&asid],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    })
+    .await
+    .unwrap_or(false)
 }

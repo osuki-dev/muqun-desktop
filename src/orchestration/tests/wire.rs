@@ -7151,3 +7151,181 @@ async fn an_approval_while_a_lead_pinned_to_self_works_here_is_accepted() {
 async fn an_approval_while_a_lead_pinned_to_this_computers_id_works_here_is_accepted() {
     approve_while_a_lead_pinned_here_works("server id").await;
 }
+
+#[tokio::test]
+async fn recheck_falls_back_to_lead_workspace_when_isolated_bot_worktree_fails() {
+    let (state, _herdr) = state_that_runs_commands();
+    let lead_dir = tempfile::tempdir().unwrap();
+    let bot_dir = tempfile::tempdir().unwrap();
+    std::fs::write(lead_dir.path().join("fixed.ok"), "ok\n").unwrap();
+
+    let lead_cwd = lead_dir.path().to_string_lossy().into_owned();
+    let bot_cwd = bot_dir.path().to_string_lossy().into_owned();
+    let now = crate::tasks::domain::now_ms();
+    let isolated_bot = state
+        .tasks
+        .insert_for_test(&crate::tasks::domain::Task {
+            id: TaskId("t_wire_recheck_bot".into()),
+            kind: crate::tasks::domain::TaskKind::Delegation,
+            goal: "isolated bot".into(),
+            cwd: Some(bot_cwd),
+            binding: crate::tasks::domain::TaskBinding::None,
+            state: TaskState::Done,
+            summary: None,
+            exit_code: None,
+            created_by: crate::tasks::domain::TaskPrincipal {
+                kind: crate::tasks::domain::PrincipalKind::Device,
+                id: "dev".into(),
+            },
+            created_ms: now,
+            updated_ms: now,
+            seq: 0,
+            parent: None,
+            origin: crate::tasks::domain::TaskOrigin::Agent,
+            label: None,
+            requester_name: None,
+            session_title: None,
+            mentions: vec![],
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        })
+        .await;
+
+    let run: crate::orchestration::Run = serde_json::from_value(json!({
+        "id": "o_wire_recheck",
+        "owner": "dev",
+        "request": {
+            "client_ref": "wire-recheck",
+            "goal": "fix in lead workspace",
+            "cwd": lead_cwd,
+            "coordinator": "claude",
+            "model": null,
+            "variant": null,
+        },
+        "created_ms": now,
+        "task_id": null,
+        "state": {
+            "items": [
+                {
+                    "task_id": isolated_bot.0,
+                    "role": "bot",
+                    "title": "Isolated Bot",
+                    "status": { "kind": "settled", "state": "verify_failed" },
+                    "attempt": 1,
+                    "spec": { "verify": ["test -f fixed.ok"] }
+                }
+            ]
+        }
+    }))
+    .unwrap();
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        kernel::effects::verify_item(
+            &state,
+            &run,
+            &format!("recheck/{}/1", isolated_bot.0),
+            Some(&isolated_bot.0),
+            "test -f fixed.ok",
+            Duration::from_secs(10),
+        ),
+    )
+    .await
+    .expect("recheck finished in time");
+    assert!(
+        matches!(
+            outcome,
+            kernel::types::ActionOutcome::Verified { exit_code: 0, .. }
+        ),
+        "expected recheck to pass via lead workspace fallback, got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn skip_all_route_skips_all_failed_bots_in_one_request() {
+    let state = state();
+    let repo = repo();
+    let mut req = request();
+    req.client_ref = format!("wire-skip-all-{}", uuid::Uuid::new_v4());
+    req.cwd = repo.path().to_string_lossy().into_owned();
+    let (mut run, _) = crate::orchestration::store::reserve(&state.db, "owner".into(), req)
+        .await
+        .unwrap();
+    run.state.lead_task_id = Some("t_lead".into());
+    run.state.items = vec![
+        kernel::types::Item {
+            task_id: "t_lead".into(),
+            role: kernel::types::Role::Lead,
+            title: "Lead".into(),
+            spec: Default::default(),
+            status: kernel::types::ItemStatus::Running,
+            attempt: 1,
+            takeovers: 0,
+            fix_rounds: 0,
+            agent: None,
+            worktree: None,
+            merge: None,
+        },
+        kernel::types::Item {
+            task_id: "t_bot_1".into(),
+            role: kernel::types::Role::Bot,
+            title: "Bot 1".into(),
+            spec: Default::default(),
+            status: kernel::types::ItemStatus::Failed {
+                reason: "failed 1".into(),
+            },
+            attempt: 1,
+            takeovers: 0,
+            fix_rounds: 0,
+            agent: None,
+            worktree: None,
+            merge: None,
+        },
+        kernel::types::Item {
+            task_id: "t_bot_2".into(),
+            role: kernel::types::Role::Bot,
+            title: "Bot 2".into(),
+            spec: Default::default(),
+            status: kernel::types::ItemStatus::Failed {
+                reason: "failed 2".into(),
+            },
+            attempt: 1,
+            takeovers: 0,
+            fix_rounds: 0,
+            agent: None,
+            worktree: None,
+            merge: None,
+        },
+    ];
+    crate::orchestration::store::commit(&state.db, run.id.clone(), run.state.clone(), "seed")
+        .await
+        .unwrap();
+
+    let (status, answer) = call(
+        &state,
+        "token",
+        "POST",
+        &format!("/api/orchestrations/{}/items/skip-all", run.id),
+        json!({"client_ref": "desk-skip-all-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let updated = crate::orchestration::store::read(&state.db, run.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        updated.state.items[0].status,
+        kernel::types::ItemStatus::Running
+    );
+    assert_eq!(
+        updated.state.items[1].status,
+        kernel::types::ItemStatus::Skipped
+    );
+    assert_eq!(
+        updated.state.items[2].status,
+        kernel::types::ItemStatus::Skipped
+    );
+}

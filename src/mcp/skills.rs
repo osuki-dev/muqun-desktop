@@ -125,8 +125,9 @@ Follow these rules whenever a task spans multiple linked computers.
 - Use `files.transfer(direction=\"push\"|\"pull\", machine, local_path, remote_path, overwrite?, resume?)` to copy artifacts or large files directly over Muqun's encrypted peer channel with chunked breakpoint resume and SHA-256 verification.
 - Use `git.sync(direction=\"push\"|\"pull\", machine, local_cwd, remote_cwd, include_uncommitted?, allow_dirty_target?)` to sync Git commits (incremental `git bundle`) and optional uncommitted binary diffs across linked computers without SSH. Keep `allow_dirty_target=false` unless you intend to discard uncommitted work on the destination.
 
-## 4. Share outputs without dumping huge payloads
+## 4. Share outputs and message existing conversations across computers
 - Use `files.present(path, machine=...)` to show images, logs, builds, or documents to the user in Muqun Desktop/App rather than pasting raw file dumps into chat.
+- Use `sessions.list(machine?, agent_id?, cwd?, query?, limit?)`, `sessions.read(asid, machine?, limit?, cursor?)`, `sessions.send(asid, message, machine?, delivery?)`, and `sessions.move(asid, cwd, machine?)` to find, inspect, message, or relocate any existing conversation on this computer or a linked peer by `asid` without spawning a new sub-task.
 ",
     },
     BuiltinSkill {
@@ -261,7 +262,7 @@ if (import.meta.main) {
 ```
 
 `renderFence` may return:
-- `{ kind: \"svg\", svg: \"<svg ...>...</svg>\", alt?, width?, height? }` — rasterized natively by Desktop (`resvg`) off the UI thread at crisp 2x HiDPI with CSS custom-property resolution (`var(--...)`) and click-to-zoom lightbox. For Mermaid diagrams (`mermaid`, `flowchart`), use `pele` (`bun add pele`, zero-DOM synchronous Mermaid 12.1.0 -> SVG) and inject `theme.colors` into `--pele-bg`, `--pele-fg`, `--pele-surface`, `--pele-border`, `--pele-line`, `--pele-muted`, `--pele-accent`;
+- `{ kind: \"svg\", svg: \"<svg ...>...</svg>\", alt?, width?, height? }` — rasterized natively by Desktop (`resvg`) off the UI thread at crisp 2x HiDPI with CSS custom-property resolution (`var(--...)`) and click-to-zoom lightbox. Desktop natively renders ```` ```mermaid ```` diagrams and LaTeX math (`$...$` / `$$...$$`) through `rune-kit`; use plugin `markdownFences` + `{ kind: \"svg\" }` for custom DSLs such as D3, Vega, or PlantUML (for example render SVG in the plugin and inject CSS custom properties);
 - `{ kind: \"view\", view: ViewNode }` — rendered directly on the Rune GPU at 120fps;
 - `{ kind: \"image\", src: \"data:image/png;base64,...\" | \"media:chart.svg\", alt?, width?, height? }` — decoded once and cached by content hash;
 - `{ kind: \"markdown\", text: \"...\" }` — rendered as rich Markdown.
@@ -289,8 +290,11 @@ if (import.meta.main) {
 }
 ```
 
-## 5. Always verify before finishing
-Run headless validation against the plugin directory so manifest schema, relative paths, and the Bun worker handshake are verified before reporting back:
+## 5. Gateway MCP capabilities (`contributes.mcp` + `defineMcpServer`)
+Plugins declaring `\"permissions\": [\"mcp.provider\"]`, `\"requires\": [\"mcp-provider\"]`, and `contributes.mcp` (`{ id, label?, entry: \"mcp.ts\", scope?: \"tasks\" | \"local_only\", timeoutSeconds? }`) automatically register a local stdio MCP server (tools + SEP-2640 skills) into the local Gateway's Unified MCP Hub while enabled—making the capability available to both Desktop and Mobile App agent sessions—and unregister it when toggled off. Build `mcp.ts` with `defineMcpServer` and `runMcpServer` from `@muqun/desktop` (zero external dependencies).
+
+## 6. Always verify before finishing
+Run headless validation against the plugin directory so manifest schema, relative paths, the Bun worker handshake, and any `contributes.mcp` server are verified before reporting back:
 
 ```bash
 muqun-desktop --verify-plugin ~/.config/muqun-desktop/plugins/<plugin-id>

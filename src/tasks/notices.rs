@@ -29,6 +29,9 @@ const BATCH: usize = 50;
 const SWEEP: Duration = Duration::from_secs(30);
 /// How long a failed send is tried again before its result is given up.
 const RETRY_WITHIN: Duration = Duration::from_secs(60 * 60);
+/// Post-boot grace window so a transient startup delivery error (while an
+/// agent adapter finishes warming up) never drops a pre-restart notice.
+const POST_BOOT_RETRY_GRACE: Duration = Duration::from_secs(5 * 60);
 /// Maximum file paths inlined in notices and summary `answer` before pointing
 /// to `result.files` / `tasks.read(what: "changes")`.
 const INLINE_FILES_CAP: usize = 6;
@@ -59,17 +62,29 @@ pub(crate) const MAX_RESULT_CHARS: usize = 32_000;
 /// giving a 4-Bot batch up to ~32k characters per Bot instead of <1k.
 pub(crate) const MAX_BATCH_RESULT_CHARS: usize = 128_000;
 
-/// Tell parents for the life of the gateway: on every child update to a
-/// reported state, every session going idle, and every [`SWEEP`].
+/// Tell parents for the life of the gateway: once adapters finish their
+/// initial startup attach, on every child update to a reported state, every
+/// session going idle, and every [`SWEEP`].
 pub(crate) fn spawn(state: AppState) {
     let mut tasks = state.task_events.subscribe();
     let mut agents = state.agent_runtime.subscribe_events();
+    let startup_ready = std::sync::Arc::new(tokio::sync::Notify::new());
+    {
+        let runtime = state.agent_runtime.clone();
+        let notify = startup_ready.clone();
+        tokio::spawn(async move {
+            if runtime.wait_for_first_pass().await {
+                notify.notify_one();
+            }
+        });
+    }
     tokio::spawn(async move {
         use tokio::sync::broadcast::error::RecvError;
         let mut sweep = tokio::time::interval(SWEEP);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = startup_ready.notified() => {}
                 _ = sweep.tick() => {
                     state.tasks.republish_waiting_parents().await;
                 }
@@ -154,6 +169,11 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
     if state.tasks.is_told(&child).await {
         return 0;
     }
+    if let Some(why) = stale_pre_restart_notice(state, &child, target).await {
+        tracing::info!(task = %child.id.0, why, "notices: suppressing stale pre-restart notice");
+        state.tasks.told_task(&child).await;
+        return 0;
+    }
     let readiness = match parent_ended(state, &child).await {
         Some(why) => Ready::Never(why),
         None => ready(state, target).await,
@@ -196,8 +216,9 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
             state.tasks.told_task(&child).await;
             1
         }
-        // A send that failed is tried again within the same hour, no longer.
-        Err(error) if recent(&child) => {
+        // A send that failed is tried again within the same hour (or post-boot
+        // grace window), no longer.
+        Err(error) if recent(state, &child) => {
             tracing::debug!(task = %child.id.0, %error, "notices: not told yet");
             0
         }
@@ -207,6 +228,94 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
             0
         }
     }
+}
+
+/// Whether `child` settled before this Gateway process booted and its parent
+/// run or session had already finished, heard, or progressed past that state
+/// before the restart (preventing day-old pre-restart tasks from waking Lead
+/// on reboot while still delivering recent pre-restart completions and fresh
+/// post-boot `RESTART_INTERRUPTED` moves).
+async fn stale_pre_restart_notice(
+    state: &AppState,
+    child: &Task,
+    target: &NoticeTarget,
+) -> Option<&'static str> {
+    let boot_ms = state.tasks.started_ms();
+    if child.updated_ms >= boot_ms {
+        return None;
+    }
+    if let Some(run_id) = state.tasks.run_of(&child.id).await.ok().flatten() {
+        if let Ok(Some(run)) = crate::orchestration::store::read(&state.db, run_id).await {
+            if crate::orchestration::attention::finished(&run) {
+                return Some("orchestration run already finished before restart");
+            }
+            let gates = &run.state.gates;
+            let current_state = crate::orchestration::kernel::feed::state_name(child.state);
+            let current_turn = crate::orchestration::kernel::feed::turn_of(state, child).await;
+            if let Some(note) = gates.notes.iter().rev().find(|n| n.task_id == child.id.0) {
+                let same_turn = note.state == current_state
+                    && (note.turn.is_none() || note.turn == current_turn);
+                if same_turn && (note.read || note.seq <= gates.heard) {
+                    return Some("result already heard by run Lead before restart");
+                }
+            } else if gates.heard > 0 && gates.unheard() == 0 {
+                // `gates.notes` drops notes with `seq <= gates.heard` once a
+                // Lead turn started after them ends. Only infer that `child`
+                // was already heard when `run.state.items` already records it
+                // settled in its current state and the run's Lead task itself
+                // updated after `child` settled.
+                let item_settled = run.state.items.iter().any(|item| {
+                    item.task_id == child.id.0
+                        && matches!(
+                            &item.status,
+                            crate::orchestration::kernel::types::ItemStatus::Settled { state }
+                                if state == current_state
+                        )
+                });
+                let lead_updated_after =
+                    match run.state.lead_task_id.as_deref().or(run.task_id.as_deref()) {
+                        Some(lead_id) => state
+                            .tasks
+                            .task(&super::domain::TaskId(lead_id.to_owned()))
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|lead| lead.updated_ms > child.updated_ms),
+                        None => false,
+                    };
+                if item_settled && lead_updated_after {
+                    return Some("all pre-restart Bot settles already heard by Lead");
+                }
+            }
+        }
+    }
+    if matches!(child.state, TaskState::IdleUnconfirmed | TaskState::Waiting)
+        && state.tasks.pending_queued_sends(&child.id) == 0
+    {
+        let age_before_boot_ms = boot_ms.saturating_sub(child.updated_ms);
+        if age_before_boot_ms > 6 * 60 * 60 * 1000 && child.state == TaskState::IdleUnconfirmed {
+            return Some("stale pre-restart idle_unconfirmed task");
+        }
+        // Never suppress a recently settled pre-restart child (within
+        // `RETRY_WITHIN` before boot) just because the parent session's
+        // timestamp moved while finishing its own turn or hearing another Bot.
+        if age_before_boot_ms > RETRY_WITHIN.as_millis() as u64 {
+            if let NoticeTarget::Session { agent_id, asid } = target {
+                if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
+                    if let Ok(parent_session) = manager.sessions().get_session(asid).await {
+                        if parent_session.updated_ms < boot_ms
+                            && parent_session.updated_ms > child.updated_ms.saturating_add(5_000)
+                        {
+                            return Some(
+                                "parent session already progressed after child settled before restart",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn deliver_barrier_group(
@@ -227,6 +336,11 @@ async fn deliver_barrier_group(
         match state.tasks.task(&child.id).await {
             Ok(Some(now)) if now.seq == child.seq && REPORTED_STATES.contains(&now.state) => {}
             _ => continue,
+        }
+        if let Some(why) = stale_pre_restart_notice(state, &child, target).await {
+            tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: suppressing stale pre-restart notice");
+            state.tasks.told_task(&child).await;
+            continue;
         }
         if let Some(why) = parent_ended(state, &child).await {
             tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: the parent is not told");
@@ -260,7 +374,7 @@ async fn deliver_barrier_group(
         )
         .await
     };
-    let any_recent = active_children.iter().any(recent);
+    let any_recent = active_children.iter().any(|child| recent(state, child));
     // Its parent may have been stopped since it was read.
     if let Some(why) = parent_ended(state, &active_children[0]).await {
         for child in &active_children {
@@ -335,29 +449,27 @@ pub(crate) async fn batch_message(
     )
 }
 
-/// Why a child's parent task will never take its result: it ended (the
-/// owner cancelled it, say) -- telling it would start a turn nobody wants.
-/// The Lead of a run under way that nobody stopped has not: its run waits
-/// for it to hear its Bots, and its attempt is kept open for that. A Lead
-/// whose run has finished takes no more of that run's results, even while
-/// its task stays open.
+/// Why a child's parent task will never take its result: the parent task (or
+/// its orchestration run) was explicitly cancelled, or its run already ended
+/// and `close_run` synthetically cancelled the lingering child. A Lead whose
+/// earlier turn finished (`Done`) or was superseded by a newer turn/run in the
+/// same session still receives untold results from its delegated sub-tasks.
 async fn parent_ended(state: &AppState, child: &Task) -> Option<&'static str> {
     let parent = child.parent.as_ref()?;
     let parent = state.tasks.task(parent).await.ok()??;
     match crate::orchestration::run_led_by(state, &parent.id).await {
-        Some((run, true)) => {
+        Some((run, true, cancelled)) => {
             let childs = state.tasks.run_of(&child.id).await.ok().flatten();
-            if childs.as_deref() == Some(run.as_str()) {
+            if childs.as_deref() == Some(run.as_str())
+                && (cancelled || child.state == TaskState::Cancelled)
+            {
                 return Some("the run has ended");
             }
         }
-        Some((_, false)) if parent.state != TaskState::Cancelled => return None,
+        Some((_, false, _)) if parent.state != TaskState::Cancelled => return None,
         _ => {}
     }
-    parent
-        .state
-        .is_terminal()
-        .then_some("the parent task has ended")
+    (parent.state == TaskState::Cancelled).then_some("the parent task has ended")
 }
 
 /// Whether a target can be told now.
@@ -370,8 +482,10 @@ enum Ready {
 }
 
 /// Whether `child`'s untold move is recent enough to try a failed send again.
-fn recent(child: &Task) -> bool {
-    now_ms().saturating_sub(child.updated_ms) < RETRY_WITHIN.as_millis() as u64
+fn recent(state: &AppState, child: &Task) -> bool {
+    let now = now_ms();
+    now.saturating_sub(child.updated_ms) < RETRY_WITHIN.as_millis() as u64
+        || now.saturating_sub(state.tasks.started_ms()) < POST_BOOT_RETRY_GRACE.as_millis() as u64
 }
 
 async fn ready(state: &AppState, target: &NoticeTarget) -> Ready {
@@ -690,17 +804,150 @@ pub(crate) async fn task_report_body(state: &AppState, child: &Task) -> Option<S
         .filter(|p| !p.is_empty() && !raw.contains(*p))
         .collect();
     if !missing_observed.is_empty() {
-        if !raw.is_empty() {
-            raw.push_str("\n\n");
+        let (still_modified, reverted_touches) =
+            partition_observed_files(child.cwd.as_deref(), child.created_ms, &missing_observed)
+                .await;
+        if !still_modified.is_empty() {
+            if !raw.is_empty() {
+                raw.push_str("\n\n");
+            }
+            raw.push_str(&format_compact_file_list(
+                "Observed modified files (session timeline)",
+                &still_modified,
+            ));
         }
-        raw.push_str(&format_compact_file_list(
-            "Observed modified files (session timeline)",
-            &missing_observed,
-        ));
+        if !reverted_touches.is_empty() {
+            if !raw.is_empty() {
+                raw.push_str("\n\n");
+            }
+            raw.push_str(&format_compact_file_list(
+                "Touched during turn, clean at finish (session timeline)",
+                &reverted_touches,
+            ));
+        }
     }
     let (redacted, _) = crate::mcp::reducer::redact_secrets(&raw);
     let trimmed = redacted.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Partition timeline-observed files in a git worktree into files still dirty
+/// or committed during the task versus files touched mid-turn and reverted
+async fn git_stdout_in(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Partition timeline-observed files in a git worktree into files still dirty
+/// or committed during the task versus files touched mid-turn and reverted
+/// clean before completion. Non-git workspaces keep all paths in the first set.
+async fn partition_observed_files<'a>(
+    cwd: Option<&str>,
+    created_ms: u64,
+    paths: &[&'a str],
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    let Some(cwd_str) = cwd.filter(|s| !s.trim().is_empty()) else {
+        return (paths.to_vec(), Vec::new());
+    };
+    let dir = Path::new(cwd_str);
+    if !dir.is_dir() {
+        return (paths.to_vec(), Vec::new());
+    }
+    let Some(toplevel_raw) = git_stdout_in(dir, &["rev-parse", "--show-toplevel"]).await else {
+        return (paths.to_vec(), Vec::new());
+    };
+    let toplevel = Path::new(toplevel_raw.trim());
+    if !toplevel.is_dir() {
+        return (paths.to_vec(), Vec::new());
+    }
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canon_cwd = canon_dir.to_string_lossy().into_owned();
+    let canon_top = std::fs::canonicalize(toplevel).unwrap_or_else(|_| toplevel.to_path_buf());
+
+    let mut active: HashSet<String> = HashSet::new();
+    let mut record_repo_rel = |rel: &str| {
+        let trimmed = rel.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return;
+        }
+        let abs = canon_top.join(trimmed);
+        let norm = crate::orchestration::normalize_changed_path(&canon_cwd, &abs.to_string_lossy());
+        if !norm.is_empty() {
+            active.insert(norm);
+        }
+    };
+
+    if let Some(status_out) = git_stdout_in(dir, &["status", "--porcelain=v1", "-uall"]).await {
+        for line in status_out.lines() {
+            if line.len() > 3 {
+                let entry = &line[3..];
+                if let Some((old_p, new_p)) = entry.split_once(" -> ") {
+                    record_repo_rel(old_p);
+                    record_repo_rel(new_p);
+                } else {
+                    record_repo_rel(entry);
+                }
+            }
+        }
+    } else {
+        return (paths.to_vec(), Vec::new());
+    }
+
+    let since_arg = format!("--since=@{}", created_ms / 1000);
+    if let Some(log_out) =
+        git_stdout_in(dir, &["log", &since_arg, "--name-only", "--pretty=format:"]).await
+    {
+        for line in log_out.lines() {
+            record_repo_rel(line);
+        }
+    }
+
+    let mut modified = Vec::new();
+    let mut reverted = Vec::new();
+    for &path in paths {
+        let norm = crate::orchestration::normalize_changed_path(cwd_str, path);
+        let canon_norm = {
+            let candidate = Path::new(path);
+            let full = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                canon_dir.join(candidate)
+            };
+            let resolved = std::fs::canonicalize(&full).unwrap_or_else(|_| {
+                if let (Some(parent), Some(name)) = (full.parent(), full.file_name()) {
+                    std::fs::canonicalize(parent)
+                        .map(|p| p.join(name))
+                        .unwrap_or(full)
+                } else {
+                    full
+                }
+            });
+            crate::orchestration::normalize_changed_path(&canon_cwd, &resolved.to_string_lossy())
+        };
+        if active.contains(path)
+            || (!norm.is_empty() && active.contains(&norm))
+            || (!canon_norm.is_empty() && active.contains(&canon_norm))
+        {
+            modified.push(path);
+        } else {
+            reverted.push(path);
+        }
+    }
+    (modified, reverted)
 }
 
 /// The line a parent is told: who, how it ended, and what it said.
@@ -783,15 +1030,44 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
         None
     };
     let result = markdown_result_with_hint(&raw, MAX_RESULT_CHARS, Some(&child.id.0));
+    let waiting_how = if child.state == TaskState::Waiting {
+        match state
+            .tasks
+            .waiting_state_json(state, &child.id, child.state, &child.binding)
+            .await
+            .as_ref()
+            .and_then(|v| v.get("kind").and_then(serde_json::Value::as_str))
+        {
+            Some("tool_permission") => {
+                "needs an answer (waiting for tool permission approval; send instructions via tasks.send to interrupt and redirect, or approve in Desktop)"
+            }
+            Some("question_form") => {
+                "needs an answer (waiting for question form reply via tasks.send)"
+            }
+            Some("caller_reply") => {
+                "needs an answer (blocked via tasks.complete; reply via tasks.send)"
+            }
+            Some("quota_hold") => {
+                "needs an answer (waiting for model quota reset or pool failover)"
+            }
+            _ => "needs an answer",
+        }
+    } else {
+        "needs an answer"
+    };
     let (how, fallback) = match child.state {
         TaskState::Done => ("finished", "it is done."),
-        TaskState::Waiting => ("needs an answer", "it is waiting for you."),
+        TaskState::Waiting => (waiting_how, "it is waiting for you."),
         TaskState::IdleUnconfirmed if restart_interrupted => (
             "was interrupted by a gateway restart before calling tasks.complete (its session is preserved; resume via tasks.send or reuse_task_id)",
             "its turn was interrupted by a gateway restart.",
         ),
+        TaskState::IdleUnconfirmed if !result.is_empty() => (
+            "finished its turn with a reply (without calling tasks.complete)",
+            "it left no message.",
+        ),
         TaskState::IdleUnconfirmed => (
-            "stopped without saying it is finished",
+            "stopped without leaving a reply or calling tasks.complete",
             "it left no message.",
         ),
         TaskState::Cancelled => (
@@ -1625,5 +1901,333 @@ mod tests {
         );
         let review_body = append_work_result("Reviewed diff.".into(), &res, true);
         assert!(review_body.contains("**Review (pass):**"), "{review_body}");
+    }
+
+    #[cfg_attr(windows, ignore = "git test helper assumes POSIX env")]
+    #[tokio::test]
+    async fn partition_observed_files_separates_reverted_mid_turn_touches_from_real_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str], date: Option<&str>| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com");
+            if let Some(d) = date {
+                cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+            }
+            assert!(cmd.output().unwrap().status.success());
+        };
+        git(&["init"], None);
+        std::fs::write(root.join("reverted.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.join("committed.ts"), "export const b = 1;\n").unwrap();
+        std::fs::write(root.join("dirty.ts"), "export const c = 1;\n").unwrap();
+        git(&["add", "."], None);
+        git(&["commit", "-m", "baseline"], Some("2026-01-01T00:00:00Z"));
+
+        let task_created_ms = crate::tasks::domain::now_ms();
+
+        // Simulate Bot committing `committed.ts`, modifying `dirty.ts`, and touching then reverting `reverted.ts`.
+        std::fs::write(root.join("committed.ts"), "export const b = 2;\n").unwrap();
+        git(&["add", "committed.ts"], None);
+        git(&["commit", "-m", "bot change"], None);
+
+        std::fs::write(root.join("dirty.ts"), "export const c = 2;\n").unwrap();
+        std::fs::write(root.join("reverted.ts"), "export const a = 999;\n").unwrap();
+        std::fs::write(root.join("reverted.ts"), "export const a = 1;\n").unwrap();
+
+        let observed = ["committed.ts", "dirty.ts", "reverted.ts"];
+        let (modified, reverted) =
+            partition_observed_files(Some(&root.to_string_lossy()), task_created_ms, &observed)
+                .await;
+        assert_eq!(modified, vec!["committed.ts", "dirty.ts"]);
+        assert_eq!(reverted, vec!["reverted.ts"]);
+
+        #[cfg(unix)]
+        {
+            let link_parent = tempfile::tempdir().unwrap();
+            let symlink_cwd = link_parent.path().join("symlink-repo");
+            std::os::unix::fs::symlink(root, &symlink_cwd).unwrap();
+            let sym_dirty = symlink_cwd.join("dirty.ts").to_string_lossy().into_owned();
+            let sym_reverted = symlink_cwd
+                .join("reverted.ts")
+                .to_string_lossy()
+                .into_owned();
+            let sym_observed = ["committed.ts", sym_dirty.as_str(), sym_reverted.as_str()];
+            let (sym_mod, sym_rev) = partition_observed_files(
+                Some(&symlink_cwd.to_string_lossy()),
+                task_created_ms,
+                &sym_observed,
+            )
+            .await;
+            assert_eq!(sym_mod, vec!["committed.ts", sym_dirty.as_str()]);
+            assert_eq!(sym_rev, vec![sym_reverted.as_str()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn prior_run_bot_completion_notice_still_reaches_lead_after_new_turn_and_run_end() {
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("ses_lead", 1)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let lead_parent = app
+            .tasks
+            .insert_for_test(&Task {
+                binding: TaskBinding::AgentSession {
+                    agent_id: "opencode".into(),
+                    asid: "ses_lead".into(),
+                },
+                ..child(TaskState::Working, None)
+            })
+            .await;
+        // File lead_parent under a finished run (`Approved`) whose attempt already ended
+        // while the Lead task itself stays open (the exact `close_run` state), AND
+        // verify a superseded Lead parent (`Done`) never drops a child Bot's result.
+        let lead_id = lead_parent.0.clone();
+        app.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, task_id, state_json) \
+                     VALUES('o_prev_done', 'd1', 'ref-1', \
+                            '{\"client_ref\":\"ref-1\",\"goal\":\"build\",\"cwd\":\"/tmp\",\"coordinator\":\"opencode\",\"asid\":\"ses_lead\"}', \
+                            10, ?1, '{\"mao_phase\":\"approved\",\"coder_asid\":\"ses_lead\"}')",
+                    [&lead_id],
+                )?;
+                c.execute(
+                    "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, end_reason) \
+                     VALUES(?1, 1, 'opencode', 'ses_lead', 10, 20, 'ended')",
+                    [&lead_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        app.tasks
+            .assign_run(&lead_parent, "o_prev_done")
+            .await
+            .unwrap();
+
+        let bot = app
+            .tasks
+            .insert_for_test(&Task {
+                parent: Some(lead_parent.clone()),
+                ..child(TaskState::Done, Some("Committed osuki-merchant fix"))
+            })
+            .await;
+        app.tasks.assign_run(&bot, "o_prev_done").await.unwrap();
+        let target = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_lead".into(),
+        };
+        app.tasks.notify(&bot, &target).await;
+
+        // `holds_notices` must NOT deadlock a finished run's Lead session.
+        assert!(
+            !app.tasks.holds_notices("ses_lead").await,
+            "finished run must not permanently hold notices for its Lead session"
+        );
+
+        // User sends a follow-up message ("status?") into `ses_lead`, making it temporarily Busy and stamping `person_prompted`.
+        app.tasks.detach_idle_callback_tasks(&app, "ses_lead").await;
+        let _ = app.tasks.person_prompted("ses_lead");
+        app.tasks
+            .follow(
+                &app,
+                &AgentDomainEvent::StatusChanged {
+                    asid: AgentSessionId("ses_lead".into()),
+                    status: AgentSessionStatus::Busy,
+                    error: None,
+                    seq: 1,
+                },
+            )
+            .await;
+
+        // While `ses_lead` is Busy answering the user, the Bot notice is queued, NOT dropped.
+        assert_eq!(deliver(&app).await, 0);
+        assert_eq!(
+            app.tasks.pending_notices(0, 10).await.unwrap().len(),
+            1,
+            "pending notice must stay queued while Lead is busy"
+        );
+
+        // Even if a new turn/run supersedes `lead_parent` to Done, `bot`'s notice still delivers
+        // once `ses_lead` becomes Idle.
+        let lead_now = app.tasks.task(&lead_parent).await.unwrap().unwrap();
+        assert!(app.tasks.supersede_task(&lead_now).await);
+        app.tasks
+            .follow(
+                &app,
+                &AgentDomainEvent::StatusChanged {
+                    asid: AgentSessionId("ses_lead".into()),
+                    status: AgentSessionStatus::Idle,
+                    error: None,
+                    seq: 2,
+                },
+            )
+            .await;
+
+        assert_eq!(deliver(&app).await, 1);
+        let sent = prompts.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("Committed osuki-merchant fix"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn pre_restart_bot_completion_is_delivered_even_when_earlier_bots_were_heard() {
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("ses_lead", 1), ("ses_bot2", 1)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let lead_id = app
+            .tasks
+            .insert_for_test(&Task {
+                binding: TaskBinding::AgentSession {
+                    agent_id: "opencode".into(),
+                    asid: "ses_lead".into(),
+                },
+                ..child(TaskState::Working, None)
+            })
+            .await;
+
+        let boot_ms = app.tasks.started_ms();
+        let lead_old_ms = boot_ms.saturating_sub(180_000);
+        let bot_done_ms = boot_ms.saturating_sub(90_000);
+
+        let mut bot2 = child(TaskState::Done, Some("Bot 2 completed 90s before restart"));
+        bot2.parent = Some(lead_id.clone());
+        bot2.binding = TaskBinding::AgentSession {
+            agent_id: "opencode".into(),
+            asid: "ses_bot2".into(),
+        };
+        let bot2_id = app.tasks.insert_for_test(&bot2).await;
+        let parent = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_lead".into(),
+        };
+        app.tasks.notify(&bot2_id, &parent).await;
+
+        // Seed an active orchestration run where Lead already heard an earlier
+        // Bot (`gates.heard = 1`, `gates.settles = 1`, `gates.notes = []`,
+        // `gates.unheard() == 0`) and Bot 2 is NOT yet recorded as settled.
+        let lead_id_str = lead_id.0.clone();
+        let bot2_id_str = bot2_id.0.clone();
+        app.db
+            .call(move |db| {
+                let request = serde_json::json!({
+                    "client_ref": "pre-restart-bot2",
+                    "goal": "orchestrate bots",
+                    "cwd": "/work",
+                    "coordinator": "opencode",
+                    "asid": "ses_lead"
+                });
+                let state_json = serde_json::json!({
+                    "coder_asid": "ses_lead",
+                    "lead_task_id": lead_id_str,
+                    "gates": {
+                        "settles": 1,
+                        "heard": 1,
+                        "turn_from": 1,
+                        "lead_turns": 1,
+                        "notes": []
+                    }
+                });
+                db.execute(
+                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, task_id, state_json) \
+                     VALUES('run-pre-restart', 'admin', 'pre-restart-bot2', ?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        request.to_string(),
+                        lead_old_ms as i64,
+                        lead_id_str,
+                        state_json.to_string()
+                    ],
+                )?;
+                db.execute(
+                    "UPDATE tasks SET updated_ms = ?1 WHERE id = ?2",
+                    rusqlite::params![lead_old_ms as i64, lead_id_str],
+                )?;
+                db.execute(
+                    "UPDATE tasks SET updated_ms = ?1, run_id = 'run-pre-restart' WHERE id = ?2",
+                    rusqlite::params![bot_done_ms as i64, bot2_id_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            deliver(&app).await,
+            1,
+            "Bot 2 finished 90s before restart must be delivered to Lead after restart"
+        );
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("Bot 2 completed 90s before restart"),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_pre_restart_idle_unconfirmed_bot_is_delivered_even_if_parent_updated_after() {
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let boot_ms = app.tasks.started_ms();
+        let bot_done_ms = boot_ms.saturating_sub(90_000);
+        let parent_updated_ms = boot_ms.saturating_sub(75_000);
+
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![
+            crate::test_support::fake_session("ses_lead", parent_updated_ms),
+            crate::test_support::fake_session("ses_bot_prose", bot_done_ms),
+        ];
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let mut bot = child(
+            TaskState::IdleUnconfirmed,
+            Some("Finished implementation in prose 90s before restart"),
+        );
+        bot.binding = TaskBinding::AgentSession {
+            agent_id: "opencode".into(),
+            asid: "ses_bot_prose".into(),
+        };
+        let bot_id = app.tasks.insert_for_test(&bot).await;
+        app.tasks
+            .notify(
+                &bot_id,
+                &NoticeTarget::Session {
+                    agent_id: "opencode".into(),
+                    asid: "ses_lead".into(),
+                },
+            )
+            .await;
+        let bot_id_str = bot_id.0.clone();
+        app.db
+            .call(move |db| {
+                db.execute(
+                    "UPDATE tasks SET updated_ms = ?1 WHERE id = ?2",
+                    rusqlite::params![bot_done_ms as i64, bot_id_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            deliver(&app).await,
+            1,
+            "recent pre-restart IdleUnconfirmed Bot must not be suppressed by parent updated_ms"
+        );
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("Finished implementation in prose 90s before restart"),
+            "{sent:?}"
+        );
     }
 }

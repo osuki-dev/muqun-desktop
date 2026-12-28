@@ -148,6 +148,37 @@ pub fn item(thread: &str, turn: &str, value: &Value, at_ms: u64) -> Vec<Timeline
                 })
                 .unwrap_or_default();
             let text = super::async_questions::display_reply(&text).unwrap_or(text);
+            let text = if text.trim().is_empty() {
+                let skill_mentions: Vec<String> = value["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| v["type"].as_str() == Some("skill"))
+                    .filter_map(|v| {
+                        let name = v["name"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?;
+                        let path = v["path"]
+                            .as_str()
+                            .or_else(|| v["location"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        Some(
+                            crate::agents::skill_mentions::format_skill_mention_markdown(
+                                name, path, None,
+                            ),
+                        )
+                    })
+                    .collect();
+                if skill_mentions.is_empty() {
+                    text
+                } else {
+                    skill_mentions.join(" ")
+                }
+            } else {
+                text
+            };
             let mut parts = vec![(text_item_id(&message, 0), AgentPart::Text { text })];
             for (index, input) in value["content"]
                 .as_array()
@@ -607,6 +638,11 @@ fn skill_from_metadata(row: &Value) -> Option<SkillInfo> {
         description: description.to_string(),
         slash: enabled,
         autoinvoke: false,
+        location: row
+            .get("path")
+            .or_else(|| row.get("location"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -782,10 +818,18 @@ mod tests {
         assert_eq!(skills[0].description, "Draft the message");
         assert!(skills[0].slash);
         assert!(!skills[0].autoinvoke);
+        assert_eq!(
+            skills[0].location.as_deref(),
+            Some("/synthetic/skills/commit/SKILL.md")
+        );
         // The disabled copy is replaced by the enabled one of the same name.
         assert_eq!(skills[1].id, "pdf");
         assert!(skills[1].slash);
         assert_eq!(skills[1].description, "Read PDFs");
+        assert_eq!(
+            skills[1].location.as_deref(),
+            Some("/synthetic/repo/.codex/skills/pdf/SKILL.md")
+        );
     }
 
     #[test]
@@ -800,6 +844,35 @@ mod tests {
             map_skills(&json!({"data": [{"model": "fixture-model", "displayName": "Fixture"}]}))
                 .is_err(),
             "a model page is not a skills list"
+        );
+    }
+
+    #[test]
+    fn skill_only_user_message_synthesizes_clickable_skill_link() {
+        let rows = super::item(
+            "thread",
+            "turn",
+            &json!({
+                "id": "user-skill",
+                "type": "userMessage",
+                "content": [
+                    {
+                        "type": "skill",
+                        "name": "weekend-homework",
+                        "path": "/home/ryu/.agents/skills/weekend-homework/SKILL.md"
+                    }
+                ]
+            }),
+            10,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].part,
+            crate::agents::domain::AgentPart::Text {
+                text:
+                    "[$weekend-homework](file:///home/ryu/.agents/skills/weekend-homework/SKILL.md)"
+                        .into()
+            }
         );
     }
 }

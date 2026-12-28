@@ -64,19 +64,141 @@ pub(super) fn scan_from(
 // large object key. Only oversized records go through this adapter. Short strings
 // (including JSON escapes) pass through verbatim; longer strings are replaced.
 const STRING_LIMIT: usize = 8192;
+const VALIDATE_CHUNK: usize = 8192;
 const OMITTED: &[u8] = b"\"[Large Pi payload omitted]\"";
 
-struct ShortStrings<R> {
-    source: R,
-    pending: Vec<u8>,
-    offset: usize,
+/// Streaming JSON string compactor that validates every byte of abbreviated
+/// strings (UTF-8, escapes, surrogate pairs) without buffering them in memory.
+pub(super) struct StringCompactor {
+    string_limit: usize,
+    data_string_limit: Option<usize>,
     string: Vec<u8>,
     in_string: bool,
     escaped: bool,
     protected_key: bool,
     protected_value: bool,
+    data_key: bool,
+    data_value: bool,
     abbreviated: bool,
     invalid: bool,
+}
+
+impl StringCompactor {
+    pub(super) fn new(string_limit: usize, data_string_limit: Option<usize>) -> Self {
+        Self {
+            string_limit,
+            data_string_limit,
+            string: Vec::new(),
+            in_string: false,
+            escaped: false,
+            protected_key: false,
+            protected_value: false,
+            data_key: false,
+            data_value: false,
+            abbreviated: false,
+            invalid: false,
+        }
+    }
+
+    /// Feed `input` bytes into the compactor, appending compacted JSON bytes to
+    /// `out`. Returns `false` if `max_out` would be exceeded.
+    pub(super) fn push(&mut self, input: &[u8], out: &mut Vec<u8>, max_out: Option<usize>) -> bool {
+        for &byte in input {
+            if self.in_string {
+                if !self.invalid {
+                    self.string.push(byte);
+                }
+                let closes = !self.escaped && byte == b'"';
+                self.escaped = !self.escaped && byte == b'\\';
+                if closes {
+                    self.protected_key = !self.abbreviated && identity_key(&self.string);
+                    self.data_key = !self.abbreviated
+                        && self.data_string_limit.is_some()
+                        && is_data_key(&self.string);
+                    if self.abbreviated && !self.invalid {
+                        self.invalid = serde_json::from_slice::<String>(&self.string).is_err();
+                    }
+                    let emit = if self.invalid {
+                        &b"!"[..]
+                    } else if self.abbreviated {
+                        OMITTED
+                    } else {
+                        &self.string
+                    };
+                    if max_out.is_some_and(|limit| out.len().saturating_add(emit.len()) > limit) {
+                        return false;
+                    }
+                    out.extend_from_slice(emit);
+                    self.in_string = false;
+                    self.protected_value = false;
+                    self.data_value = false;
+                } else if !self.invalid {
+                    let threshold = if self.abbreviated {
+                        VALIDATE_CHUNK.min(self.string_limit)
+                    } else if self.data_value {
+                        self.data_string_limit
+                            .unwrap_or(self.string_limit)
+                            .min(self.string_limit)
+                    } else {
+                        self.string_limit
+                    };
+                    if self.string.len() > threshold {
+                        self.abbreviated = true;
+                        self.invalid = self.protected_value || !validate_segment(&mut self.string);
+                    }
+                }
+            } else if byte == b'"' {
+                self.in_string = true;
+                self.abbreviated = false;
+                self.invalid = false;
+                self.string.clear();
+                self.string.push(byte);
+            } else {
+                if !byte.is_ascii_whitespace() {
+                    self.protected_value = byte == b':' && self.protected_key;
+                    self.protected_key = false;
+                    self.data_value = byte == b':' && self.data_key;
+                    self.data_key = false;
+                }
+                // A long object key must never become the shared display
+                // placeholder. A long array element has no such restriction.
+                if byte == b':' && self.abbreviated {
+                    if max_out.is_some_and(|limit| out.len().saturating_add(1) > limit) {
+                        return false;
+                    }
+                    out.push(b'!');
+                }
+                if !byte.is_ascii_whitespace() {
+                    self.abbreviated = false;
+                }
+                if max_out.is_some_and(|limit| out.len().saturating_add(1) > limit) {
+                    return false;
+                }
+                out.push(byte);
+            }
+        }
+        true
+    }
+
+    /// Finish the record at end-of-line/EOF. An unterminated string stays
+    /// invalid for `serde_json` rather than being silently repaired.
+    pub(super) fn finish(&mut self, out: &mut Vec<u8>, max_out: Option<usize>) -> bool {
+        if self.in_string {
+            self.in_string = false;
+            if max_out.is_some_and(|limit| out.len().saturating_add(1) > limit) {
+                return false;
+            }
+            out.push(b'!');
+        }
+        true
+    }
+}
+
+struct ShortStrings<R> {
+    source: R,
+    pending: Vec<u8>,
+    offset: usize,
+    compactor: StringCompactor,
 }
 
 impl<R: BufRead> ShortStrings<R> {
@@ -85,13 +207,7 @@ impl<R: BufRead> ShortStrings<R> {
             source,
             pending: Vec::new(),
             offset: 0,
-            string: Vec::new(),
-            in_string: false,
-            escaped: false,
-            protected_key: false,
-            protected_value: false,
-            abbreviated: false,
-            invalid: false,
+            compactor: StringCompactor::new(STRING_LIMIT, None),
         }
     }
 }
@@ -102,7 +218,7 @@ impl<R: BufRead> ShortStrings<R> {
 fn validate_segment(bytes: &mut Vec<u8>) -> bool {
     let end = bytes.len();
     bytes.push(b'"');
-    for cut in (end.saturating_sub(12)..=end).rev() {
+    for cut in (end.saturating_sub(12).max(1)..=end).rev() {
         let saved = std::mem::replace(&mut bytes[cut], b'"');
         let valid = serde_json::from_slice::<String>(&bytes[..=cut]).is_ok();
         bytes[cut] = saved;
@@ -113,6 +229,14 @@ fn validate_segment(bytes: &mut Vec<u8>) -> bool {
         }
     }
     false
+}
+
+fn is_data_key(raw: &[u8]) -> bool {
+    if raw.contains(&b'\\') {
+        serde_json::from_slice::<String>(raw).is_ok_and(|s| s == "data")
+    } else {
+        raw == b"\"data\""
+    }
 }
 
 // The byte spelling of an escaped key is not its identity. In particular,
@@ -155,62 +279,15 @@ impl<R: BufRead> Read for ShortStrings<R> {
             self.offset = 0;
             let chunk = self.source.fill_buf()?;
             if chunk.is_empty() {
-                if self.in_string {
-                    // Keep the record invalid for serde rather than reporting a disk error.
-                    self.in_string = false;
-                    out[0] = b'!';
-                    return Ok(1);
+                // Keep an unterminated string invalid for serde rather than reporting a disk error.
+                let _ = self.compactor.finish(&mut self.pending, None);
+                if self.pending.is_empty() {
+                    return Ok(0);
                 }
-                return Ok(0);
+                break;
             }
             let used = chunk.len().min(16 * 1024);
-            for &byte in &chunk[..used] {
-                if self.in_string {
-                    if !self.invalid {
-                        self.string.push(byte);
-                    }
-                    let closes = !self.escaped && byte == b'"';
-                    self.escaped = !self.escaped && byte == b'\\';
-                    if closes {
-                        self.protected_key = !self.abbreviated && identity_key(&self.string);
-                        if self.abbreviated && !self.invalid {
-                            self.invalid = serde_json::from_slice::<String>(&self.string).is_err();
-                        }
-                        self.pending.extend_from_slice(if self.invalid {
-                            b"!"
-                        } else if self.abbreviated {
-                            OMITTED
-                        } else {
-                            &self.string
-                        });
-                        self.in_string = false;
-                        self.protected_value = false;
-                    } else if !self.invalid && self.string.len() > STRING_LIMIT {
-                        self.abbreviated = true;
-                        self.invalid = self.protected_value || !validate_segment(&mut self.string);
-                    }
-                } else if byte == b'"' {
-                    self.in_string = true;
-                    self.abbreviated = false;
-                    self.invalid = false;
-                    self.string.clear();
-                    self.string.push(byte);
-                } else {
-                    if !byte.is_ascii_whitespace() {
-                        self.protected_value = byte == b':' && self.protected_key;
-                        self.protected_key = false;
-                    }
-                    // A long object key must never become the shared display
-                    // placeholder. A long array element has no such restriction.
-                    if byte == b':' && self.abbreviated {
-                        self.pending.push(b'!');
-                    }
-                    if !byte.is_ascii_whitespace() {
-                        self.abbreviated = false;
-                    }
-                    self.pending.push(byte);
-                }
-            }
+            let _ = self.compactor.push(&chunk[..used], &mut self.pending, None);
             self.source.consume(used);
         }
         let n = (self.pending.len() - self.offset).min(out.len());

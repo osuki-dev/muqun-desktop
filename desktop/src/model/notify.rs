@@ -20,8 +20,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use muqun_gateway::agents::{AgentDomainEvent, AgentSessionInfo, AgentSessionStatus};
+use muqun_gateway::agents::{
+    AgentDomainEvent, AgentPart, AgentSessionInfo, AgentSessionStatus, TimelineItem, TimelineRole,
+};
+use muqun_gateway::connectivity::push::summarize_completion_text;
 use muqun_gateway::platform::i18n;
+use serde_json::Value;
 
 use crate::config::Language;
 use crate::platform::notify::Notice;
@@ -34,6 +38,7 @@ pub const COMPLETION_COOLDOWN: Duration = Duration::from_secs(120);
 /// Forget everything past this many open requests or sessions; costs at most
 /// a repeated or a missed notification.
 const CAPACITY: usize = 1024;
+const MAX_TURN_SUMMARY_BYTES: usize = 2 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionKind {
@@ -47,6 +52,7 @@ pub enum AttentionKind {
 pub struct Attention {
     pub asid: String,
     pub kind: AttentionKind,
+    pub summary: Option<String>,
 }
 
 /// The gateway's `AgentPushGates`, keyed the same way.
@@ -57,6 +63,143 @@ pub struct Gate {
     statuses: HashMap<String, AgentSessionStatus>,
     idle_since: HashMap<String, Instant>,
     completed_at: HashMap<String, Instant>,
+    turn_summaries: HashMap<String, TurnSummaryState>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CompactTextItem {
+    id: String,
+    message_id: String,
+    text: String,
+}
+
+#[derive(Debug, Default)]
+struct TurnSummaryState {
+    texts: Vec<CompactTextItem>,
+    tasks_complete: Option<String>,
+    tasks_complete_id: Option<String>,
+    bytes: usize,
+}
+
+fn truncate_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s[..cut].to_owned()
+}
+
+impl TurnSummaryState {
+    fn clear(&mut self) {
+        self.texts.clear();
+        self.tasks_complete = None;
+        self.tasks_complete_id = None;
+        self.bytes = 0;
+    }
+
+    fn recompute_bytes(&mut self) {
+        self.bytes = self
+            .texts
+            .iter()
+            .map(|item| item.id.len() + item.message_id.len() + item.text.len())
+            .sum::<usize>()
+            + self.tasks_complete.as_ref().map_or(0, String::len);
+    }
+
+    fn trim_to_budget(&mut self) {
+        if let Some(summary) = self.tasks_complete.as_mut() {
+            *summary = truncate_bytes(summary, MAX_TURN_SUMMARY_BYTES.min(512));
+        }
+        let tasks_len = self.tasks_complete.as_ref().map_or(0, String::len);
+        let budget = MAX_TURN_SUMMARY_BYTES.saturating_sub(tasks_len);
+        loop {
+            let total: usize = self
+                .texts
+                .iter()
+                .map(|item| item.id.len() + item.message_id.len() + item.text.len())
+                .sum();
+            if total <= budget || self.texts.len() <= 1 {
+                break;
+            }
+            self.texts.remove(0);
+        }
+        if let Some(last) = self.texts.last_mut() {
+            let fixed = last.id.len() + last.message_id.len();
+            let allowed = budget.saturating_sub(fixed);
+            if allowed == 0 {
+                self.texts.clear();
+            } else if last.text.len() > allowed {
+                last.text = truncate_bytes(&last.text, allowed);
+            }
+        }
+        self.recompute_bytes();
+    }
+
+    fn upsert_text(&mut self, id: &str, message_id: &str, text: &str) {
+        if let Some(existing) = self.texts.iter_mut().find(|item| item.id == id) {
+            existing.message_id = message_id.to_owned();
+            existing.text = text.to_owned();
+        } else {
+            self.texts.push(CompactTextItem {
+                id: id.to_owned(),
+                message_id: message_id.to_owned(),
+                text: text.to_owned(),
+            });
+        }
+        self.recompute_bytes();
+        self.trim_to_budget();
+    }
+
+    fn set_tasks_complete(&mut self, id: &str, summary: &str) {
+        let trimmed = summary.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.tasks_complete = Some(truncate_bytes(trimmed, MAX_TURN_SUMMARY_BYTES.min(512)));
+        self.tasks_complete_id = Some(id.to_owned());
+        self.recompute_bytes();
+        self.trim_to_budget();
+    }
+
+    fn remove_ids(&mut self, ids: &[String]) {
+        self.texts.retain(|item| !ids.contains(&item.id));
+        if self
+            .tasks_complete_id
+            .as_ref()
+            .is_some_and(|id| ids.contains(id))
+        {
+            self.tasks_complete = None;
+            self.tasks_complete_id = None;
+        }
+        self.recompute_bytes();
+    }
+
+    fn summarize(&self) -> Option<String> {
+        if let Some(last) = self
+            .texts
+            .iter()
+            .rev()
+            .find(|item| !item.text.trim().is_empty())
+        {
+            let message_id = &last.message_id;
+            let joined = self
+                .texts
+                .iter()
+                .filter(|item| &item.message_id == message_id && !item.text.trim().is_empty())
+                .map(|item| item.text.trim())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(summary) = summarize_completion_text(&joined) {
+                return Some(summary);
+            }
+        }
+        self.tasks_complete
+            .as_deref()
+            .and_then(summarize_completion_text)
+    }
 }
 
 impl Gate {
@@ -76,6 +219,7 @@ impl Gate {
             Some(Attention {
                 asid: asid.to_string(),
                 kind,
+                summary: None,
             })
         };
         match event {
@@ -97,10 +241,47 @@ impl Gate {
             E::FormResolved { asid, form_id, .. } => {
                 self.forms.remove(&(asid.0.clone(), form_id.clone()));
             }
+            E::TimelineUpsert { asid, items, .. } => {
+                self.observe_timeline(&asid.0, items);
+            }
+            E::TimelineRemoved { asid, ids, .. } => {
+                if let Some(held) = self.turn_summaries.get_mut(&asid.0) {
+                    held.remove_ids(ids);
+                }
+            }
             E::StatusChanged { asid, status, .. } => self.observe(&asid.0, *status, now),
             _ => {}
         }
         None
+    }
+
+    fn observe_timeline(&mut self, asid: &str, incoming: &[TimelineItem]) {
+        if incoming.is_empty() {
+            return;
+        }
+        if !self.turn_summaries.contains_key(asid) && self.turn_summaries.len() >= CAPACITY {
+            self.turn_summaries.clear();
+        }
+        let held = self.turn_summaries.entry(asid.to_string()).or_default();
+        for item in incoming {
+            if item.role == TimelineRole::User {
+                held.clear();
+                continue;
+            }
+            match &item.part {
+                AgentPart::Text { text } if item.role == TimelineRole::Assistant => {
+                    held.upsert_text(&item.id, &item.message_id, text);
+                }
+                AgentPart::Tool(call)
+                    if call.name == "tasks.complete" || call.name.ends_with("tasks_complete") =>
+                {
+                    if let Some(summary) = call.input.get("summary").and_then(Value::as_str) {
+                        held.set_tasks_complete(&item.id, summary);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn observe(&mut self, asid: &str, status: AgentSessionStatus, now: Instant) {
@@ -121,7 +302,16 @@ impl Gate {
     }
 
     /// Sessions whose turn end is confirmed by `now`; each is handed out once.
+    #[cfg(test)]
     pub fn finished(&mut self, now: Instant) -> Vec<String> {
+        self.finished_attentions(now)
+            .into_iter()
+            .map(|attention| attention.asid)
+            .collect()
+    }
+
+    /// Confirmed turn-end attentions with their cleaned outcome summaries.
+    pub fn finished_attentions(&mut self, now: Instant) -> Vec<Attention> {
         let ready: Vec<String> = self
             .idle_since
             .iter()
@@ -133,9 +323,15 @@ impl Gate {
         let mut confirmed = Vec::new();
         for asid in ready {
             self.idle_since.remove(&asid);
+            let turn = self.turn_summaries.remove(&asid);
             if !self.completed_at.contains_key(&asid) {
                 self.completed_at.insert(asid.clone(), now);
-                confirmed.push(asid);
+                let summary = turn.as_ref().and_then(TurnSummaryState::summarize);
+                confirmed.push(Attention {
+                    asid,
+                    kind: AttentionKind::Finished,
+                    summary,
+                });
             }
         }
         confirmed
@@ -226,10 +422,20 @@ pub fn compose(
     let title = info
         .and_then(|i| session_title(&i.title, &attention.asid, agent_id))
         .unwrap_or_else(|| i18n::t(locale, heading).to_owned());
+    let rendered_body = if attention.kind == AttentionKind::Finished {
+        attention
+            .summary
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| i18n::t_slots(locale, body, &[("name", &name)]))
+    } else {
+        i18n::t_slots(locale, body, &[("name", &name)])
+    };
     Some(Notice {
         key: attention.asid.clone(),
         title,
-        body: i18n::t_slots(locale, body, &[("name", &name)]),
+        body: rendered_body,
         waiting: attention.kind != AttentionKind::Finished,
         action: crate::ui::copy::tr(language, "Open"),
     })
@@ -297,5 +503,100 @@ mod tests {
                 "{raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn finished_attention_carries_cleaned_turn_summary_into_notice_body() {
+        use muqun_gateway::agents::AgentPart;
+        let mut gate = Gate::default();
+        let t0 = Instant::now();
+        gate.admit(&status("s1", AgentSessionStatus::Busy), t0);
+        gate.admit(
+            &AgentDomainEvent::TimelineUpsert {
+                asid: AgentSessionId("s1".into()),
+                items: vec![TimelineItem {
+                    id: "m1".into(),
+                    message_id: "msg1".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Text {
+                        text: "**Build succeeded**: all 42 checks passed.".into(),
+                    },
+                    seq: 1,
+                    updated_ms: 1,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                }],
+                groups: vec![],
+                seq: 1,
+            },
+            t0,
+        );
+        gate.admit(&status("s1", AgentSessionStatus::Idle), t0);
+        let raised = gate.finished_attentions(t0 + COMPLETION_GRACE);
+        assert_eq!(raised.len(), 1);
+        assert_eq!(
+            raised[0].summary.as_deref(),
+            Some("Build succeeded: all 42 checks passed.")
+        );
+        let notice = compose(&raised[0], None, Some("Codex"), Language::En).unwrap();
+        assert_eq!(notice.body, "Build succeeded: all 42 checks passed.");
+    }
+    #[test]
+    fn compact_turn_summary_stays_bounded_and_ignores_tool_outputs() {
+        let mut gate = Gate::default();
+        let t0 = Instant::now();
+        let huge = "x".repeat(64 * 1024);
+        let tool_item: TimelineItem = serde_json::from_value(serde_json::json!({
+            "id": "tool",
+            "message_id": "m-tool",
+            "role": "assistant",
+            "seq": 1,
+            "updated_ms": 1,
+            "part": {
+                "type": "tool",
+                "id": "c1",
+                "name": "bash",
+                "input": {"command": "ls"},
+                "output": huge,
+                "state": "completed",
+                "status": "completed"
+            }
+        }))
+        .unwrap();
+        let text_item: TimelineItem = serde_json::from_value(serde_json::json!({
+            "id": "text",
+            "message_id": "m-text",
+            "role": "assistant",
+            "seq": 1,
+            "updated_ms": 1,
+            "part": {
+                "type": "text",
+                "text": format!("**All checks passed** {}", "y".repeat(8 * 1024))
+            }
+        }))
+        .unwrap();
+        gate.admit(&status("s1", AgentSessionStatus::Busy), t0);
+        gate.admit(
+            &AgentDomainEvent::TimelineUpsert {
+                asid: AgentSessionId("s1".into()),
+                items: vec![tool_item, text_item],
+                groups: vec![],
+                seq: 1,
+            },
+            t0,
+        );
+        let held = gate.turn_summaries.get("s1").unwrap();
+        assert!(held.bytes <= MAX_TURN_SUMMARY_BYTES);
+        assert_eq!(held.texts.len(), 1);
+        gate.admit(&status("s1", AgentSessionStatus::Idle), t0);
+        let raised = gate.finished_attentions(t0 + COMPLETION_GRACE);
+        assert_eq!(raised.len(), 1);
+        assert!(raised[0]
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.starts_with("All checks passed")));
     }
 }

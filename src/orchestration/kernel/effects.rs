@@ -96,8 +96,8 @@ impl Effects for RunEffects {
                 }
                 Action::Interrupt { task_id, end } => interrupt(state, task_id, end.as_ref()).await,
                 Action::CancelTasks { task_ids } => cancel(state, run, task_ids).await,
-                Action::RunVerify { item: _, command } => {
-                    verify(state, run, key, command, VERIFY_LIMIT).await
+                Action::RunVerify { item, command } => {
+                    verify_item(state, run, key, item.as_deref(), command, VERIFY_LIMIT).await
                 }
                 Action::StartReview { reviewer } => start_review(state, run, key, reviewer).await,
                 Action::CloseRun { ended_ms } => close(state, run, *ended_ms).await,
@@ -207,9 +207,11 @@ async fn send(
         SendMode::Steer => "steer",
         SendMode::Queue | SendMode::Turn => "queue",
     };
+    let enriched = enrich_verify_failure_text(state, run, text).await;
+    let framed = format_orchestration_delivery(key, &enriched);
     let sent = state
         .tasks
-        .send_to_task(state, &owner(run), true, &id, text, Some(delivery))
+        .send_to_task(state, &owner(run), true, &id, &framed, Some(delivery))
         .await;
     match sent {
         Ok(_) => {
@@ -972,6 +974,9 @@ async fn stop_earlier_copies(state: &AppState, run: &Run, key: &str) -> Result<(
                 .and_then(|r| r.strip_prefix(&own))
                 .is_some_and(|other| {
                     other != key
+                        && !other
+                            .strip_prefix(key)
+                            .is_some_and(|rest| rest.starts_with('/'))
                         && matches!(
                             other.split('/').next(),
                             Some("verify" | "reverify" | "recheck")
@@ -1003,6 +1008,7 @@ async fn stop_earlier_copies(state: &AppState, run: &Run, key: &str) -> Result<(
 /// cannot be run where the workspace is fails: it is never run elsewhere.
 /// A command still running at `limit` after its task began is stopped and
 /// answers [`TIMED_OUT`].
+#[cfg(test)]
 pub(crate) async fn verify(
     state: &AppState,
     run: &Run,
@@ -1010,31 +1016,22 @@ pub(crate) async fn verify(
     command: &str,
     limit: std::time::Duration,
 ) -> ActionOutcome {
-    let command = &gate_command(command);
-    let reference = kernel_store::effect_ref(&run.id, key);
-    let existing = match state
-        .tasks
-        .kernel_created(&reference, &run.id, TaskKind::Command, &owner(run))
-        .await
-    {
-        Ok(existing) => existing,
-        Err(error) => return failed(format!("the run's commands could not be read: {error}")),
-    };
-    if let Err(error) = stop_earlier_copies(state, run, key).await {
-        return failed(format!("an earlier check could not be stopped: {error}"));
-    }
-    // A command found already started ran on whatever the workspace was
-    // before this try: its result belongs to no version.
-    let reattached = existing.is_some();
-    let before = match existing {
-        Some(_) => None,
-        None => feed::fingerprint_of(state, run).await,
-    };
-    let place = feed::workspace(state, run).await;
+    verify_item(state, run, key, None, command, limit).await
+}
+
+async fn run_verify_target(
+    state: &AppState,
+    run: &Run,
+    reference: &str,
+    existing: Option<Task>,
+    place: &feed::Workspace,
+    command: &str,
+    limit: std::time::Duration,
+) -> Result<(String, i32), ActionOutcome> {
     // Armed before dispatch so an abort after the command task row is recorded
     // in SQLite (while terminal typing or initial poll is still in flight)
     // still cancels the spawned command.
-    let mut guard = CancelOnDrop::by_reference(state, owner(run), &run.id, &reference);
+    let mut guard = CancelOnDrop::by_reference(state, owner(run), &run.id, reference);
     let id = match existing {
         Some(task) => task.id,
         None => {
@@ -1048,7 +1045,7 @@ pub(crate) async fn verify(
                             cwd: Path::new(&place.cwd).to_path_buf(),
                             command: command.to_owned(),
                             timeout: std::time::Duration::ZERO,
-                            client_ref: Some(reference.clone()),
+                            client_ref: Some(reference.to_owned()),
                             name: None,
                             ready: None,
                         },
@@ -1066,7 +1063,7 @@ pub(crate) async fn verify(
                         std::time::Duration::ZERO,
                         None,
                         None,
-                        Some(reference.clone()),
+                        Some(reference.to_owned()),
                     )
                     .await
                     .map(|remote| TaskId(remote.task.task_id)),
@@ -1075,9 +1072,9 @@ pub(crate) async fn verify(
                 Ok(id) => id,
                 Err(error) => {
                     guard.disarm();
-                    return failed(format!(
+                    return Err(failed(format!(
                         "the verification could not be run where the work is: {error}"
-                    ));
+                    )));
                 }
             }
         }
@@ -1086,7 +1083,7 @@ pub(crate) async fn verify(
     let task = loop {
         let task = match state.tasks.task(&id).await {
             Ok(Some(task)) => task,
-            _ => return failed("the verification's task could not be read"),
+            _ => return Err(failed("the verification's task could not be read")),
         };
         if task.state.is_terminal() {
             break task;
@@ -1103,12 +1100,12 @@ pub(crate) async fn verify(
                     tracing::warn!(task = %id.0, %error, "a timed-out check was not stopped")
                 }
             }
-            return ActionOutcome::Verified {
+            return Err(ActionOutcome::Verified {
                 exit_code: TIMED_OUT,
                 fingerprint: None,
                 changed: false,
                 task_id: id.0,
-            };
+            });
         }
         let wait = std::time::Duration::from_millis(left).clamp(
             std::time::Duration::from_secs(1),
@@ -1125,7 +1122,7 @@ pub(crate) async fn verify(
                 };
             }
             Ok(_) => {}
-            Err(error) => return failed(error.to_string()),
+            Err(error) => return Err(failed(error.to_string())),
         }
     };
     guard.disarm();
@@ -1133,16 +1130,313 @@ pub(crate) async fn verify(
         .exit_code
         .filter(|_| task.state != TaskState::Cancelled)
     else {
-        return failed("the verification ended without an exit code");
+        return Err(failed("the verification ended without an exit code"));
     };
-    let after = feed::fingerprint_of(state, run).await;
+    Ok((id.0, exit_code))
+}
+
+pub(crate) async fn verify_item(
+    state: &AppState,
+    run: &Run,
+    key: &str,
+    item: Option<&str>,
+    command: &str,
+    limit: std::time::Duration,
+) -> ActionOutcome {
+    let raw_command = command;
+    let command = &gate_command(raw_command);
+    if let Err(error) = stop_earlier_copies(state, run, key).await {
+        return failed(format!("an earlier check could not be stopped: {error}"));
+    }
+    if key.starts_with("recheck/") {
+        if let Some(item_id) = item.map(str::trim).filter(|s| !s.is_empty()) {
+            let targets = feed::recheck_targets(state, run, item_id).await;
+            let mut first_verified: Option<ActionOutcome> = None;
+            let mut last_outcome: Option<ActionOutcome> = None;
+            for (idx, target) in targets.into_iter().enumerate() {
+                let sub_key = if idx == 0 {
+                    key.to_owned()
+                } else {
+                    format!("{key}/lead")
+                };
+                let reference = kernel_store::effect_ref(&run.id, &sub_key);
+                let existing = match state
+                    .tasks
+                    .kernel_created(&reference, &run.id, TaskKind::Command, &owner(run))
+                    .await
+                {
+                    Ok(existing) => existing,
+                    Err(error) => {
+                        return failed(format!("the run's commands could not be read: {error}"))
+                    }
+                };
+                let reattached = existing.is_some();
+                let before = if reattached {
+                    None
+                } else {
+                    feed::fingerprint_at(state, run, &target.place).await
+                };
+                match run_verify_target(
+                    state,
+                    run,
+                    &reference,
+                    existing,
+                    &target.place,
+                    command,
+                    limit,
+                )
+                .await
+                {
+                    Ok((task_id, exit_code)) => {
+                        let after = feed::fingerprint_at(state, run, &target.place).await;
+                        let changed = reattached || before != after;
+                        let outcome = ActionOutcome::Verified {
+                            exit_code,
+                            fingerprint: if changed { None } else { after },
+                            changed,
+                            task_id,
+                        };
+                        if exit_code == 0 {
+                            return outcome;
+                        }
+                        if first_verified.is_none() {
+                            first_verified = Some(outcome.clone());
+                        }
+                        last_outcome = Some(outcome);
+                    }
+                    Err(outcome) => {
+                        if matches!(
+                            outcome,
+                            ActionOutcome::Verified {
+                                exit_code: TIMED_OUT,
+                                ..
+                            }
+                        ) {
+                            return outcome;
+                        }
+                        last_outcome = Some(outcome);
+                    }
+                }
+            }
+            return first_verified
+                .or(last_outcome)
+                .unwrap_or_else(|| failed("the verification could not be run"));
+        }
+    }
+    let targets = feed::verify_targets(state, run, item, raw_command).await;
+    let mut existing_tasks = Vec::with_capacity(targets.len());
+    for idx in 0..targets.len() {
+        let sub_key = if idx == 0 {
+            key.to_owned()
+        } else {
+            format!("{key}/w{idx}")
+        };
+        let reference = kernel_store::effect_ref(&run.id, &sub_key);
+        let existing = match state
+            .tasks
+            .kernel_created(&reference, &run.id, TaskKind::Command, &owner(run))
+            .await
+        {
+            Ok(existing) => existing,
+            Err(error) => return failed(format!("the run's commands could not be read: {error}")),
+        };
+        existing_tasks.push((reference, existing));
+    }
+    // A command found already started ran on whatever the workspace was
+    // before this try: its result belongs to no version.
+    let reattached = existing_tasks.iter().any(|(_, ex)| ex.is_some());
+    let first_place = targets[0].place.clone();
+    let before = match reattached {
+        true => None,
+        false if item.is_none() => feed::fingerprint_of(state, run).await,
+        false => feed::fingerprint_at(state, run, &first_place).await,
+    };
+    let mut last_id = String::new();
+    for (target, (reference, existing)) in targets.into_iter().zip(existing_tasks) {
+        let place = target.place;
+        let (task_id, exit_code) =
+            match run_verify_target(state, run, &reference, existing, &place, command, limit).await
+            {
+                Ok(result) => result,
+                Err(outcome) => return outcome,
+            };
+        last_id = task_id;
+        if exit_code != 0 {
+            let after = if item.is_none() {
+                feed::fingerprint_of(state, run).await
+            } else {
+                feed::fingerprint_at(state, run, &place).await
+            };
+            let changed = reattached || before != after;
+            return ActionOutcome::Verified {
+                exit_code,
+                fingerprint: if changed { None } else { after },
+                changed,
+                task_id: last_id,
+            };
+        }
+    }
+    let after = if item.is_none() {
+        feed::fingerprint_of(state, run).await
+    } else {
+        feed::fingerprint_at(state, run, &first_place).await
+    };
     let changed = reattached || before != after;
     ActionOutcome::Verified {
-        exit_code,
+        exit_code: 0,
         fingerprint: if changed { None } else { after },
         changed,
-        task_id: id.0,
+        task_id: last_id,
     }
+}
+
+/// Extract a 12-char Git commit hash for `cwd` from a single-repo or
+/// composite (`cwd:sha+cwd2:sha2`) fingerprint string.
+fn short_commit_from_fingerprint(raw: &str, cwd: &str) -> Option<String> {
+    for part in raw.split('+') {
+        let clean = part.rsplit('|').next().unwrap_or(part).trim();
+        let candidate = if let Some(rest) = clean.strip_prefix(cwd) {
+            rest.strip_prefix(':').unwrap_or(rest)
+        } else if !raw.contains('+') {
+            clean.split(':').next().unwrap_or(clean)
+        } else {
+            continue;
+        };
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.chars().take(12).collect());
+        }
+    }
+    None
+}
+
+/// Attach owning task(s), verify command, execution `cwd`, `machine`, short
+/// git commit/fingerprint, and the last ~30 lines of captured output whenever a
+/// verification failure notice cites `Its output is in task t_...`.
+async fn enrich_verify_failure_text(state: &AppState, run: &Run, text: &str) -> String {
+    const MARKER: &str = "Its output is in task ";
+    let Some(pos) = text.find(MARKER) else {
+        return text.to_owned();
+    };
+    let after = &text[pos + MARKER.len()..];
+    let vid: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    if !vid.starts_with("t_") {
+        return text.to_owned();
+    }
+    let Ok(Some(vtask)) = state.tasks.task(&TaskId(vid.clone())).await else {
+        return text.to_owned();
+    };
+    let machine = match &vtask.binding {
+        crate::tasks::domain::TaskBinding::Peer { peer_name, .. } => peer_name.clone(),
+        _ => state.config.label.clone(),
+    };
+    let cwd = vtask.cwd.clone().unwrap_or_else(|| run.request.cwd.clone());
+    let matched_run = run
+        .state
+        .gates
+        .runs
+        .iter()
+        .rev()
+        .find(|r| r.task_id.as_deref() == Some(vid.as_str()));
+    let verify_cmd = matched_run
+        .map(|r| r.command.trim().to_owned())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| vtask.goal.trim().to_owned());
+    let targets = feed::verify_targets(
+        state,
+        run,
+        matched_run.and_then(|r| r.item.as_deref()),
+        &verify_cmd,
+    )
+    .await;
+    let owners: Vec<(String, String)> = targets
+        .iter()
+        .find(|t| t.place.cwd == cwd)
+        .or_else(|| (targets.len() == 1).then(|| &targets[0]))
+        .map(|t| t.owners.clone())
+        .unwrap_or_default();
+    let owner_summary = (!owners.is_empty()).then(|| {
+        owners
+            .into_iter()
+            .map(|(tid, title)| {
+                if title.is_empty() {
+                    tid
+                } else {
+                    format!("\"{title}\" ({tid})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    let local_fp = if matches!(
+        vtask.binding,
+        crate::tasks::domain::TaskBinding::Pane { .. }
+    ) {
+        feed::fingerprint_within(&cwd, std::time::Duration::from_secs(2)).await
+    } else {
+        None
+    };
+    let commit = local_fp
+        .as_deref()
+        .and_then(|fp| short_commit_from_fingerprint(fp, &cwd))
+        .or_else(|| {
+            matched_run
+                .and_then(|r| r.fingerprint.as_deref())
+                .and_then(|fp| short_commit_from_fingerprint(fp, &cwd))
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let raw_output = vtask
+        .summary
+        .as_deref()
+        .map(|s| match s.strip_prefix("exit ") {
+            Some(rest) => rest.split_once('\n').map_or("", |(_, body)| body),
+            None => s,
+        })
+        .unwrap_or("")
+        .trim();
+    let (redacted, _) = crate::mcp::reducer::redact_secrets(raw_output);
+    let tail_lines: Vec<&str> = redacted.lines().collect();
+    let start = tail_lines.len().saturating_sub(30);
+    let mut snippet = tail_lines[start..].join("\n");
+    if snippet.chars().count() > 2000 {
+        let total = snippet.chars().count();
+        snippet = snippet.chars().skip(total - 2000).collect();
+        snippet = format!("…{snippet}");
+    }
+    let owner_clause = owner_summary
+        .map(|who| format!("task={who}, "))
+        .unwrap_or_default();
+    let mut out = format!(
+        "{text}\n\nVerification context: {owner_clause}verify=`{verify_cmd}`, cwd=`{cwd}`, machine=`{machine}`, commit=`{commit}`."
+    );
+    if !snippet.trim().is_empty() {
+        out.push_str(&format!(
+            "\nLast verification output:\n```text\n{snippet}\n```"
+        ));
+    }
+    out
+}
+
+/// Frame Shepherd orchestration system sends with [`ORCHESTRATION_NOTICE_PREFIX`]
+/// while keeping forwarded human user requirements (`send/q...`) as plain user
+/// text (framing only any trailing unread-Bot appendix).
+fn format_orchestration_delivery(key: &str, text: &str) -> String {
+    use crate::agents::ports::agent::{orchestration_notice_body, ORCHESTRATION_NOTICE_PREFIX};
+    if orchestration_notice_body(text).is_some() {
+        return text.to_owned();
+    }
+    if key.starts_with("send/q") {
+        if let Some((req, unread)) = text.split_once("\n\nBot results you have not read yet:") {
+            return format!(
+                "{req}\n\n{ORCHESTRATION_NOTICE_PREFIX}Bot results you have not read yet:{unread}"
+            );
+        }
+        return text.to_owned();
+    }
+    format!("{ORCHESTRATION_NOTICE_PREFIX}{text}")
 }
 
 /// The checks the run's Lead and Bots reported in their results, as the

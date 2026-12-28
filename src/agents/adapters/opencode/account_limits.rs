@@ -32,6 +32,152 @@ pub(crate) struct TestOverrides {
     pub usage_url: Option<String>,
     pub now_ms: Option<u64>,
     pub store_only: bool,
+    pub nexus: Option<crate::agents::adapters::nexus_limits::TestOverrides>,
+}
+
+fn effective_nexus_overrides(
+    ov: &TestOverrides,
+) -> crate::agents::adapters::nexus_limits::TestOverrides {
+    let mut nexus = ov.nexus.clone().unwrap_or_default();
+    nexus.isolate_env = true;
+    if nexus.now_ms.is_none() {
+        nexus.now_ms = ov.now_ms;
+    }
+    if nexus.opencode_db_path.is_none() {
+        nexus.opencode_db_path = ov.db_path.clone();
+    }
+    if nexus.opencode_auth_path.is_none() {
+        nexus.opencode_auth_path = ov.auth_path.clone();
+    }
+    nexus
+}
+
+fn opencode_config_paths(ov: &TestOverrides) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(nexus) = &ov.nexus {
+        paths.extend(nexus.opencode_config_paths.iter().cloned());
+        if let Some(xdg) = &nexus.xdg_config_home {
+            paths.push(xdg.join("opencode").join("opencode.json"));
+            paths.push(xdg.join("opencode").join("config.json"));
+        }
+        if let Some(home) = &nexus.home_dir {
+            paths.push(home.join(".config/opencode/opencode.json"));
+            paths.push(home.join(".config/opencode/config.json"));
+        }
+    }
+    if !paths.is_empty() || ov.store_only {
+        return paths;
+    }
+    let mut dirs = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed).join("opencode"));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".config").join("opencode"));
+    }
+    for dir in dirs {
+        paths.push(dir.join("opencode.json"));
+        paths.push(dir.join("config.json"));
+    }
+    paths
+}
+
+fn opencode_url_host(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .or_else(|_| reqwest::Url::parse(&format!("https://{trimmed}")))
+        .ok();
+    parsed
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "opencode.ai" || h.ends_with(".opencode.ai"))
+}
+
+fn json_entry_has_opencode_url(entry: &Value) -> bool {
+    const URL_FIELDS: [&str; 5] = ["baseURL", "baseUrl", "base_url", "api", "endpoint"];
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    for field in URL_FIELDS {
+        if obj
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(opencode_url_host)
+        {
+            return true;
+        }
+    }
+    for nested_key in ["options", "settings"] {
+        if let Some(nested) = obj.get(nested_key).and_then(Value::as_object) {
+            for field in URL_FIELDS {
+                if nested
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(opencode_url_host)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn opencode_go_provider_ids(ov: &TestOverrides) -> Vec<String> {
+    let mut ids = vec!["opencode-go".to_owned(), "opencode".to_owned()];
+    for path in opencode_config_paths(ov) {
+        let Some(Value::Object(map)) = read_regular_json(&path, MAX_AUTH_FILE_BYTES) else {
+            continue;
+        };
+        for map_key in ["provider", "providers"] {
+            let Some(Value::Object(providers)) = map.get(map_key) else {
+                continue;
+            };
+            for (id, entry) in providers {
+                let trimmed = id.trim();
+                if !trimmed.is_empty()
+                    && json_entry_has_opencode_url(entry)
+                    && !ids.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+                {
+                    ids.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn opencode_prefers_nexus(
+    ov: &TestOverrides,
+    nexus_ov: Option<&crate::agents::adapters::nexus_limits::TestOverrides>,
+) -> bool {
+    let nexus_ids = crate::agents::adapters::nexus_limits::discovered_provider_ids(
+        crate::agents::adapters::nexus_limits::Harness::OpenCode,
+        nexus_ov,
+    );
+    for path in opencode_config_paths(ov) {
+        let Some(Value::Object(map)) = read_regular_json(&path, MAX_AUTH_FILE_BYTES) else {
+            continue;
+        };
+        if let Some(model) = map.get("model").and_then(Value::as_str) {
+            let model = model.trim();
+            if model.starts_with("nexus-fireworks/") || model.starts_with("fireworks") {
+                return true;
+            }
+            if let Some((prefix, _)) = model.split_once('/') {
+                let prefix = prefix.trim();
+                if nexus_ids.iter().any(|id| id.eq_ignore_ascii_case(prefix)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone)]
@@ -352,6 +498,7 @@ pub(crate) fn project_go_usage(val: &Value, now_ms: u64) -> Option<AccountLimits
         limits: vec![AccountLimit {
             id: "opencode-go".to_owned(),
             name: Some("OpenCode Go".to_owned()),
+            provider_ids: vec!["opencode-go".to_owned(), "opencode".to_owned()],
             plan_type: Some("Go".to_owned()),
             model_id: None,
             credits: None,
@@ -397,14 +544,11 @@ async fn fetch_go_usage(http: &Client, url: &str, token: &str) -> FetchOutcome {
     }
 }
 
-pub(crate) async fn read_account_limits(
-    overrides: Option<&TestOverrides>,
+async fn read_go_limits(
+    resolved: &ResolvedCredentials,
+    ov: &TestOverrides,
+    now_ms: u64,
 ) -> Option<AccountLimits> {
-    let default_ov = TestOverrides::default();
-    let ov = overrides.unwrap_or(&default_ov);
-    let now_ms = ov.now_ms.unwrap_or_else(crate::tasks::domain::now_ms);
-
-    let resolved = resolve_credentials(ov, now_ms).await;
     if resolved.candidates.is_empty() {
         return resolved
             .saw_expired_oauth
@@ -423,11 +567,15 @@ pub(crate) async fn read_account_limits(
     let mut saw_unauth = false;
     let mut saw_refreshable = resolved.saw_expired_oauth;
 
-    for cand in resolved.candidates {
+    for cand in &resolved.candidates {
         saw_refreshable |= cand.has_refresh_token;
         match fetch_go_usage(&http, url, &cand.token).await {
             FetchOutcome::Json(val) => {
                 if let Some(mut projected) = project_go_usage(&val, now_ms) {
+                    let provider_ids = opencode_go_provider_ids(ov);
+                    for bucket in &mut projected.limits {
+                        bucket.provider_ids = provider_ids.clone();
+                    }
                     // OpenCode is a multi-provider router: when third-party providers
                     // (e.g. Nexus Fireworks, OpenRouter, Anthropic) are configured,
                     // exhausting OpenCode Go only affects `opencode-go` models and
@@ -451,6 +599,93 @@ pub(crate) async fn read_account_limits(
         "temporarily_unavailable"
     };
     Some(AccountLimits::unavailable(reason))
+}
+
+fn combine_provider_limits(
+    go: Option<AccountLimits>,
+    nexus: Option<AccountLimits>,
+    has_other_providers: bool,
+    nexus_first: bool,
+) -> Option<AccountLimits> {
+    let go_available = go.as_ref().filter(|l| l.status == "available");
+    let nexus_available = nexus.as_ref().filter(|l| l.status == "available");
+
+    match (go_available, nexus_available) {
+        (Some(go), Some(nexus)) => {
+            let mut buckets = Vec::new();
+            if nexus_first {
+                buckets.extend(nexus.limits.iter().cloned());
+                buckets.extend(go.limits.iter().cloned());
+            } else {
+                buckets.extend(go.limits.iter().cloned());
+                buckets.extend(nexus.limits.iter().cloned());
+            }
+            let flags = [go.ordinary_usage_allowed, nexus.ordinary_usage_allowed];
+            let ordinary_usage_allowed = if has_other_providers || flags.contains(&Some(true)) {
+                Some(true)
+            } else if flags.iter().all(|f| *f == Some(false)) {
+                Some(false)
+            } else {
+                None
+            };
+            Some(AccountLimits {
+                status: "available",
+                reason: None,
+                observed_at_ms: go.observed_at_ms.max(nexus.observed_at_ms),
+                ordinary_usage_allowed,
+                reset_credits: go
+                    .reset_credits
+                    .clone()
+                    .or_else(|| nexus.reset_credits.clone()),
+                limits: buckets,
+            })
+        }
+        (Some(only), None) | (None, Some(only)) => {
+            let mut out = only.clone();
+            if has_other_providers {
+                out.ordinary_usage_allowed = Some(true);
+            }
+            Some(out)
+        }
+        (None, None) => match (go, nexus) {
+            (Some(go), Some(nexus)) => {
+                if go.reason == Some("not_authenticated")
+                    && nexus.reason != Some("not_authenticated")
+                {
+                    Some(nexus)
+                } else {
+                    Some(go)
+                }
+            }
+            (Some(go), None) => Some(go),
+            (None, Some(nexus)) => Some(nexus),
+            (None, None) => None,
+        },
+    }
+}
+
+pub(crate) async fn read_account_limits(
+    overrides: Option<&TestOverrides>,
+) -> Option<AccountLimits> {
+    let default_ov = TestOverrides::default();
+    let ov = overrides.unwrap_or(&default_ov);
+    let now_ms = ov.now_ms.unwrap_or_else(crate::tasks::domain::now_ms);
+
+    let resolved = resolve_credentials(ov, now_ms).await;
+    let has_other_providers = resolved.has_other_providers;
+    let nexus_ov = overrides.map(effective_nexus_overrides);
+    let go_fut = read_go_limits(&resolved, ov, now_ms);
+    let nexus_fut = crate::agents::adapters::nexus_limits::read_account_limits(
+        crate::agents::adapters::nexus_limits::Harness::OpenCode,
+        nexus_ov.as_ref(),
+    );
+    let (go, nexus) = tokio::join!(go_fut, nexus_fut);
+    combine_provider_limits(
+        go,
+        nexus,
+        has_other_providers,
+        opencode_prefers_nexus(ov, nexus_ov.as_ref()),
+    )
 }
 
 #[cfg(test)]
@@ -592,6 +827,172 @@ mod tests {
             Some("quota_exhausted")
         );
         assert!(crate::orchestration::is_account_limits_exhausted(&exhausted, None).is_some());
+
+        server.abort();
+    }
+    #[tokio::test]
+    async fn reads_nexus_only_and_combines_both_providers_in_model_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let db_path = home.join("opencode.db");
+        let key = "fw_opencode_nexus_test_key";
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT NOT NULL,
+                label TEXT,
+                value TEXT NOT NULL,
+                active INTEGER,
+                time_updated INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO credential VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "c-nexus",
+                "nexus-fireworks",
+                "Nexus",
+                json!({ "type": "key", "key": key }).to_string(),
+                1i64,
+                200i64
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let config_dir = home.join(".config/opencode");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("opencode.json");
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({ "model": "nexus-fireworks/auto" })).unwrap(),
+        )
+        .unwrap();
+
+        let expected_auth = format!("Bearer {key}");
+        let app = Router::new()
+            .route(
+                "/verifyApiKey",
+                get(move |headers: HeaderMap| {
+                    let expected_auth = expected_auth.clone();
+                    async move {
+                        assert_eq!(
+                            headers.get("authorization").and_then(|v| v.to_str().ok()),
+                            Some(expected_auth.as_str())
+                        );
+                        let mut out = HeaderMap::new();
+                        out.insert("x-fireworks-account-id", "acct_oc".parse().unwrap());
+                        out.insert(
+                            "x-fireworks-developer-email",
+                            "oc@example.com".parse().unwrap(),
+                        );
+                        (StatusCode::OK, out)
+                    }
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_oc/users",
+                get(|| async {
+                    Json(json!({"users": [{"name": "accounts/acct_oc/users/user_oc"}]}))
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_oc/users/user_oc/nexusPlanUsage",
+                get(|| async {
+                    Json(json!({
+                        "rollingWindow": {"usedPercent": 15.0, "endTime": "2026-12-27T05:00:00Z"},
+                        "monthly": {"usedPercent": 25.0, "endTime": "2027-01-01T00:00:00Z"},
+                        "overageStatus": "OVERAGE_STATUS_DISABLED"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_oc/nexusPlans",
+                get(|| async {
+                    Json(json!({"nexusPlans": [{"state": "ACTIVE", "tier": "PRO", "level": "MAX"}]}))
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_oc",
+                get(|| async { Json(json!({"suspendState": "UNSUSPENDED", "organization": ""})) }),
+            )
+            .route(
+                "/go/usage",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer sk-go-key")
+                    );
+                    Json(json!({
+                        "usage": {
+                            "rolling": {"status": "ok", "percent": 12, "resetsAt": "2026-11-30T15:26:50.188Z"},
+                            "weekly": {"status": "ok", "percent": 5, "resetsAt": "2026-12-07T00:00:00Z"},
+                            "monthly": {"status": "ok", "percent": 21, "resetsAt": "2026-12-24T08:39:57.000Z"}
+                        }
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let ov = TestOverrides {
+            db_path: Some(db_path.clone()),
+            auth_path: None,
+            usage_url: Some(format!("{base}/go/usage")),
+            now_ms: Some(1_800_000_000_000),
+            store_only: true,
+            nexus: Some(crate::agents::adapters::nexus_limits::TestOverrides {
+                base_url: Some(base.clone()),
+                home_dir: Some(home.to_path_buf()),
+                isolate_env: true,
+                now_ms: Some(1_800_000_000_000),
+                ..Default::default()
+            }),
+        };
+
+        let nexus_only = read_account_limits(Some(&ov)).await.expect("nexus only");
+        assert_eq!(nexus_only.status, "available");
+        assert_eq!(nexus_only.limits.len(), 1);
+        assert_eq!(nexus_only.limits[0].id, "nexus-fireworks");
+        assert_eq!(
+            nexus_only.limits[0].name.as_deref(),
+            Some("Fireworks Nexus")
+        );
+        assert_eq!(nexus_only.limits[0].plan_type.as_deref(), Some("Nexus Max"));
+        assert_eq!(nexus_only.limits[0].windows.len(), 2);
+
+        // Add OpenCode Go credentials: both providers are returned together.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO credential VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "c-go",
+                "opencode-go",
+                "Go",
+                json!({ "type": "key", "key": "sk-go-key" }).to_string(),
+                1i64,
+                300i64
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let both = read_account_limits(Some(&ov)).await.expect("both");
+        let ids: Vec<&str> = both.limits.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["nexus-fireworks", "opencode-go"]);
+        assert_eq!(both.ordinary_usage_allowed, Some(true));
+
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({ "model": "opencode-go/foo" })).unwrap(),
+        )
+        .unwrap();
+        let reordered = read_account_limits(Some(&ov)).await.expect("both");
+        let ids: Vec<&str> = reordered.limits.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["opencode-go", "nexus-fireworks"]);
 
         server.abort();
     }

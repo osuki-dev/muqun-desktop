@@ -25,6 +25,7 @@ use crate::agents::ports::AgentError;
 const TITLE_CHARS: usize = 80;
 const UNTITLED: &str = "New session";
 pub(super) const MAX_SESSION_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MOVE_SESSION_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_SESSION_FILES: usize = 4096;
 const MAX_SESSION_DIRS: usize = 1024;
@@ -37,12 +38,17 @@ mod summary_index;
 pub struct SessionStore {
     root: PathBuf,
     summaries: Arc<Mutex<HashMap<PathBuf, CachedSummary>>>,
+    index: Arc<Mutex<HashMap<String, PathBuf>>>,
+    access_seq: Arc<std::sync::atomic::AtomicU64>,
 }
+
+const MAX_SUMMARY_CACHE: usize = 512;
 
 #[derive(Debug, Clone)]
 struct CachedSummary {
     modified: Option<std::time::SystemTime>,
     bytes: u64,
+    last_used: u64,
     info: AgentSessionInfo,
 }
 
@@ -60,6 +66,8 @@ impl SessionStore {
         Self {
             root,
             summaries: Arc::new(Mutex::new(HashMap::new())),
+            index: Arc::new(Mutex::new(HashMap::new())),
+            access_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -147,10 +155,31 @@ impl SessionStore {
                 .cmp(&a.created_ms)
                 .then_with(|| a.id.cmp(&b.id))
         });
+        if let Ok(mut index) = self.index.lock() {
+            if cwd.is_none() || index.len() + out.len() > MAX_SESSION_FILES {
+                index.clear();
+            }
+            for file in &out {
+                index.insert(file.id.clone(), file.path.clone());
+            }
+        }
         Ok(out)
     }
 
     pub async fn find(&self, id: &str) -> Result<SessionFile, AgentError> {
+        let cached_path = self.index.lock().ok().and_then(|idx| idx.get(id).cloned());
+        if let Some(path) = cached_path {
+            if let Some(file) = open_file(&path).await {
+                if file.id == id {
+                    return Ok(file);
+                }
+            }
+            if let Ok(mut index) = self.index.lock() {
+                if index.get(id) == Some(&path) {
+                    index.remove(id);
+                }
+            }
+        }
         self.list(None)
             .await?
             .into_iter()
@@ -200,11 +229,15 @@ impl SessionStore {
         let metadata = input.metadata().await.map_err(io_err)?;
         let file_bytes = metadata.len();
         let modified = metadata.modified().ok();
-        if let Some(mut info) = self.summaries.lock().ok().and_then(|cache| {
-            cache
-                .get(&file.path)
-                .filter(|entry| entry.modified == modified && entry.bytes == file_bytes)
-                .map(|entry| entry.info.clone())
+        if let Some(mut info) = self.summaries.lock().ok().and_then(|mut cache| {
+            let entry = cache
+                .get_mut(&file.path)
+                .filter(|entry| entry.modified == modified && entry.bytes == file_bytes)?;
+            entry.last_used = self
+                .access_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
+            Some(entry.info.clone())
         }) {
             info.status = status;
             return Ok(info);
@@ -246,16 +279,25 @@ impl SessionStore {
             }
         }
         if let Ok(mut cache) = self.summaries.lock() {
-            if cache.len() >= 64 && !cache.contains_key(&file.path) {
-                if let Some(path) = cache.keys().next().cloned() {
-                    cache.remove(&path);
+            if cache.len() >= MAX_SUMMARY_CACHE && !cache.contains_key(&file.path) {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(path, _)| path.clone())
+                {
+                    cache.remove(&oldest);
                 }
             }
+            let seq = self
+                .access_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
             cache.insert(
                 file.path.clone(),
                 CachedSummary {
                     modified,
                     bytes: file_bytes,
+                    last_used: seq,
                     info: info.clone(),
                 },
             );
@@ -278,20 +320,27 @@ impl SessionStore {
         let input = open_regular(&file.path)
             .await
             .map_err(|e| not_found_or_io(e, &file.id))?;
-        let mut bytes = Vec::new();
-        input
-            .take((MAX_SESSION_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(io_err)?;
-        if bytes.len() > MAX_SESSION_BYTES {
+        let file_len = input.metadata().await.map_err(io_err)?.len();
+        if file_len > MAX_MOVE_SESSION_BYTES {
             return Err(AgentError::Protocol("pi session exceeds byte limit".into()));
         }
-        let newline = bytes
-            .iter()
-            .position(|b| *b == b'\n')
-            .unwrap_or(bytes.len());
-        let mut header: Value = serde_json::from_slice(&bytes[..newline])
+        let mut reader = BufReader::new(input);
+        let mut first = Vec::new();
+        (&mut reader)
+            .take((MAX_HEADER_BYTES + 1) as u64)
+            .read_until(b'\n', &mut first)
+            .await
+            .map_err(io_err)?;
+        if first.len() > MAX_HEADER_BYTES {
+            return Err(AgentError::Protocol("invalid pi session header".into()));
+        }
+        let has_newline = first.ends_with(b"\n");
+        let header_slice = if has_newline {
+            &first[..first.len() - 1]
+        } else {
+            &first[..]
+        };
+        let mut header: Value = serde_json::from_slice(header_slice)
             .map_err(|_| AgentError::Protocol("invalid pi session header".into()))?;
         if header.get("type").and_then(Value::as_str) != Some("session")
             || header.get("id").and_then(Value::as_str) != Some(file.id.as_str())
@@ -299,11 +348,10 @@ impl SessionStore {
             return Err(AgentError::Protocol("pi session header mismatch".into()));
         }
         header["cwd"] = Value::String(new_cwd.to_string());
-        let mut out =
+        let mut header_bytes =
             serde_json::to_vec(&header).map_err(|error| AgentError::Protocol(error.to_string()))?;
-        if newline < bytes.len() {
-            out.push(b'\n');
-            out.extend_from_slice(&bytes[newline + 1..]);
+        if has_newline {
+            header_bytes.push(b'\n');
         }
         let name = file
             .path
@@ -334,7 +382,17 @@ impl SessionStore {
                 .open(&temp)
                 .await
                 .map_err(io_err)?;
-            out_file.write_all(&out).await.map_err(io_err)?;
+            out_file.write_all(&header_bytes).await.map_err(io_err)?;
+            if has_newline {
+                let remaining_limit = MAX_MOVE_SESSION_BYTES.saturating_sub(first.len() as u64);
+                let mut tail = (&mut reader).take(remaining_limit + 1);
+                let copied = tokio::io::copy(&mut tail, &mut out_file)
+                    .await
+                    .map_err(io_err)?;
+                if copied > remaining_limit {
+                    return Err(AgentError::Protocol("pi session exceeds byte limit".into()));
+                }
+            }
             out_file.sync_all().await.map_err(io_err)?;
             #[cfg(unix)]
             {
@@ -360,6 +418,9 @@ impl SessionStore {
             cache.remove(&file.path);
             cache.remove(&target_path);
         }
+        if let Ok(mut index) = self.index.lock() {
+            index.insert(file.id.clone(), target_path.clone());
+        }
         Ok(SessionFile {
             id: file.id.clone(),
             path: target_path,
@@ -381,7 +442,15 @@ impl SessionStore {
                 "session file is outside the Pi session directory".into(),
             ));
         }
-        tokio::fs::remove_file(&path).await.map_err(io_err)
+        tokio::fs::remove_file(&path).await.map_err(io_err)?;
+        if let Ok(mut index) = self.index.lock() {
+            index.remove(&file.id);
+        }
+        if let Ok(mut cache) = self.summaries.lock() {
+            cache.remove(&file.path);
+            cache.remove(&path);
+        }
+        Ok(())
     }
 }
 
@@ -659,6 +728,7 @@ impl BranchSummary {
             }
             Some("message") if self.first_user.is_none() && row["message"]["role"] == "user" => {
                 let text = super::mapper::content_text(row.pointer("/message/content"));
+                let text = crate::agents::skill_mentions::collapse_skill_blocks_to_plain(&text);
                 let text = text.trim();
                 if !text.is_empty() {
                     self.first_user = Some(text.chars().take(TITLE_CHARS).collect());
@@ -1073,6 +1143,110 @@ mod tests {
         assert_eq!(info.title, "Long conversation");
         assert_eq!(info.model.unwrap().model_id, "selected");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn move_file_streams_large_image_sessions_without_loading_whole_file() {
+        let root = std::env::temp_dir().join(format!("muqun-pi-move-{}", uuid::Uuid::new_v4()));
+        let old_cwd = root.join("old-workspace");
+        let new_cwd = root.join("new-workspace");
+        std::fs::create_dir_all(&old_cwd).unwrap();
+        std::fs::create_dir_all(&new_cwd).unwrap();
+        let bucket = root.join(SessionStore::dir_for_cwd(old_cwd.to_str().unwrap()));
+        let mut entries = vec![
+            header("heavy", old_cwd.to_str().unwrap()),
+            user("u1", None, "scanned homework"),
+        ];
+        for n in 0..6 {
+            entries.push(json!({
+                "type": "message",
+                "id": format!("img-{n}"),
+                "parentId": if n == 0 { "u1".to_string() } else { format!("img-{}", n - 1) },
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "image", "mimeType": "image/jpeg", "data": "A".repeat(3 * 1024 * 1024)}]
+                }
+            }));
+        }
+        let orig_path = write(&bucket, "2026-10-14T06-51-18-225Z_heavy.jsonl", &entries);
+        let orig_len = std::fs::metadata(&orig_path).unwrap().len();
+        assert!(orig_len > MAX_SESSION_BYTES as u64);
+
+        let store = SessionStore::new(root.clone());
+        let file = store.find("heavy").await.unwrap();
+        let moved = store
+            .move_file(&file, new_cwd.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(moved.cwd, new_cwd.to_str().unwrap());
+        assert!(!orig_path.exists());
+        assert!(moved.path.exists());
+        let info = store
+            .read_summary(&moved, AgentSessionStatus::Idle)
+            .await
+            .unwrap();
+        assert_eq!(info.title, "scanned homework");
+        assert!(info.error.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn find_uses_cached_path_index_and_handles_missing_or_moved_files() {
+        let root = std::env::temp_dir().join(format!("muqun-pi-idx-{}", uuid::Uuid::new_v4()));
+        let old_cwd = root.join("old");
+        let new_cwd = root.join("new");
+        std::fs::create_dir_all(&old_cwd).unwrap();
+        std::fs::create_dir_all(&new_cwd).unwrap();
+        let bucket = root.join(SessionStore::dir_for_cwd(old_cwd.to_str().unwrap()));
+        let path = write(
+            &bucket,
+            "2026-10-14T06-51-18-225Z_cached-ses.jsonl",
+            &[
+                header("cached-ses", old_cwd.to_str().unwrap()),
+                user("u1", None, "hello"),
+            ],
+        );
+        let store = SessionStore::new(root.clone());
+        let found = store.find("cached-ses").await.unwrap();
+        assert_eq!(found.path, path);
+        // Cached hit still resolves after initial find.
+        assert_eq!(store.find("cached-ses").await.unwrap().path, path);
+        // Move updates the cached index to the new bucket path.
+        let moved = store
+            .move_file(&found, new_cwd.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(store.find("cached-ses").await.unwrap().path, moved.path);
+        // Delete removes the entry from the cached index and returns SessionNotFound.
+        store.delete(&moved).await.unwrap();
+        assert!(matches!(
+            store.find("cached-ses").await,
+            Err(AgentError::SessionNotFound(_))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn session_title_collapses_expanded_skill_blocks_to_plain_mention() {
+        let file = SessionFile {
+            id: "ses-skill".into(),
+            path: PathBuf::new(),
+            cwd: "/workspace/demo".into(),
+            created_ms: 0,
+            modified_ms: 0,
+        };
+        let expanded = concat!(
+            "<skill name=\"weekend-homework\" location=\"/home/ryu/.agents/skills/weekend-homework/SKILL.md\">\n",
+            "# Weekend Homework\nVery long SKILL.md prose...\n",
+            "</skill>\n\n",
+            "把答案做成图片"
+        );
+        let entries = vec![
+            header("ses-skill", "/workspace/demo"),
+            user("u1", None, expanded),
+        ];
+        let info = session_info(&file, &entries, AgentSessionStatus::Idle);
+        assert_eq!(info.title, "$weekend-homework\n\n把答案做成图片");
     }
 
     #[tokio::test]

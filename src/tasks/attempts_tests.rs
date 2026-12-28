@@ -1790,23 +1790,45 @@ async fn a_call_that_loses_to_a_concurrent_end_waits_for_its_stop() {
 async fn a_retry_after_the_bound_makes_the_end_at_once() {
     let (state, id, _) = delegated(true).await;
     busy(&state, ASID).await;
-    let wait = Duration::from_millis(400);
-    // The caller's own timeout is shorter than the wait.
-    let first = tokio::time::timeout(
-        Duration::from_millis(100),
-        super::attempts::STOP_WAIT_LIMIT.scope(
-            wait,
+    let wait = Duration::from_secs(60);
+    let first = {
+        let (state, id) = (state.clone(), id.clone());
+        tokio::spawn(super::attempts::STOP_WAIT_LIMIT.scope(wait, async move {
             state
                 .tasks
-                .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver)),
-        ),
+                .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver))
+                .await
+        }))
+    };
+    // Wait until the first ask recorded its mark and start time, then drop it
+    // as a caller whose own timeout cut the call short.
+    let mut marked = false;
+    for _ in 0..500 {
+        let attempts = state.tasks.attempts(&id).await.unwrap();
+        if attempts[0].end_requested.is_some() {
+            marked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(marked, "the first ask was never recorded");
+    first.abort();
+    let _ = first.await;
+
+    // The stop wait elapsed since that first ask; move the recorded time back
+    // rather than sleeping for a minute in the test.
+    let past = now_ms()
+        .saturating_sub(wait.as_millis() as u64 + 1_000)
+        .to_string();
+    sql(
+        &state,
+        "UPDATE task_attempts SET end_asked_ms = CAST(?1 AS INTEGER)",
+        vec![Some(past)],
     )
     .await;
-    assert!(first.is_err());
-    tokio::time::sleep(wait).await;
 
     let retry = tokio::time::timeout(
-        Duration::from_millis(200),
+        Duration::from_secs(5),
         super::attempts::STOP_WAIT_LIMIT.scope(
             wait,
             state

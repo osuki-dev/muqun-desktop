@@ -173,6 +173,9 @@ pub struct Controls {
     model: Option<ModelChip>,
     branch: Option<(String, BranchInfo)>,
     git: Option<super::ResolvedSessionGit>,
+    /// Subtle muted folder chip `(home_relative, full_path)` shown for a
+    /// Named Bot session currently sitting in a non-Git directory (such as `~`).
+    bot_folder: Option<(String, String)>,
     asid: muqun_gateway::agents::AgentSessionId,
     busy: bool,
     modes: Vec<muqun_gateway::agents::ModeInfo>,
@@ -234,6 +237,25 @@ impl Controls {
             };
             (cwd, merged)
         });
+        let bot_folder = if branch.is_none() {
+            let comp = s
+                .computer_of_session(asid)
+                .unwrap_or_else(|| s.current_computer().to_owned());
+            if super::orchestration::bots::bot_for_asid(s, &comp, asid).is_some() {
+                info.directory
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(|dir| {
+                        let short = muqun_gateway::home_relative(dir, dirs::home_dir().as_deref());
+                        (short, dir.to_owned())
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Some(Controls {
             language: s.cfg.general.language,
             dark: s.dark,
@@ -242,6 +264,7 @@ impl Controls {
             model,
             branch,
             git,
+            bot_folder,
             asid: info.asid.clone(),
             busy: s.session_busy(asid),
             // OpenCode personas (build/plan/custom agents) are workflow choices,
@@ -344,6 +367,8 @@ impl Controls {
         if !f.more_branch {
             if let Some(label) = self.branch_text(f.branch_icon) {
                 items.push(m.glyph + 5.0 + text_w(label, btn_font) + m.pill_pad);
+            } else if let Some((short, _)) = &self.bot_folder {
+                items.push(m.glyph + 5.0 + text_w(short, btn_font) + m.pill_pad);
             }
             if let Some(pr) = self.git.as_ref().and_then(|g| g.pull_request.as_ref()) {
                 let pr_label = format!("#{}", pr.number);
@@ -596,7 +621,24 @@ fn branch_control(
     f: Fold,
     m: RowMetrics,
 ) -> Option<El> {
-    let label = c.branch_text(f.branch_icon)?.to_string();
+    let Some(label) = c.branch_text(f.branch_icon).map(str::to_string) else {
+        let (short, full) = c.bot_folder.as_ref()?;
+        return Some(
+            row()
+                .key("bot-folder")
+                .role("image")
+                .label(short.clone())
+                .help(full.clone())
+                .gap(5.0)
+                .center_y()
+                .h(m.pill_h)
+                .px(m.px)
+                .radius(m.radius(k))
+                .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
+                .child(icon(&glyphs::FOLDER, m.glyph).color(k.c.icon_muted))
+                .child(text(short.clone()).font(k.ty.small).color(k.c.text_muted)),
+        );
+    };
     let display = label.clone();
     let glyph_sz = m.glyph;
     let help = c.git.as_ref().map(|g| {
@@ -878,6 +920,7 @@ mod tests {
                 },
             )),
             git: None,
+            bot_folder: None,
             asid: muqun_gateway::agents::AgentSessionId("s".into()),
             busy: false,
             modes: Vec::new(),
@@ -990,5 +1033,127 @@ mod tests {
             s.tiles.iter().any(|t| t.popped),
             "Git / lazygit window must open as a unified popped floating window"
         );
+    }
+
+    #[test]
+    fn session_git_drops_stale_git_panel_overview_when_directory_changes() {
+        use muqun_gateway::agents::domain::SessionGitInfo;
+        use serde_json::json;
+
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain_path = plain_dir.path().to_string_lossy().into_owned();
+
+        let mut old_session: muqun_gateway::agents::AgentSessionInfo =
+            serde_json::from_value(json!({
+                "asid": "bot-pi-1",
+                "agent_id": "pi",
+                "title": "My pi",
+                "directory": "/srv/muqun/gateway-desktop",
+                "status": "idle",
+                "updated_ms": 10
+            }))
+            .unwrap();
+        old_session.git_info = Some(SessionGitInfo {
+            branch: Some("feat/old-branch".into()),
+            repo_root: Some("/srv/muqun/gateway-desktop".into()),
+            repo_name: Some("gateway-desktop".into()),
+            origin_url: Some("https://github.com/muqun/gateway-desktop".into()),
+            host: Some("github".into()),
+            pr_number: Some(175),
+            pr_url: Some("https://github.com/muqun/gateway-desktop/pull/175".into()),
+            pr_state: Some("open".into()),
+            ..Default::default()
+        });
+        s.merge_sessions_on("local", vec![old_session]);
+
+        // Populate a cached `git_panels` overview for the old repository.
+        let stale_panel = super::super::git_panel::GitPanelState {
+            overview: Some(crate::hub::GitRepoOverview {
+                is_repo: true,
+                toplevel: Some("/srv/muqun/gateway-desktop".into()),
+                branch: Some("feat/old-branch".into()),
+                head: Some("abcdef1".into()),
+                detached: false,
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                changed_files: 2,
+                remote_url: Some("https://github.com/muqun/gateway-desktop".into()),
+                remote_host: Some("github".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        s.git_panels.insert("bot-pi-1".into(), stale_panel);
+
+        // Register `bot-pi-1` as a Named Bot so we also verify the muted folder chip.
+        s.orchestration.bots.by_computer.insert(
+            "local".into(),
+            super::super::orchestration::bots::Listing::Listed(vec![
+                super::super::orchestration::bots::MaoBot {
+                    id: "b_01".into(),
+                    name: "My pi".into(),
+                    role: "Assistant".into(),
+                    spec: super::super::orchestration::bots::MaoBotSpec {
+                        agent: "pi".into(),
+                        model: None,
+                        variant: None,
+                        machine: None,
+                    },
+                    fallback: vec![],
+                    rev: 1,
+                    updated_ms: 10,
+                    active_asid: Some("bot-pi-1".into()),
+                    active_agent: Some("pi".into()),
+                    backing_asids: vec!["bot-pi-1".into()],
+                },
+            ]),
+        );
+
+        // 1. Even before `merge_sessions_on` removes the stale panel, `session_git`
+        //    must reject a cached overview whose `toplevel` does not match `info.directory`.
+        let mut moved_to_plain: muqun_gateway::agents::AgentSessionInfo =
+            serde_json::from_value(json!({
+                "asid": "bot-pi-1",
+                "agent_id": "pi",
+                "title": "My pi",
+                "directory": plain_path,
+                "status": "busy",
+                "updated_ms": 20
+            }))
+            .unwrap();
+        assert!(
+            s.session_git("local", &moved_to_plain).is_none(),
+            "stale git_panels overview must not bleed into a non-git directory"
+        );
+
+        // 2. Merging the moved session drops the stale `git_panels` entry even when
+        //    the session is NOT currently selected, and the Named Bot shows its muted folder chip.
+        s.merge_sessions_on("local", vec![moved_to_plain.clone()]);
+        assert!(!s.git_panels.contains_key("bot-pi-1"));
+        assert!(s.session_git_by_id("bot-pi-1").is_none());
+        let controls = Controls::for_session(&s, "bot-pi-1", None).unwrap();
+        assert!(controls.branch.is_none());
+        assert_eq!(
+            controls.bot_folder.as_ref().map(|(_, full)| full.as_str()),
+            Some(plain_path.as_str())
+        );
+
+        // 3. Moving into a different Git repo immediately displays the new repo's branch
+        //    without any trace of PR #175.
+        moved_to_plain.directory = Some("/srv/weekend-plan".into());
+        moved_to_plain.git_info = Some(SessionGitInfo {
+            branch: Some("main".into()),
+            repo_root: Some("/srv/weekend-plan".into()),
+            repo_name: Some("weekend-plan".into()),
+            ..Default::default()
+        });
+        moved_to_plain.updated_ms = 30;
+        s.merge_sessions_on("local", vec![moved_to_plain]);
+        let resolved = s.session_git_by_id("bot-pi-1").unwrap();
+        assert_eq!(resolved.branch.as_deref(), Some("main"));
+        assert!(resolved.pull_request.is_none());
     }
 }

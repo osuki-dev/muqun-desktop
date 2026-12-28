@@ -211,6 +211,8 @@ pub enum AgentPart {
         skill: String,
         name: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<String>,
     },
     /// `Session.Message.Shell`: a shell run outside the tool loop, including
     /// one detached into the background.

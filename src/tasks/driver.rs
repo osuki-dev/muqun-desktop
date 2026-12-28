@@ -106,10 +106,17 @@ pub(crate) fn spawn(state: AppState) {
 /// How many recently ended tasks a sweep looks at.
 const INSTRUCTION_SWEEP: usize = 50;
 
+/// How long a newly completed (`Done`) disposable sub-task session that is
+/// still winding down its turn after `tasks.complete` is given to reach `Idle`
+/// before its runtime/child process group is forcefully aborted and released.
+const SUBTASK_FINISH_GRACE: Duration = Duration::from_secs(5);
+
 /// When a session task ends, remove its session's task instruction
 /// (`mcp::inject::SESSION_INSTRUCTION_KEY`), so a session reused later is not
-/// told it runs a task. Read from the ledger, not from memory: a task open
-/// across a gateway restart is covered, removal is idempotent, and the
+/// told it runs a task, and release/reap the runtime of any disposable
+/// delegated sub-task session so orphaned child processes cannot burn CPU
+/// after the sub-task finishes. Read from the ledger, not from memory: a task
+/// open across a gateway restart is covered, removal is idempotent, and the
 /// recently ended tasks are swept at startup and whenever this falls behind
 /// the task events.
 pub(crate) fn spawn_instruction_cleanup(state: AppState) {
@@ -138,6 +145,14 @@ pub(crate) fn spawn_instruction_cleanup(state: AppState) {
                 Ok(super::events::TaskDomainEvent::Updated { task, .. }) => {
                     if task.state.is_terminal() {
                         drop_task_instruction(&state, &task.binding).await;
+                        if let TaskBinding::AgentSession { asid, .. } = &task.binding {
+                            schedule_completed_subtask_cleanup(
+                                state.clone(),
+                                super::domain::TaskId(task.task_id.clone()),
+                                asid.clone(),
+                                task.state,
+                            );
+                        }
                     }
                 }
                 // Only an ended task is deleted; its end already dropped it.
@@ -146,6 +161,131 @@ pub(crate) fn spawn_instruction_cleanup(state: AppState) {
                 Err(RecvError::Closed) => return,
             }
         }
+    });
+}
+
+/// Whether `task` is bound to a disposable delegated sub-task session whose
+/// runtime and child process group should be aborted/reaped now that `task`
+/// ended. Returns `Some((agent_id, asid))` only when ALL safety guards pass:
+/// - `task` is in a terminal state (`Done`, `Cancelled`, `Failed`);
+/// - `task` is a delegated sub-task (not a user primary interactive session or
+///   an orchestration Lead task);
+/// - `asid` is not detached by direct user interactive chat;
+/// - `asid` has no other open tasks and `task` is still its latest task;
+/// - `asid` is not a Named Bot's persistent resident `bot_homes` session;
+/// - `asid` is not the Lead session of any unfinished orchestration run.
+async fn is_disposable_subtask_session(state: &AppState, task: &Task) -> Option<(String, String)> {
+    if !task.state.is_terminal() {
+        return None;
+    }
+    let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
+        return None;
+    };
+    if !state.tasks.is_delegated_subtask(state, task).await {
+        return None;
+    }
+    if state.tasks.is_session_detached(asid) {
+        return None;
+    }
+    if state.tasks.session_has_open_task(asid).await {
+        return None;
+    }
+    if state.tasks.latest_task_id_for_session(asid).await.as_ref() != Some(&task.id) {
+        return None;
+    }
+    if crate::orchestration::bots::store::is_bot_home(&state.db, asid).await {
+        return None;
+    }
+    if let Ok(Some(run)) =
+        crate::orchestration::store::latest_for_caller(&state.db, Some(asid), None).await
+    {
+        if !crate::orchestration::attention::finished(&run) {
+            return None;
+        }
+    }
+    Some((agent_id.clone(), asid.clone()))
+}
+
+/// Abort any in-flight tool execution and release any per-session child
+/// process group for a completed disposable delegated sub-task session.
+/// Returns `true` when the adapter's cleanup hook was invoked.
+pub(crate) async fn release_completed_subtask_session(
+    state: &AppState,
+    task_id: &super::domain::TaskId,
+) -> bool {
+    let Ok(Some(task)) = state.tasks.task(task_id).await else {
+        return false;
+    };
+    let Some((agent_id, asid)) = is_disposable_subtask_session(state, &task).await else {
+        return false;
+    };
+    let Some(manager) = state.agent_runtime.manager_for_agent(&agent_id).await else {
+        return false;
+    };
+    if let Err(error) = manager.agent().release_session_runtime(&asid).await {
+        tracing::debug!(
+            task = %task.id.0,
+            agent_id = %agent_id,
+            asid = %asid,
+            %error,
+            "disposable sub-task session runtime cleanup failed"
+        );
+        return false;
+    }
+    true
+}
+
+struct CleanupGuard {
+    state: AppState,
+    asid: String,
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        self.state.tasks.finish_session_cleanup(&self.asid);
+    }
+}
+
+fn schedule_completed_subtask_cleanup(
+    state: AppState,
+    task_id: super::domain::TaskId,
+    asid: String,
+    terminal_state: TaskState,
+) {
+    if !state.tasks.claim_session_cleanup(&asid) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = CleanupGuard {
+            state: state.clone(),
+            asid: asid.clone(),
+        };
+        // On `Done` (e.g. `tasks.complete` called mid-turn), allow a brief
+        // grace window for the agent to finish its wrap-up message cleanly
+        // before forcefully aborting/reaping its runtime; `Cancelled` and
+        // `Failed` release immediately.
+        if terminal_state == TaskState::Done && state.tasks.is_busy(&asid) {
+            let mut events = state.agent_runtime.subscribe_events();
+            let _ = tokio::time::timeout(SUBTASK_FINISH_GRACE, async {
+                loop {
+                    if !state.tasks.is_busy(&asid) {
+                        break;
+                    }
+                    match events.recv().await {
+                        Ok(crate::agents::domain::AgentDomainEvent::StatusChanged {
+                            asid: ev_asid,
+                            status,
+                            ..
+                        }) if ev_asid.0 == asid && !is_running(status) => break,
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })
+            .await;
+        }
+        release_completed_subtask_session(&state, &task_id).await;
     });
 }
 
@@ -218,12 +358,14 @@ pub(crate) fn spawn_follower(state: AppState) {
 
 /// One pass over the open tasks. Returns how many moved.
 pub(crate) async fn reconcile(state: &AppState) -> usize {
-    let moved = pass(state).await;
+    let mut moved = pass(state).await;
     // After the pass: the sweep's agent calls never hold it up. A stop that
     // failed is asked again (a cancelled mirror whose task there is still
-    // open is cancelled there).
+    // open is cancelled there), and `restart_on_boot` named resident commands
+    // whose pane closed across a host restart are re-launched.
     state.tasks.sweep_attempts(state).await;
     state.tasks.retry_owed_stops(state, |_| true).await;
+    moved += state.tasks.recover_resident_commands(state).await;
     moved
 }
 
@@ -309,6 +451,16 @@ async fn pass(state: &AppState) -> usize {
                     if latest_by_asid
                         .get(asid)
                         .is_some_and(|(_, latest_id)| latest_id != &task.id.0)
+                    {
+                        continue;
+                    }
+                    // Delegated sub-tasks and detached sessions never reopen
+                    // passively during reconciliation (`reopen_session` always
+                    // refuses them unless `pending_queued_sends > 0`), so skip
+                    // calling `get_session` on hundreds of finished Bot rows.
+                    if state.tasks.pending_queued_sends(&task.id) == 0
+                        && (state.tasks.is_session_detached(asid)
+                            || state.tasks.is_delegated_subtask(state, &task).await)
                     {
                         continue;
                     }
@@ -425,6 +577,15 @@ async fn poll_command(state: &AppState, task: &Task) -> bool {
 }
 
 async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: &str) -> bool {
+    if state.tasks.is_session_detached(asid)
+        && state.tasks.pending_queued_sends(&task.id) == 0
+        && !matches!(
+            task.state,
+            TaskState::Queued | TaskState::Dispatching | TaskState::Working
+        )
+    {
+        return false;
+    }
     // By the agent the task names: right after a start, before that agent is
     // attached, there is nobody to ask and nothing is concluded.
     let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
@@ -469,6 +630,23 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
     if is_running(session.status) && (task.state == TaskState::IdleUnconfirmed || blocked) {
         return settled(state, task, change(TaskState::Working)).await;
     }
+    let already_paused = task.state == TaskState::IdleUnconfirmed || blocked;
+    let idle_stamp = (task.seq, session.time_idle, session.updated_ms);
+    if already_paused && !is_running(session.status) && !state.tasks.is_busy(asid) {
+        if state.tasks.reconcile_stamp_matches(&task.id, idle_stamp) {
+            return false;
+        }
+        // A pre-restart paused/blocked task whose session has not moved since
+        // the task settled does not need its transcript re-parsed on boot.
+        if task.updated_ms < state.tasks.started_ms()
+            && !state.tasks.saw_busy_since_boot(asid)
+            && session.time_idle.is_none_or(|idle| idle <= task.updated_ms)
+            && session.updated_ms <= task.updated_ms
+        {
+            state.tasks.record_reconcile_stamp(&task.id, idle_stamp);
+            return false;
+        }
+    }
     let clean_idle = finished_since(&session, task.reopened_ms.unwrap_or(task.created_ms));
     let idle_after_boot = finished_since(&session, state.tasks.started_ms());
     if !clean_idle {
@@ -478,7 +656,10 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
         // working task whose session sits idle that long is not working. A
         // session not loaded since the restart says `unknown` rather than
         // idle (a native listing proves no idle state): it runs no turn either.
-        let ended_unseen = task.state == TaskState::Working
+        let waiting_on_lost_prompt = task.state == TaskState::Waiting
+            && !blocked
+            && no_pending_interactions(&manager, asid).await;
+        let ended_unseen = (task.state == TaskState::Working || waiting_on_lost_prompt)
             && matches!(
                 session.status,
                 AgentSessionStatus::Idle | AgentSessionStatus::Unknown
@@ -504,6 +685,9 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
     // only if the agent said so.
     let ended = turn_end(&turn_timeline(&manager, asid, task).await);
     if !state.tasks.moves(task, &ended).await {
+        if already_paused && !is_running(session.status) && !state.tasks.is_busy(asid) {
+            state.tasks.record_reconcile_stamp(&task.id, idle_stamp);
+        }
         return false;
     }
     let source = if !clean_idle
@@ -517,6 +701,22 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
         SOURCE
     };
     settled(state, task, sourced(ended, source)).await
+}
+
+async fn no_pending_interactions(manager: &AgentManager, asid: &str) -> bool {
+    let perms_empty = manager
+        .agent()
+        .get_pending_permissions(asid)
+        .await
+        .map(|p| p.is_empty())
+        .unwrap_or(true);
+    let forms_empty = manager
+        .agent()
+        .get_pending_forms(asid)
+        .await
+        .map(|f| f.is_empty())
+        .unwrap_or(true);
+    perms_empty && forms_empty
 }
 
 /// A reopened task whose session shows no prompt after the agent's own
@@ -1369,5 +1569,244 @@ mod tests {
             .find(|e| e.to == TaskState::IdleUnconfirmed)
             .expect("idle_unconfirmed event");
         assert_eq!(settled_event.source, SOURCE);
+    }
+
+    #[tokio::test]
+    async fn disposable_subtask_releases_runtime_on_terminal_but_preserves_lead_user_and_bot_home_sessions(
+    ) {
+        let state = test_state("admin", Vec::new());
+        let agent = FakeAgent::new("opencode");
+        let calls = agent.calls.clone();
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let parent_id = working(&state, delegation("ses_lead")).await;
+
+        // 1. Disposable delegated sub-task (parented) -> Done: MUST release runtime.
+        let mut sub_done = delegation("ses_bot_done");
+        sub_done.parent = Some(parent_id.clone());
+        let sub_done_id = working(&state, sub_done).await;
+        state
+            .tasks
+            .move_to(&sub_done_id, change(TaskState::Done))
+            .await
+            .unwrap();
+        assert!(release_completed_subtask_session(&state, &sub_done_id).await);
+
+        // 2. Disposable delegated sub-task -> Cancelled: MUST release runtime.
+        let mut sub_cancel = delegation("ses_bot_cancel");
+        sub_cancel.parent = Some(parent_id.clone());
+        let sub_cancel_id = working(&state, sub_cancel).await;
+        state
+            .tasks
+            .move_to(&sub_cancel_id, change(TaskState::Cancelled))
+            .await
+            .unwrap();
+        assert!(release_completed_subtask_session(&state, &sub_cancel_id).await);
+
+        // 3. Top-level interactive user task (no parent, no notice, no run) -> Done: MUST NOT release.
+        let user_id = working(&state, delegation("ses_user")).await;
+        state
+            .tasks
+            .move_to(&user_id, change(TaskState::Done))
+            .await
+            .unwrap();
+        assert!(!release_completed_subtask_session(&state, &user_id).await);
+
+        // 4. Named Bot persistent resident `bot_homes` session -> Done: MUST NOT release.
+        state
+            .db
+            .call(|db| {
+                db.execute(
+                    "INSERT INTO bot_homes(bot_id, agent_id, asid, cwd, role_rev, updated_ms) \
+                     VALUES('bot-1', 'opencode', 'ses_bot_home', '/work', 1, 1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut resident = delegation("ses_bot_home");
+        resident.parent = Some(parent_id.clone());
+        let resident_id = working(&state, resident).await;
+        state
+            .tasks
+            .move_to(&resident_id, change(TaskState::Done))
+            .await
+            .unwrap();
+        assert!(!release_completed_subtask_session(&state, &resident_id).await);
+
+        // 5. Orchestration Lead session -> Done: MUST NOT release.
+        let lead_tid = parent_id.0.clone();
+        state
+            .db
+            .call(move |db| {
+                let request = serde_json::json!({
+                    "client_ref": "lead-protect",
+                    "goal": "lead task",
+                    "cwd": "/work",
+                    "coordinator": "opencode",
+                    "asid": "ses_lead"
+                });
+                let state_json = serde_json::json!({
+                    "coder_asid": "ses_lead",
+                    "lead_task_id": lead_tid
+                });
+                db.execute(
+                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, task_id, state_json) \
+                     VALUES('run-lead-protect', 'admin', 'lead-protect', ?1, 1, ?2, ?3)",
+                    rusqlite::params![request.to_string(), lead_tid, state_json.to_string()],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        state
+            .tasks
+            .assign_run(&parent_id, "run-lead-protect")
+            .await
+            .unwrap();
+        state
+            .tasks
+            .move_to(&parent_id, change(TaskState::Done))
+            .await
+            .unwrap();
+        assert!(!release_completed_subtask_session(&state, &parent_id).await);
+
+        // 6. Delegated sub-task session that is detached by direct user chat -> MUST NOT release.
+        let mut detached = delegation("ses_bot_detached");
+        detached.parent = Some(parent_id.clone());
+        let detached_id = working(&state, detached).await;
+        state
+            .tasks
+            .move_to(&detached_id, change(TaskState::Done))
+            .await
+            .unwrap();
+        state.tasks.mark_session_detached("ses_bot_detached");
+        assert!(!release_completed_subtask_session(&state, &detached_id).await);
+
+        // 7. Delegated sub-task session with another open task bound to the same asid -> MUST NOT release.
+        let mut shared_old = delegation("ses_bot_shared");
+        shared_old.parent = Some(parent_id.clone());
+        let shared_old_id = working(&state, shared_old).await;
+        state
+            .tasks
+            .move_to(&shared_old_id, change(TaskState::Done))
+            .await
+            .unwrap();
+        let mut shared_new = delegation("ses_bot_shared");
+        shared_new.parent = Some(parent_id);
+        let _shared_new_id = working(&state, shared_new).await;
+        assert!(!release_completed_subtask_session(&state, &shared_old_id).await);
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "release_session_runtime ses_bot_done",
+                "release_session_runtime ses_bot_cancel",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_caches_unchanged_idle_unconfirmed_and_skips_finished_subtasks() {
+        use std::sync::atomic::Ordering;
+
+        let state = test_state("admin", Vec::new());
+        let now = now_ms();
+        let pre_boot = state.tasks.started_ms().saturating_sub(60_000);
+
+        let mut pre_idle_session = fake_session("ses_pre_idle", pre_boot);
+        pre_idle_session.time_idle = Some(pre_boot);
+        let mut post_idle_session = fake_session("ses_post_idle", now + 10_000);
+        post_idle_session.time_idle = Some(now + 10_000);
+        let mut done_bot_session = fake_session("ses_done_bot", now + 10_000);
+        done_bot_session.time_idle = Some(now + 10_000);
+
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![pre_idle_session, post_idle_session, done_bot_session];
+        agent.session_timelines.insert(
+            "ses_post_idle".into(),
+            vec![crate::agents::domain::TimelineItem {
+                id: "a1".into(),
+                message_id: "m1".into(),
+                role: crate::agents::domain::TimelineRole::Assistant,
+                part: crate::agents::domain::AgentPart::Text {
+                    text: "Still working in prose without marker".into(),
+                },
+                seq: 1,
+                updated_ms: now + 10_000,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+        );
+        let sessions_asked = agent.sessions_asked.clone();
+        let timelines_asked = agent.timelines_asked.clone();
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        // 1. Pre-restart IdleUnconfirmed task whose session has not moved since settling.
+        let pre_id = working(&state, delegation("ses_pre_idle")).await;
+        state
+            .tasks
+            .move_to(&pre_id, change(TaskState::IdleUnconfirmed))
+            .await
+            .unwrap();
+        let pre_id_str = pre_id.0.clone();
+        state
+            .db
+            .call(move |db| {
+                db.execute(
+                    "UPDATE tasks SET created_ms = ?1, updated_ms = ?1 WHERE id = ?2",
+                    rusqlite::params![pre_boot as i64, pre_id_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // 2. Post-boot IdleUnconfirmed task whose session went idle after creation.
+        let post_id = working(&state, delegation("ses_post_idle")).await;
+        state
+            .tasks
+            .move_to(&post_id, change(TaskState::IdleUnconfirmed))
+            .await
+            .unwrap();
+
+        // 3. Done delegated sub-task (parented) -> driver must skip `get_session` entirely.
+        let mut done_bot = delegation("ses_done_bot");
+        done_bot.parent = Some(post_id.clone());
+        let done_bot_id = working(&state, done_bot).await;
+        state
+            .tasks
+            .move_to(&done_bot_id, change(TaskState::Done))
+            .await
+            .unwrap();
+
+        // First pass:
+        // - `ses_pre_idle` is pre-restart and unchanged -> 0 timeline reads.
+        // - `ses_post_idle` is checked once (1 timeline read), does not move, and records its stamp.
+        // - `ses_done_bot` is a finished delegated sub-task -> 0 `get_session` reads.
+        assert_eq!(reconcile(&state).await, 0);
+        assert_eq!(
+            sessions_asked.load(Ordering::SeqCst),
+            2,
+            "only the 2 open tasks should call get_session, not the finished delegated sub-task"
+        );
+        assert_eq!(
+            timelines_asked.load(Ordering::SeqCst),
+            1,
+            "pre-restart unchanged idle_unconfirmed must not read timeline; post-boot reads once"
+        );
+
+        // Second pass with no session change: 0 timeline reads!
+        assert_eq!(reconcile(&state).await, 0);
+        assert_eq!(
+            timelines_asked.load(Ordering::SeqCst),
+            1,
+            "unchanged idle_unconfirmed tasks must not re-parse transcripts on subsequent passes"
+        );
     }
 }

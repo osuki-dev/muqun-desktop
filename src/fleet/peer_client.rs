@@ -26,9 +26,73 @@ use crate::platform::server::{
 use crate::tasks::domain::TaskState;
 use crate::{now_unix_ms, transport};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAIM_AAD: &[u8] = b"POST /api/pair/claim";
+
+/// Why a call to a peer did not answer what was asked, paired with a bounded
+/// human-readable refusal explanation when the peer sent one (`error.message`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerCallError {
+    pub error: PeerError,
+    pub detail: Option<String>,
+}
+
+impl From<PeerError> for PeerCallError {
+    fn from(error: PeerError) -> Self {
+        Self {
+            error,
+            detail: None,
+        }
+    }
+}
+
+/// Sanitized single-line explanation extracted from a peer's JSON error body
+/// (`error.message`), bounded so peer refusals stay concise and safe.
+const MAX_REFUSAL_DETAIL_CHARS: usize = 240;
+
+fn sanitize_refusal_detail(body: &Value) -> Option<String> {
+    let raw = body["error"]["message"].as_str()?;
+    let cleaned = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control() && !ch.is_whitespace() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect::<String>();
+    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    let count = compact.chars().count();
+    if count <= MAX_REFUSAL_DETAIL_CHARS {
+        Some(compact)
+    } else {
+        let mut out: String = compact
+            .chars()
+            .take(MAX_REFUSAL_DETAIL_CHARS.saturating_sub(1))
+            .collect();
+        out.push('…');
+        Some(out)
+    }
+}
+
+fn refused_detailed(status: u16, body: &Value) -> PeerCallError {
+    let error = refused(status, body);
+    let detail = if matches!(error, PeerError::Refused { .. }) {
+        sanitize_refusal_detail(body)
+    } else {
+        None
+    };
+    PeerCallError { error, detail }
+}
 
 /// Why a call to a peer did not answer what was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,13 +190,17 @@ const MAX_CODE_LEN: usize = 64;
 
 /// A gateway never redirects, and the sealed envelope header would follow
 /// a redirect anywhere, so none is followed.
-fn http() -> reqwest::Client {
+fn http_with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("a plain reqwest client builds")
+}
+
+fn http() -> reqwest::Client {
+    http_with_timeouts(CONNECT_TIMEOUT, REQUEST_TIMEOUT)
 }
 
 /// A 2xx whose answer could not be read: the request was taken, so what it
@@ -362,6 +430,20 @@ pub(crate) struct PeerClient {
 
 impl PeerClient {
     pub(crate) fn for_peer(peer: &Peer) -> anyhow::Result<Self> {
+        Self::for_peer_with_timeouts(peer, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+    }
+
+    /// Short-bounded client for health probes and on-demand reconnect checks so
+    /// a wedged or half-open link fails fast instead of blocking callers.
+    pub(crate) fn for_peer_probe(peer: &Peer) -> anyhow::Result<Self> {
+        Self::for_peer_with_timeouts(peer, PROBE_CONNECT_TIMEOUT, PROBE_REQUEST_TIMEOUT)
+    }
+
+    pub(crate) fn for_peer_with_timeouts(
+        peer: &Peer,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             (1..=2).contains(&peer.transport_min_version),
             "unsupported peer transport version"
@@ -371,7 +453,7 @@ impl PeerClient {
             "pinned peer transport requires a key"
         );
         Ok(Self {
-            http: http(),
+            http: http_with_timeouts(connect_timeout, request_timeout),
             base: peer.url.trim_end_matches('/').to_owned(),
             token: peer.token.clone(),
             device_id: peer.device_id.clone(),
@@ -392,9 +474,21 @@ impl PeerClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, PeerError> {
+        self.json_detailed(method, path, body)
+            .await
+            .map_err(|err| err.error)
+    }
+
+    /// Like [`Self::json`], retaining any sanitized peer `error.message` on refusal.
+    pub(crate) async fn json_detailed(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, PeerCallError> {
         require_protected_transport(&self.base, self.material.is_some())?;
         if let Some(material) = &self.material {
-            return self.sealed(material, method, path, body).await;
+            return self.sealed_detailed(material, method, path, body).await;
         }
         let mut request = self
             .http
@@ -411,17 +505,17 @@ impl PeerClient {
         if (200..300).contains(&status) {
             Ok(body)
         } else {
-            Err(refused(status, &body))
+            Err(refused_detailed(status, &body))
         }
     }
 
-    async fn sealed(
+    async fn sealed_detailed(
         &self,
         material: &[u8],
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<Value, PeerError> {
+    ) -> Result<Value, PeerCallError> {
         let aad = format!("{method} {path}");
         let payload = EncryptedRequestPayload {
             token: self.token.clone(),
@@ -459,14 +553,15 @@ impl PeerClient {
             // A refusal before the device was known (401/403) comes back unsealed.
             // An unsealed success cannot establish whether a mutation ran.
             if (200..300).contains(&outer_status) {
-                return Err(PeerError::NoAnswer("unsealed answer".into()));
+                return Err(PeerError::NoAnswer("unsealed answer".into()).into());
             }
-            return Err(refused(outer_status, &outer));
+            return Err(refused_detailed(outer_status, &outer));
         };
         if sealed.version != envelope.version {
             return Err(unknown(PeerError::Unreachable(
                 "answer transport version changed".into(),
-            )));
+            ))
+            .into());
         }
         let plaintext = transport::open(
             material,
@@ -483,7 +578,7 @@ impl PeerClient {
             .get("content_encoding")
             .is_some_and(|value| !value.is_null())
         {
-            return Err(unknown(PeerError::Unreachable("compressed".into())));
+            return Err(unknown(PeerError::Unreachable("compressed".into())).into());
         }
         let status = answer["status"].as_u64().unwrap_or(500) as u16;
         let bytes = URL_SAFE_NO_PAD
@@ -493,8 +588,150 @@ impl PeerClient {
         if (200..300).contains(&status) {
             Ok(body)
         } else {
-            Err(refused(status, &body))
+            Err(refused_detailed(status, &body))
         }
+    }
+
+    /// `GET path` returning raw binary bytes (such as `/api/assets/{id}/content`),
+    /// sealed when the peer issued a transport key and bounded by `max_bytes`.
+    pub(crate) async fn get_bytes(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<String>), PeerError> {
+        require_protected_transport(&self.base, self.material.is_some())?;
+        if let Some(material) = &self.material {
+            let aad = format!("GET {path}");
+            let payload = EncryptedRequestPayload {
+                token: self.token.clone(),
+                content_type: None,
+                body: String::new(),
+            };
+            let envelope = transport::seal_version(
+                self.transport_version,
+                material,
+                transport::Direction::Request,
+                aad.as_bytes(),
+                &serde_json::to_vec(&payload).expect("payload serializes"),
+                now_unix_ms(),
+            )
+            .map_err(|_| PeerError::Unreachable("seal".into()))?;
+            let response = self
+                .http
+                .request(Method::GET, format!("{}{path}", self.base))
+                .header(TRANSPORT_HEADER, "1")
+                .header(TRANSPORT_DEVICE_HEADER, &self.device_id)
+                .header(
+                    TRANSPORT_ENVELOPE_HEADER,
+                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope).expect("envelope")),
+                )
+                .send()
+                .await
+                .map_err(unreachable)?;
+            let outer_status = response.status().as_u16();
+            let unknown = |error| unread(outer_status, error);
+            // Sealed binary payloads expand by ~2.5x inside base64 + outer base64 envelope.
+            let outer_limit = max_bytes.saturating_mul(3).saturating_add(64 * 1024);
+            if response
+                .content_length()
+                .is_some_and(|len| len > outer_limit as u64)
+            {
+                return Err(PeerError::Refused {
+                    status: 413,
+                    code: "file_too_large".into(),
+                });
+            }
+            let mut raw_outer = Vec::new();
+            let mut resp = response;
+            while let Some(chunk) = resp.chunk().await.map_err(unreachable)? {
+                if raw_outer.len() + chunk.len() > outer_limit {
+                    return Err(PeerError::Refused {
+                        status: 413,
+                        code: "file_too_large".into(),
+                    });
+                }
+                raw_outer.extend_from_slice(&chunk);
+            }
+            let outer: Value = serde_json::from_slice(&raw_outer)
+                .map_err(|_| unknown(PeerError::Unreachable("not a gateway".into())))?;
+            let Ok(sealed) = serde_json::from_value::<transport::Envelope>(outer.clone()) else {
+                if (200..300).contains(&outer_status) {
+                    return Err(PeerError::NoAnswer("unsealed answer".into()));
+                }
+                return Err(refused(outer_status, &outer));
+            };
+            if sealed.version != envelope.version {
+                return Err(unknown(PeerError::Unreachable(
+                    "answer transport version changed".into(),
+                )));
+            }
+            let plaintext = transport::open(
+                material,
+                transport::Direction::Response,
+                format!("{aad}\n{}", envelope.nonce).as_bytes(),
+                &sealed,
+                now_unix_ms(),
+            )
+            .map_err(|_| unknown(PeerError::Unreachable("answer did not open".into())))?;
+            let answer: Value = serde_json::from_slice(&plaintext)
+                .map_err(|_| unknown(PeerError::Unreachable("answer".into())))?;
+            let status = answer["status"].as_u64().unwrap_or(500) as u16;
+            let bytes = URL_SAFE_NO_PAD
+                .decode(answer["body"].as_str().unwrap_or_default())
+                .unwrap_or_default();
+            if !(200..300).contains(&status) {
+                let err_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                return Err(refused(status, &err_body));
+            }
+            if bytes.len() > max_bytes {
+                return Err(PeerError::Refused {
+                    status: 413,
+                    code: "file_too_large".into(),
+                });
+            }
+            let content_type = answer["content_type"].as_str().map(str::to_owned);
+            return Ok((bytes, content_type));
+        }
+
+        let mut response = self
+            .http
+            .request(Method::GET, format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(unreachable)?;
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        if !(200..300).contains(&status) {
+            let body = body_of(response)
+                .await
+                .map_err(|error| unread(status, error))?;
+            return Err(refused(status, &body));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(PeerError::Refused {
+                status: 413,
+                code: "file_too_large".into(),
+            });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
+            if bytes.len() + chunk.len() > max_bytes {
+                return Err(PeerError::Refused {
+                    status: 413,
+                    code: "file_too_large".into(),
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((bytes, content_type))
     }
 
     /// An authenticated `GET /api/tasks?limit=1`: the link still works.
@@ -572,18 +809,34 @@ impl PeerClient {
     /// request, and may have started it.
     /// `POST /api/tasks` for a command: the task, and the whole answer (its
     /// exit code and output tail when it ended within the wait).
-    pub(crate) async fn create_command(
+    pub(crate) async fn create_command_detailed(
         &self,
         body: &Value,
-    ) -> Result<(RemoteTask, Value), PeerError> {
-        let answer = self.json(Method::POST, "/api/tasks", Some(body)).await?;
+    ) -> Result<(RemoteTask, Value), PeerCallError> {
+        let answer = self
+            .json_detailed(Method::POST, "/api/tasks", Some(body))
+            .await?;
         let task = remote(answer.clone()).map_err(|_| PeerError::NoAnswer("not a task".into()))?;
         Ok((task, answer))
     }
 
+    pub(crate) async fn create_task_detailed(
+        &self,
+        body: &Value,
+    ) -> Result<RemoteTask, PeerCallError> {
+        let answer = self
+            .json_detailed(Method::POST, "/api/tasks", Some(body))
+            .await?;
+        remote(answer)
+            .map_err(|_| PeerError::NoAnswer("not a task".into()))
+            .map_err(Into::into)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn create_task(&self, body: &Value) -> Result<RemoteTask, PeerError> {
-        let answer = self.json(Method::POST, "/api/tasks", Some(body)).await?;
-        remote(answer).map_err(|_| PeerError::NoAnswer("not a task".into()))
+        self.create_task_detailed(body)
+            .await
+            .map_err(|err| err.error)
     }
 
     /// `GET /api/tasks`: the tasks this gateway opened there, newest first
@@ -603,7 +856,9 @@ impl PeerClient {
 
     /// `GET /api/tasks/{id}`.
     pub(crate) async fn read_task(&self, id: &str) -> Result<RemoteTask, PeerError> {
-        self.read_task_detail(id).await.map(|(task, _)| task)
+        self.read_task_full_detail(id)
+            .await
+            .map(|detail| detail.task)
     }
 
     /// `GET /api/tasks/{id}`, returning the task view and any live `stdout_tail`
@@ -612,11 +867,88 @@ impl PeerClient {
         &self,
         id: &str,
     ) -> Result<(RemoteTask, Option<String>), PeerError> {
+        let detail = self.read_task_full_detail(id).await?;
+        Ok((detail.task, detail.stdout_tail))
+    }
+
+    /// `GET /api/tasks/{id}`, returning the full peer task detail including
+    /// untruncated `answer`, structured `WorkResult`, archived `report`, and
+    /// completion event note (for compatibility with older peers).
+    pub(crate) async fn read_task_full_detail(
+        &self,
+        id: &str,
+    ) -> Result<RemoteTaskDetail, PeerError> {
         let path = format!("/api/tasks/{}", path_segment(id)?);
-        let answer = self.json(Method::GET, &path, None).await?;
-        let task = remote(answer["task"].clone())?;
-        let stdout_tail = answer["stdout_tail"].as_str().map(str::to_owned);
-        Ok((task, stdout_tail))
+        let body = self.json(Method::GET, &path, None).await?;
+        let task = remote(body["task"].clone())?;
+        let stdout_tail = body["stdout_tail"].as_str().map(str::to_owned);
+        let answer = body["answer"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let result = body.get("result").filter(|v| !v.is_null()).and_then(|v| {
+            serde_json::from_value::<crate::orchestration::kernel::types::WorkResult>(v.clone())
+                .ok()
+        });
+        let report = body["report"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let completion_note = body["events"].as_array().and_then(|events| {
+            let since = task.reopened_ms.unwrap_or(0);
+            events.iter().rev().find_map(|ev| {
+                let at_ms = ev["at_ms"].as_u64().unwrap_or(u64::MAX);
+                if at_ms < since {
+                    return None;
+                }
+                let src = ev["source"].as_str().unwrap_or("");
+                if !matches!(
+                    src,
+                    "tasks_complete" | "tasks_complete_blocked" | "marker_blocked" | "turn_settled"
+                ) {
+                    return None;
+                }
+                ev["note"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        });
+        Ok(RemoteTaskDetail {
+            task,
+            stdout_tail,
+            answer,
+            result,
+            report,
+            completion_note,
+        })
+    }
+
+    /// `GET /api/tasks/{id}/timeline`: recent timeline items of a task this
+    /// gateway opened on the peer.
+    pub(crate) async fn read_task_timeline(
+        &self,
+        id: &str,
+        cursor: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<Value, PeerError> {
+        let seg = path_segment(id)?;
+        let mut query = Vec::new();
+        if let Some(after) = cursor {
+            query.push(format!("cursor={after}"));
+        }
+        if let Some(n) = limit {
+            query.push(format!("limit={}", n.clamp(1, 50)));
+        }
+        let path = if query.is_empty() {
+            format!("/api/tasks/{seg}/timeline")
+        } else {
+            format!("/api/tasks/{seg}/timeline?{}", query.join("&"))
+        };
+        self.json(Method::GET, &path, None).await
     }
 
     /// `POST /api/tasks/{id}/cancel`: the task as the cancel left it.
@@ -626,18 +958,18 @@ impl PeerClient {
     }
 
     /// `POST /api/tasks/{id}/send`: steer or resume a delegated peer session.
-    pub(crate) async fn send_task(
+    pub(crate) async fn send_task_detailed(
         &self,
         id: &str,
         message: &str,
         delivery: Option<&str>,
-    ) -> Result<RemoteTask, PeerError> {
+    ) -> Result<RemoteTask, PeerCallError> {
         let path = format!("/api/tasks/{}/send", path_segment(id)?);
         let mut body = json!({ "message": message });
         if let Some(d) = delivery {
             body["delivery"] = json!(d);
         }
-        remote(self.json(Method::POST, &path, Some(&body)).await?)
+        remote(self.json_detailed(Method::POST, &path, Some(&body)).await?).map_err(Into::into)
     }
 
     /// `GET /api/ws`, then `{"t":"subscribe_tasks"}`: answers once B has
@@ -645,7 +977,7 @@ impl PeerClient {
     /// What changed before it is the feed's first item, a `Resync`.
     pub(crate) async fn subscribe_tasks(&self) -> Result<TaskFeed, PeerError> {
         tokio::time::timeout(
-            REQUEST_TIMEOUT,
+            WS_OPEN_TIMEOUT,
             self.open_task_socket(r#"{"t":"subscribe_tasks"}"#),
         )
         .await
@@ -653,9 +985,96 @@ impl PeerClient {
     }
 
     pub(crate) async fn subscribe_home(&self, request: &str) -> Result<TaskFeed, PeerError> {
-        tokio::time::timeout(REQUEST_TIMEOUT, self.open_task_socket(request))
+        tokio::time::timeout(WS_OPEN_TIMEOUT, self.open_task_socket(request))
             .await
             .unwrap_or_else(|_| Err(PeerError::Unreachable("socket timed out".into())))
+    }
+
+    /// Open an authenticated (and optionally E2EE binary-sealed) WebSocket to
+    /// this peer's `/api/simfarm/{port}/ws` loopback relay.
+    pub(crate) async fn open_simfarm_socket(
+        &self,
+        port: u16,
+    ) -> Result<(Socket, Option<transport::BinaryStreamClientCodec>), PeerError> {
+        require_protected_transport(&self.base, self.material.is_some())?;
+        let path = format!("/api/simfarm/{port}/ws");
+        let aad = format!("GET {path}");
+        let url = if let Some(rest) = self.base.strip_prefix("http://") {
+            format!("ws://{rest}{path}")
+        } else if let Some(rest) = self.base.strip_prefix("https://") {
+            format!("wss://{rest}{path}")
+        } else {
+            return Err(PeerError::Unreachable("not a socket url".into()));
+        };
+        let mut request = url
+            .into_client_request()
+            .map_err(|_| PeerError::Unreachable("not a socket url".into()))?;
+        let headers = request.headers_mut();
+        let mut nonce = None;
+        if let Some(material) = &self.material {
+            let payload = EncryptedRequestPayload {
+                token: self.token.clone(),
+                content_type: None,
+                body: String::new(),
+            };
+            let envelope = transport::seal_version(
+                self.transport_version,
+                material,
+                transport::Direction::Request,
+                aad.as_bytes(),
+                &serde_json::to_vec(&payload).expect("payload serializes"),
+                now_unix_ms(),
+            )
+            .map_err(|_| PeerError::Unreachable("seal".into()))?;
+            let sealed = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope).expect("envelope"));
+            for (name, value) in [
+                (TRANSPORT_HEADER, "1"),
+                (TRANSPORT_DEVICE_HEADER, self.device_id.as_str()),
+                (TRANSPORT_ENVELOPE_HEADER, sealed.as_str()),
+            ] {
+                headers.insert(name, header_value(value)?);
+            }
+            nonce = Some(envelope.nonce);
+        } else {
+            headers.insert(
+                "authorization",
+                header_value(&format!("Bearer {}", self.token))?,
+            );
+        }
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(crate::fleet::simfarm::MAX_WS_FRAME_BYTES))
+            .max_frame_size(Some(crate::fleet::simfarm::MAX_WS_FRAME_BYTES));
+        let (mut socket, _) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(request, Some(config), true),
+        )
+        .await
+        .map_err(|_| PeerError::Unreachable("socket timed out".into()))?
+        .map_err(upgrade_refused)?;
+
+        let codec = match (&self.material, nonce) {
+            (Some(material), Some(request_nonce)) => {
+                let first = tokio::time::timeout(Duration::from_secs(15), socket.next())
+                    .await
+                    .map_err(|_| PeerError::Unreachable("handshake timed out".into()))?
+                    .ok_or_else(|| PeerError::Unreachable("no handshake".into()))?
+                    .map_err(|_| PeerError::Unreachable("socket closed".into()))?;
+                let Message::Text(text) = first else {
+                    return Err(PeerError::Unreachable("expected sealed handshake".into()));
+                };
+                Some(
+                    transport::BinaryStreamClientCodec::open_handshake(
+                        text.as_str(),
+                        material,
+                        &aad,
+                        &request_nonce,
+                    )
+                    .map_err(|_| PeerError::Unreachable("handshake did not open".into()))?,
+                )
+            }
+            _ => None,
+        };
+        Ok((socket, codec))
     }
 
     async fn open_task_socket(&self, subscription: &str) -> Result<TaskFeed, PeerError> {
@@ -700,9 +1119,13 @@ impl PeerClient {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_ANSWER_BYTES))
             .max_frame_size(Some(MAX_ANSWER_BYTES));
-        let (socket, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), true)
-            .await
-            .map_err(upgrade_refused)?;
+        let (socket, _) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(request, Some(config), true),
+        )
+        .await
+        .map_err(|_| PeerError::Unreachable("socket connect timed out".into()))?
+        .map_err(upgrade_refused)?;
         let mut feed = TaskFeed {
             socket,
             codec: None,
@@ -813,6 +1236,17 @@ fn remote(value: Value) -> Result<RemoteTask, PeerError> {
         .ok_or_else(|| PeerError::Unreachable("not a task".into()))
 }
 
+/// Full task detail returned by `GET /api/tasks/{id}` on a linked peer.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteTaskDetail {
+    pub task: RemoteTask,
+    pub stdout_tail: Option<String>,
+    pub answer: Option<String>,
+    pub result: Option<crate::orchestration::kernel::types::WorkResult>,
+    pub report: Option<String>,
+    pub completion_note: Option<String>,
+}
+
 /// B's task view, as much of it as a mirror copies.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RemoteTask {
@@ -869,10 +1303,11 @@ pub(crate) enum FeedItem {
 
 const WS_PATH: &str = "/api/ws";
 const WS_AAD: &str = "GET /api/ws";
-/// Quiet this long, the feed pings; quiet as long again, it is over. A live
-/// gateway pings its sockets every 25 s and answers a ping at once, so only
-/// a half-open connection trips it.
+/// Quiet this long, the feed pings; quiet [`PONG_TIMEOUT`] longer, it is over.
+/// A live gateway pings its sockets every 25 s and answers a ping at once, so
+/// only a half-open connection trips it.
 const PING_AFTER: Duration = Duration::from_secs(25);
+const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -949,7 +1384,7 @@ impl TaskFeed {
     async fn next_frame(&mut self) -> Option<Value> {
         loop {
             let quiet_for = if self.pinged {
-                2 * PING_AFTER
+                PING_AFTER + PONG_TIMEOUT
             } else {
                 PING_AFTER
             };
@@ -983,10 +1418,13 @@ impl TaskFeed {
                 .map_err(|_| PeerError::Unreachable("seal".into()))?,
             None => plaintext.to_owned(),
         };
-        self.socket
-            .send(Message::Text(wire.into()))
-            .await
-            .map_err(|_| PeerError::Unreachable("socket closed".into()))?;
+        tokio::time::timeout(
+            WS_SEND_TIMEOUT,
+            self.socket.send(Message::Text(wire.into())),
+        )
+        .await
+        .map_err(|_| PeerError::Unreachable("socket send timed out".into()))?
+        .map_err(|_| PeerError::Unreachable("socket closed".into()))?;
         // Counted once sent: a send the caller cancelled leaves no gap in
         // the sequence B checks.
         if let Some(codec) = &mut self.codec {
@@ -1924,5 +2362,63 @@ mod tests {
             1
         );
         assert!(!state.peers.reachable(&checked, now_ms()));
+    }
+
+    #[tokio::test]
+    async fn half_open_blackholed_peer_socket_times_out_promptly_and_marks_peer_down() {
+        // Bind a TCP listener that accepts connections and holds them silently open,
+        // simulating a half-open/blackholed Tailscale path.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                sockets.push(stream);
+            }
+        });
+
+        let peer = Peer {
+            peer_id: "peer-blackhole".into(),
+            server_id: "srv-blackhole".into(),
+            name: "blackhole".into(),
+            url: format!("http://{addr}"),
+            token: "peer-token".into(),
+            device_id: "coding-1".into(),
+            transport_key: None,
+            transport_min_version: 1,
+            added_ms: 0,
+            last_seen_ms: Some(now_ms()),
+            capabilities: vec!["fleet".into()],
+            manifest: None,
+            unauthorized: false,
+        };
+
+        let started = std::time::Instant::now();
+        let client = PeerClient::for_peer_with_timeouts(
+            &peer,
+            Duration::from_millis(200),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let err = client
+            .ping()
+            .await
+            .expect_err("silent peer must time out instead of hanging");
+        assert!(
+            matches!(err, PeerError::NoAnswer(_) | PeerError::Unreachable(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded probe must time out promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            PROBE_CONNECT_TIMEOUT <= Duration::from_secs(5)
+                && PROBE_REQUEST_TIMEOUT <= Duration::from_secs(5)
+                && WS_SEND_TIMEOUT <= Duration::from_secs(10),
+            "production probe and WS send timeouts must stay strictly bounded"
+        );
+        hold.abort();
     }
 }

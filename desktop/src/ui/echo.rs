@@ -82,8 +82,11 @@ pub struct Echo {
 
 /// What a user row says, as the echo compares it: the words before any
 /// "Attached files" list or Gateway orchestration/task wrapper, trimmed.
-fn words(text: &str) -> &str {
-    let body = prompt_display_body(text).trim();
+fn words(text: &str) -> String {
+    let collapsed = muqun_gateway::agents::skill_mentions::collapse_skill_blocks_to_plain(
+        prompt_display_body(text).trim(),
+    );
+    let body = collapsed.trim();
     let body = body
         .split_once("\n\nYou were started for a Muqun task:")
         .map_or(body, |(head, _)| head.trim());
@@ -97,22 +100,25 @@ fn words(text: &str) -> &str {
         .split_once("\n\nAvailable agents in your pool:")
         .map_or(body, |(head, _)| head.trim());
     let body = body
+        .split_once("\n\nBot role — ")
+        .map_or(body, |(head, _)| head.trim());
+    let body = body
         .split_once("<handoff_context>")
         .map_or(body, |(head, _)| head.trim());
     if body.starts_with("Implement and verify the user goal carefully.") {
         if let Some((_, goal)) = body.rsplit_once("\nUser goal:\n") {
-            return goal.trim();
+            return goal.trim().to_owned();
         }
     }
     if body.starts_with("Coordinate this task") {
         if let Some((_, goal)) = body.rsplit_once("\n\nGoal:\n") {
-            return goal.trim();
+            return goal.trim().to_owned();
         }
     }
-    body
+    body.to_owned()
 }
 
-pub(super) fn user_words(item: &TimelineItem) -> Option<&str> {
+pub(super) fn user_words(item: &TimelineItem) -> Option<String> {
     match (&item.role, &item.part) {
         (TimelineRole::User, AgentPart::Text { text }) => Some(words(text)),
         _ => None,
@@ -128,10 +134,10 @@ impl Echo {
         delivery: Option<BusyDelivery>,
         rows: &[TimelineItem],
     ) -> Self {
-        let said = words(&text).to_string();
+        let said = words(&text);
         let known = rows
             .iter()
-            .filter(|r| user_words(r) == Some(said.as_str()))
+            .filter(|r| user_words(r).as_deref() == Some(said.as_str()))
             .flat_map(|r| [r.id.clone(), r.message_id.clone()])
             .collect();
         Self {
@@ -194,7 +200,7 @@ fn reconcile(
     let start = len.saturating_sub(200);
     let recent = &mut rows[start..];
     for row in recent {
-        let Some(said) = user_words(row).map(|s| s.to_string()) else {
+        let Some(said) = user_words(row) else {
             continue;
         };
         let exact = echoes.iter().position(|e| {
@@ -373,7 +379,7 @@ impl UiState {
                 (e.delivery == Some(mode) || e.delivery.is_none())
                     && e.inbox_id.is_none()
                     && e.state != EchoState::Failed
-                    && e.says(words(&item.text))
+                    && e.says(&words(&item.text))
                     && !e.known.contains(&item.id)
                     && (item.files.is_empty()
                         || e.files
@@ -569,7 +575,7 @@ pub fn view(cx: &Tcx, echo: &Echo) -> El {
         .collect();
     let raw_body = words(&echo.text);
     let (unref_paths, _, has_inline) = if cx.s.images.is_some() {
-        super::parts::message::split_unreferenced_images(raw_body, &paths, 0)
+        super::parts::message::split_unreferenced_images(&raw_body, &paths, 0)
     } else {
         (paths.clone(), 0, false)
     };
@@ -577,9 +583,9 @@ pub fn view(cx: &Tcx, echo: &Echo) -> El {
         wrap = wrap.child(g.justify_end().key("echo-imgs"));
     }
     let body = if has_inline {
-        raw_body.to_string()
+        raw_body
     } else {
-        super::parts::message::strip_image_placeholders(raw_body)
+        super::parts::message::strip_image_placeholders(&raw_body)
     };
     if !body.is_empty() {
         let bubble = col()

@@ -68,6 +68,9 @@ pub(crate) struct RegisterPushTokenBody {
     /// the same value it would have sent anyway.
     #[serde(default)]
     pub(crate) locale: Option<String>,
+    /// Whether this device wants reply summaries in completion notifications.
+    #[serde(default)]
+    pub(crate) rich_pushes: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -865,6 +868,7 @@ pub(crate) async fn register_push_token(
         platform,
         device_name: body.device_name.filter(|value| !value.trim().is_empty()),
         locale: Some(locale.as_str().to_owned()),
+        rich_pushes: body.rich_pushes,
         updated_unix_ms: now_unix_ms(),
     };
     // Re-authenticate real membership while keeping devices locked until the
@@ -1135,6 +1139,7 @@ mod tests {
             platform: "ios".into(),
             device_name: None,
             locale: None,
+            rich_pushes: None,
             updated_unix_ms: 1,
         }
     }
@@ -1155,6 +1160,7 @@ mod tests {
                 platform: "ios".into(),
                 device_name: None,
                 locale: Some("zh-TW".into()),
+                rich_pushes: None,
             })
         };
         let _ = register_push_token(State(state.clone()), bearer_headers("token-one"), body())

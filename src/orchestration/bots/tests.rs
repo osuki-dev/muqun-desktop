@@ -1494,3 +1494,955 @@ async fn session_notice_chain_rejects_cyclic_and_overdeep_local_delegations() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn renaming_bot_preserves_id_active_home_history_and_legacy_task_attribution() {
+    use crate::agents::domain::{AgentPart, AgentSessionId, TimelineItem, TimelineRole};
+    use crate::agents::ports::mirror::SessionMirrorPort;
+    use crate::test_support::FakeAgent;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let s = state();
+    let mut pi = FakeAgent::new("pi").with_sessions(&[("pi_home", 1), ("pi_legacy", 1)]);
+    pi.session_timelines.insert(
+        "pi_home".into(),
+        vec![
+            TimelineItem {
+                id: "u1".into(),
+                message_id: "m-001".into(),
+                role: TimelineRole::User,
+                part: AgentPart::Text {
+                    text: "Check migration safety".into(),
+                },
+                seq: 1,
+                updated_ms: 100,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            },
+            TimelineItem {
+                id: "a1".into(),
+                message_id: "m-002".into(),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: "Migrations are additive and safe.".into(),
+                },
+                seq: 2,
+                updated_ms: 101,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            },
+        ],
+    );
+    let pi_mgr = pi.manager();
+    s.agent_runtime.attach_for_test(pi_mgr.clone()).await;
+    s.agent_runtime.record_session_route("pi_home", "pi").await;
+
+    let (st, ada) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name":"Ada","role":"Reviews SQL.","spec":{"agent":"pi"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let bot_id = ada["id"].as_str().unwrap().to_owned();
+
+    // Bind `pi_home` as Ada's active resident session and insert a legacy
+    // `@Ada:` task row bound to `pi_legacy` (not in `bot_sessions`).
+    store::set_bot_home(&s.db, &bot_id, "pi", "pi_home", "", 1)
+        .await
+        .unwrap();
+    s.db.call(|db| {
+        db.execute(
+            "INSERT INTO tasks(id, kind, goal, cwd, binding, state, summary, exit_code,
+                created_by, created_ms, updated_ms, seq, origin, label)
+             VALUES('t_legacy', 'session', 'audit', NULL,
+                '{\"kind\":\"agent_session\",\"agent_id\":\"pi\",\"asid\":\"pi_legacy\"}',
+                'done', 'ok', NULL, '{\"kind\":\"device\",\"id\":\"owner\"}', 10, 10, 1,
+                'device', '@Ada: older audit')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Prime mirror snapshot so title sync & timeline checks work cleanly.
+    pi_mgr
+        .mirror()
+        .upsert_timeline_items(
+            &AgentSessionId("pi_home".into()),
+            pi_mgr
+                .sessions()
+                .get_snapshot(&AgentSessionId("pi_home".into()))
+                .await
+                .unwrap()
+                .timeline,
+        )
+        .await;
+
+    // Rename `Ada` -> `Aria`.
+    let (st, renamed) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{bot_id}"),
+        json!({"name":"Aria"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["id"], bot_id);
+    assert_eq!(renamed["name"], "Aria");
+    assert_eq!(renamed["active_asid"], "pi_home");
+    let backing: Vec<&str> = renamed["backing_asids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        backing.contains(&"pi_home") && backing.contains(&"pi_legacy"),
+        "renaming must keep both active home and legacy @OldName: task sessions: {backing:?}"
+    );
+
+    // `superseded_bot_sessions` still hides `pi_legacy` after rename.
+    let superseded = store::superseded_bot_sessions(&s.db).await.unwrap();
+    assert!(superseded.contains(&("pi".into(), "pi_legacy".into())));
+    assert!(!superseded.contains(&("pi".into(), "pi_home".into())));
+
+    // Active timeline remains completely intact.
+    let (st, snap) = call(
+        &s,
+        "token",
+        "GET",
+        "/api/agent-sessions/pi_home",
+        json!(null),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    let timeline = snap["data"]["timeline"].as_array().unwrap();
+    assert_eq!(timeline.len(), 2);
+    assert_eq!(timeline[0]["part"]["text"], "Check migration safety");
+    assert_eq!(
+        timeline[1]["part"]["text"],
+        "Migrations are additive and safe."
+    );
+}
+
+#[tokio::test]
+async fn switching_bot_agent_and_opening_stitches_snapshot_window_tool_groups_and_delivers_deferred_handoff(
+) {
+    use crate::agents::domain::{
+        AgentPart, AgentSessionId, TimelineItem, TimelineRole, ToolCall, ToolCallStatus, ToolTime,
+    };
+    use crate::agents::ports::mirror::SessionMirrorPort;
+    use crate::test_support::FakeAgent;
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    let s = state();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+
+    // `pi` has an existing conversation with a user message, a 3-call tool run
+    // (which folds into a ToolGroup under `grouped=true`), and an assistant reply,
+    // plus an earlier turn so we can exercise cross-agent pagination too.
+    let mut pi = FakeAgent::new("pi").with_sessions(&[("pi_primary", 1), ("pi_unrelated", 2)]);
+    pi.session_timelines.insert(
+        "pi_primary".into(),
+        vec![
+            TimelineItem {
+                id: "p-u0".into(),
+                message_id: "m-000".into(),
+                role: TimelineRole::User,
+                part: AgentPart::Text {
+                    text: "First question in pi".into(),
+                },
+                seq: 1,
+                updated_ms: 100,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            },
+            TimelineItem {
+                id: "p-a0".into(),
+                message_id: "m-001".into(),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: "First answer in pi".into(),
+                },
+                seq: 2,
+                updated_ms: 101,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            },
+            TimelineItem {
+                id: "p-u1".into(),
+                message_id: "m-002".into(),
+                role: TimelineRole::User,
+                part: AgentPart::Text {
+                    text: "Inspect Cargo.toml and main.rs".into(),
+                },
+                seq: 3,
+                updated_ms: 102,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            },
+            TimelineItem {
+                id: "p-t1".into(),
+                message_id: "m-003".into(),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Tool(ToolCall {
+                    id: "call-1".into(),
+                    name: "read_file".into(),
+                    title: None,
+                    input: json!({"path": "Cargo.toml"}),
+                    output: Some(json!("package = \"demo\"")),
+                    content: None,
+                    metadata: None,
+                    state: ToolCallStatus::Completed,
+                    status: ToolCallStatus::Completed,
+                    error: None,
+                    child_session_id: None,
+                    background: false,
+                    input_partial: None,
+                    truncated: false,
+                    time: ToolTime::default(),
+                }),
+                seq: 4,
+                updated_ms: 103,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            },
+            TimelineItem {
+                id: "p-t2".into(),
+                message_id: "m-003".into(),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Tool(ToolCall {
+                    id: "call-2".into(),
+                    name: "read_file".into(),
+                    title: None,
+                    input: json!({"path": "src/main.rs"}),
+                    output: Some(json!("fn main() {}")),
+                    content: None,
+                    metadata: None,
+                    state: ToolCallStatus::Completed,
+                    status: ToolCallStatus::Completed,
+                    error: None,
+                    child_session_id: None,
+                    background: false,
+                    input_partial: None,
+                    truncated: false,
+                    time: ToolTime::default(),
+                }),
+                seq: 5,
+                updated_ms: 104,
+                ordinal: 1,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            },
+            TimelineItem {
+                id: "p-a1".into(),
+                message_id: "m-004".into(),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: "Checked both Cargo.toml and src/main.rs.".into(),
+                },
+                seq: 6,
+                updated_ms: 105,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            },
+        ],
+    );
+    pi.session_timelines.insert(
+        "pi_unrelated".into(),
+        vec![TimelineItem {
+            id: "secret-tool".into(),
+            message_id: "m-sec".into(),
+            role: TimelineRole::Assistant,
+            part: AgentPart::Tool(ToolCall {
+                id: "call-sec".into(),
+                name: "read_file".into(),
+                title: None,
+                input: json!({"path": "secret.txt"}),
+                output: Some(json!("top-secret")),
+                content: None,
+                metadata: None,
+                state: ToolCallStatus::Completed,
+                status: ToolCallStatus::Completed,
+                error: None,
+                child_session_id: None,
+                background: false,
+                input_partial: None,
+                truncated: false,
+                time: ToolTime::default(),
+            }),
+            seq: 1,
+            updated_ms: 50,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }],
+    );
+    let pi_mgr = pi.manager();
+    s.agent_runtime.attach_for_test(pi_mgr.clone()).await;
+    s.agent_runtime
+        .record_session_route("pi_primary", "pi")
+        .await;
+
+    let codex = FakeAgent::new("codex").with_sessions(&[("codex_created", 1)]);
+    let codex_prompts = codex.prompts.clone();
+    let codex_mgr = codex.manager();
+    s.agent_runtime.attach_for_test(codex_mgr.clone()).await;
+
+    // 1. Create Named Bot `Ada` on `pi` and bind `pi_primary` as its active home.
+    let (st, ada) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name":"Ada","role":"Audits Rust crates.","spec":{"agent":"pi"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ada_id = ada["id"].as_str().unwrap().to_owned();
+    store::set_bot_home(&s.db, &ada_id, "pi", "pi_primary", &cwd, 1)
+        .await
+        .unwrap();
+
+    // 2. Switch `Ada`'s agent from `pi` -> `codex` and call `/open` (empty new codex session!).
+    let (st, edited) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{ada_id}"),
+        json!({"spec":{"agent":"codex"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{edited}");
+
+    let (st, opened) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/open"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{opened}");
+    let new_asid = opened["asid"].as_str().unwrap().to_owned();
+    assert_eq!(opened["agent_id"], "codex");
+    assert_ne!(new_asid, "pi_primary");
+
+    // Pending handoff context from `pi_primary` must be persisted on `/open`.
+    let pending = store::pending_handoff(&s.db, &new_asid)
+        .await
+        .unwrap()
+        .expect("pending handoff saved on /open");
+    assert_eq!(pending.from_agent_id, "pi");
+    assert_eq!(pending.from_asid, "pi_primary");
+    assert!(
+        pending.context.contains("Inspect Cargo.toml and main.rs"),
+        "expected pi conversation in pending handoff: {}",
+        pending.context
+    );
+
+    // 3. Full snapshot (`GET /api/agent-sessions/{new_asid}`) IMMEDIATELY returns
+    //    all 6 `pi_primary` items + the `"Agent switched"` system divider!
+    let (st, snap) = call(
+        &s,
+        "token",
+        "GET",
+        &format!("/api/agent-sessions/{new_asid}"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    let snap_items = snap["data"]["timeline"].as_array().unwrap();
+    assert_eq!(
+        snap_items.len(),
+        7,
+        "6 pi items + 1 divider: {snap_items:?}"
+    );
+    assert_eq!(snap_items[0]["part"]["text"], "First question in pi");
+    assert_eq!(snap_items[0]["seq"], 0);
+    assert_eq!(snap_items[6]["role"], "system");
+    assert_eq!(snap_items[6]["part"]["description"], "Agent switched");
+    assert_eq!(
+        snap_items[6]["part"]["text"],
+        "Switched **Ada** from **pi** to **codex**"
+    );
+
+    // 4. Grouped history window (`GET /api/agent-sessions/{new_asid}/timeline/window?grouped=true`)
+    //    IMMEDIATELY returns the 5 grouped `pi_primary` blocks (including collapsed ToolGroup!) + divider.
+    let (st, win) = call(
+        &s,
+        "token",
+        "GET",
+        &format!("/api/agent-sessions/{new_asid}/timeline/window?grouped=true&limit=100"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{win}");
+    let win_items = win["data"]["timeline"].as_array().unwrap();
+    assert_eq!(
+        win_items.len(),
+        6,
+        "4 text + 1 ToolGroup + 1 divider: {win_items:?}"
+    );
+    assert!(
+        win["data"]["history_cursor"].is_null(),
+        "all prior history fit in window so history_cursor must be null: {win}"
+    );
+    let tg = win_items
+        .iter()
+        .find(|item| item["part"]["type"] == "tool_group")
+        .expect("collapsed ToolGroup from pi_primary must appear");
+    assert_eq!(tg["part"]["calls"], 2);
+    let group_id = tg["part"]["group_id"].as_str().unwrap().to_owned();
+    assert!(
+        group_id.starts_with("grp_botprev~"),
+        "stitched ToolGroup id must be namespaced: {group_id}"
+    );
+
+    // 5. Expanding the stitched ToolGroup routes cleanly to `pi_primary` and returns matching `group_id`.
+    let (st, expanded) = call(
+        &s,
+        "token",
+        "GET",
+        &format!("/api/agent-sessions/{new_asid}/timeline/groups/{group_id}"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{expanded}");
+    assert_eq!(expanded["ok"], true);
+    assert_eq!(expanded["data"]["group_id"], group_id);
+    let inner_items = expanded["data"]["items"].as_array().unwrap();
+    assert_eq!(inner_items.len(), 2);
+    assert_eq!(inner_items[0]["part"]["name"], "read");
+    assert_eq!(inner_items[1]["part"]["name"], "read");
+
+    // `retained=true` window also stitches already-retained prior Bot history without waking agents.
+    let (st, retained_win) = call(
+        &s,
+        "token",
+        "GET",
+        &format!(
+            "/api/agent-sessions/{new_asid}/timeline/window?grouped=true&retained=true&limit=100"
+        ),
+        json!(null),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{retained_win}");
+    let retained_items = retained_win["data"]["timeline"].as_array().unwrap();
+    assert_eq!(
+        retained_items.len(),
+        6,
+        "retained grouped window should also stitch prior Bot history: {retained_items:?}"
+    );
+
+    // Forged `botprev~` group_id pointing to an unrelated session must be rejected (404).
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let forged_gid = format!(
+        "grp_botprev~{}~secret-tool",
+        URL_SAFE_NO_PAD.encode(b"pi_unrelated")
+    );
+    let (st, _) = call(
+        &s,
+        "token",
+        "GET",
+        &format!("/api/agent-sessions/{new_asid}/timeline/groups/{forged_gid}"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 6. Small `limit=3` window returns newest 2 prior blocks + divider and a `botprev:` cursor,
+    //    and paging retrieves the remaining older blocks with zero duplicates until exhausted!
+    let (st, small_win) = call(
+        &s,
+        "token",
+        "GET",
+        &format!("/api/agent-sessions/{new_asid}/timeline/window?grouped=true&limit=3"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{small_win}");
+    let small_items = small_win["data"]["timeline"].as_array().unwrap();
+    assert_eq!(small_items.len(), 3, "{small_items:?}");
+    let mut cursor = small_win["data"]["history_cursor"]
+        .as_str()
+        .expect("cursor expected when older prior blocks remain")
+        .to_owned();
+    assert!(cursor.starts_with("botprev:"), "{cursor}");
+    let active_seq = small_win["data"]["seq"].as_u64().unwrap();
+
+    // `if_seq` poll with the `botprev:` cursor returns `unchanged: true`.
+    let (st, unchanged_win) = call(
+        &s,
+        "token",
+        "GET",
+        &format!(
+            "/api/agent-sessions/{new_asid}/timeline/window?grouped=true&limit=3&cursor={cursor}&if_seq={active_seq}"
+        ),
+        json!(null),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{unchanged_win}");
+    assert_eq!(unchanged_win["data"]["unchanged"], true);
+
+    // Page backwards until exhausted.
+    let mut collected_ids: HashSet<String> = small_items
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_owned())
+        .collect();
+    loop {
+        let (st, page) = call(
+            &s,
+            "token",
+            "POST",
+            &format!("/api/agent-sessions/{new_asid}/timeline/page"),
+            json!({"cursor": cursor, "grouped": true}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{page}");
+        let items = page["data"]["items"].as_array().unwrap();
+        if items.is_empty() {
+            assert_eq!(page["data"]["exhausted"], true);
+            break;
+        }
+        for item in items {
+            assert!(
+                collected_ids.insert(item["id"].as_str().unwrap().to_owned()),
+                "duplicate item while paging stitched history"
+            );
+        }
+        cursor = page["data"]["history_cursor"]
+            .as_str()
+            .expect("cursor before final exhaustion")
+            .to_owned();
+    }
+    assert_eq!(
+        collected_ids.len(),
+        6,
+        "all 5 prior grouped blocks + 1 divider accounted for"
+    );
+
+    // 7. Sending a regular user chat message (`POST /api/agent-sessions/{new_asid}/prompt`)
+    //    delivers the deferred `<handoff_context>` + Bot role block on turn 1 while keeping
+    //    the user-visible bubble clean, and clears the pending handoff afterwards.
+    let (st, sent1) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("/api/agent-sessions/{new_asid}/prompt"),
+        json!({"text": "Now add unit tests for main.rs"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent1}");
+    let wire1 = codex_prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(wire1.starts_with("Now add unit tests for main.rs"));
+    assert!(
+        wire1.contains("<handoff_context>") && wire1.contains("Inspect Cargo.toml and main.rs"),
+        "turn 1 wire prompt must carry deferred handoff context: {wire1}"
+    );
+    assert!(
+        wire1.contains("Bot role — you are Ada. Audits Rust crates."),
+        "turn 1 wire prompt must carry Bot role block: {wire1}"
+    );
+    assert!(
+        store::pending_handoff(&s.db, &new_asid)
+            .await
+            .unwrap()
+            .is_none(),
+        "pending handoff must be cleared after successful turn 1"
+    );
+
+    // Even if the agent natively echoes the full wire prompt back into the mirror,
+    // reading the session strips `<handoff_context>` and `Bot role — ` cleanly!
+    codex_mgr
+        .mirror()
+        .upsert_timeline_items(
+            &AgentSessionId(new_asid.clone()),
+            vec![TimelineItem {
+                id: "codex-u1".into(),
+                message_id: "cm-001".into(),
+                role: TimelineRole::User,
+                part: AgentPart::Text { text: wire1 },
+                seq: 10,
+                updated_ms: 200,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+        )
+        .await;
+    let (st, after_echo) = call(
+        &s,
+        "token",
+        "GET",
+        &format!("/api/agent-sessions/{new_asid}/timeline/window?grouped=true&limit=100"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{after_echo}");
+    let last_item = after_echo["data"]["timeline"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(
+        last_item["part"]["text"], "Now add unit tests for main.rs",
+        "native echo must not leak <handoff_context> or Bot role block into user chat bubble"
+    );
+
+    // Turn 2 must NOT re-send `<handoff_context>` or `Bot role — `.
+    let (st, sent2) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("/api/agent-sessions/{new_asid}/prompt"),
+        json!({"text": "Run cargo test next"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent2}");
+    let wire2 = codex_prompts.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(wire2, "Run cargo test next");
+}
+
+#[tokio::test]
+async fn switching_bot_agent_back_readopts_prior_agent_home_and_carries_handoff_only_when_non_empty(
+) {
+    use crate::agents::domain::{AgentPart, AgentSessionId, TimelineItem, TimelineRole};
+    use crate::agents::ports::mirror::SessionMirrorPort;
+    use crate::test_support::FakeAgent;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let s = state();
+    let mut pi = FakeAgent::new("pi").with_sessions(&[("pi_home_1", 1), ("pi_overflow", 2)]);
+    pi.session_timelines.insert(
+        "pi_home_1".into(),
+        vec![TimelineItem {
+            id: "pi-u1".into(),
+            message_id: "pm-001".into(),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "Original pi conversation".into(),
+            },
+            seq: 1,
+            updated_ms: 100,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }],
+    );
+    let pi_prompts = pi.prompts.clone();
+    let pi_mgr = pi.manager();
+    s.agent_runtime.attach_for_test(pi_mgr.clone()).await;
+    s.agent_runtime
+        .record_session_route("pi_home_1", "pi")
+        .await;
+
+    let codex = FakeAgent::new("codex").with_sessions(&[("codex_home_1", 1)]);
+    let codex_mgr = codex.manager();
+    s.agent_runtime.attach_for_test(codex_mgr.clone()).await;
+
+    let (st, ada) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name":"Ada","role":"Helper.","spec":{"agent":"pi"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ada_id = ada["id"].as_str().unwrap().to_owned();
+    store::set_bot_home(&s.db, &ada_id, "pi", "pi_home_1", "", 1)
+        .await
+        .unwrap();
+    // Secondary overflow session on `pi` must NEVER overwrite primary `bot_agent_homes`.
+    store::record_bot_session(&s.db, &ada_id, "pi", "pi_overflow", "", 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        store::bot_agent_home(&s.db, &ada_id, "pi")
+            .await
+            .unwrap()
+            .unwrap()
+            .asid,
+        "pi_home_1"
+    );
+
+    // 1. Switch `pi` -> `codex` and open `codex` (leaving `codex` empty with 0 turns).
+    let (st, _) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{ada_id}"),
+        json!({"spec":{"agent":"codex"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, codex_open) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/open"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let codex_asid = codex_open["asid"].as_str().unwrap().to_owned();
+    assert_ne!(codex_asid, "pi_home_1");
+
+    // 2. Switch back to `pi` WITHOUT chatting in `codex` -> must re-adopt `pi_home_1`
+    //    (not create a 3rd session!) and must NOT enqueue a bogus handoff from empty `codex`.
+    let (st, _) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{ada_id}"),
+        json!({"spec":{"agent":"pi"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, pi_reopen_empty) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/open"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        pi_reopen_empty["asid"], "pi_home_1",
+        "switching pi -> codex -> pi must re-adopt pi_home_1"
+    );
+    assert!(
+        store::pending_handoff(&s.db, "pi_home_1")
+            .await
+            .unwrap()
+            .is_none(),
+        "empty intermediate codex session must not produce a pending handoff"
+    );
+
+    // 3. Switch back to `codex` -> must re-adopt `codex_asid`!
+    let (st, _) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{ada_id}"),
+        json!({"spec":{"agent":"codex"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, codex_reopen) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/open"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        codex_reopen["asid"], codex_asid,
+        "switching back to codex must re-adopt codex_asid"
+    );
+
+    // Now simulate real conversation turns in `codex_asid`!
+    codex_mgr
+        .mirror()
+        .upsert_timeline_items(
+            &AgentSessionId(codex_asid.clone()),
+            vec![
+                TimelineItem {
+                    id: "c-u1".into(),
+                    message_id: "cm-001".into(),
+                    role: TimelineRole::User,
+                    part: AgentPart::Text {
+                        text: "Refactor the parser in codex".into(),
+                    },
+                    seq: 1,
+                    updated_ms: 300,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                },
+                TimelineItem {
+                    id: "c-a1".into(),
+                    message_id: "cm-002".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Text {
+                        text: "Parser refactored cleanly in codex.".into(),
+                    },
+                    seq: 2,
+                    updated_ms: 301,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                },
+            ],
+        )
+        .await;
+
+    // 4. Switch `codex` -> `pi` again: must STILL re-adopt `pi_home_1` AND carry
+    //    `<handoff_context>` from `codex_asid` into `bot_pending_handoffs` for `pi_home_1`!
+    let (st, _) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{ada_id}"),
+        json!({"spec":{"agent":"pi"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, pi_reopen_after_codex) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/open"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pi_reopen_after_codex["asid"], "pi_home_1");
+
+    let pending_for_pi = store::pending_handoff(&s.db, "pi_home_1")
+        .await
+        .unwrap()
+        .expect("codex turns must populate pending handoff for re-adopted pi home");
+    assert_eq!(pending_for_pi.from_agent_id, "codex");
+    assert_eq!(pending_for_pi.from_asid, codex_asid);
+    assert!(pending_for_pi
+        .context
+        .contains("Parser refactored cleanly in codex."));
+
+    // Next direct prompt to `pi_home_1` delivers `codex`'s handoff context!
+    let (st, _) = call(
+        &s,
+        "token",
+        "POST",
+        "/api/agent-sessions/pi_home_1/prompt",
+        json!({"text": "Continue from codex work"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pi_wire = pi_prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        pi_wire.contains("Parser refactored cleanly in codex."),
+        "re-adopted pi session must receive codex handoff context on next turn: {pi_wire}"
+    );
+}
+
+#[tokio::test]
+async fn migration_step_two_backfills_bot_agent_homes_and_aliases_from_pre_upgrade_db() {
+    use crate::platform::store::sqlite::{Migration, SqliteStore};
+
+    let path =
+        crate::test_state_dir().join(format!("bots-upgrade-{}.sqlite3", uuid::Uuid::new_v4()));
+
+    // Step 1: Open DB at schema version 2 (steps 0 and 1 only), simulating an existing
+    // installation where a Bot already switched from `pi` -> `opencode` prior to upgrade.
+    let pre_upgrade = Migration {
+        namespace: store::MIGRATION.namespace,
+        steps: &store::MIGRATION.steps[..2],
+    };
+    let old_db = SqliteStore::open(&path, None, &[pre_upgrade]).unwrap();
+    old_db
+        .call(|db| {
+            db.execute(
+                "INSERT INTO bots(id, name, name_key, role, spec, fallback, rev, updated_ms, updated_by)
+                 VALUES('b_00000000000000000000000000000001', 'Ada', 'ada', 'Helper',
+                        '{\"agent\":\"opencode\"}', '[]', 2, 200, 'owner')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO bot_sessions(agent_id, asid, bot_id, bot_name, role_rev, updated_ms)
+                 VALUES('pi', 'pi_older_overflow', 'b_00000000000000000000000000000001', 'Ada', 1, 50),
+                       ('pi', 'pi_primary_before_switch', 'b_00000000000000000000000000000001', 'Ada', 1, 100),
+                       ('opencode', 'oc_active_after_switch', 'b_00000000000000000000000000000001', 'Ada', 2, 200)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO bot_homes(bot_id, agent_id, asid, cwd, role_rev, updated_ms)
+                 VALUES('b_00000000000000000000000000000001', 'opencode', 'oc_active_after_switch',
+                        '/tmp/work', 2, 200)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(old_db);
+
+    // Step 2: Re-open with full `store::MIGRATION` (runs step 2 backfill!).
+    let upgraded = SqliteStore::open(&path, None, &[store::MIGRATION]).unwrap();
+    let bot_id = "b_00000000000000000000000000000001";
+    let pi_home = store::bot_agent_home(&upgraded, bot_id, "pi")
+        .await
+        .unwrap()
+        .expect("pi home backfilled from bot_sessions");
+    assert_eq!(pi_home.asid, "pi_primary_before_switch");
+    assert_eq!(pi_home.updated_ms, 100);
+
+    let oc_home = store::bot_agent_home(&upgraded, bot_id, "opencode")
+        .await
+        .unwrap()
+        .expect("opencode home backfilled from bot_homes");
+    assert_eq!(oc_home.asid, "oc_active_after_switch");
+    assert_eq!(oc_home.cwd, "/tmp/work");
+
+    let priors = store::prior_bot_agent_homes(&upgraded, bot_id, "oc_active_after_switch")
+        .await
+        .unwrap();
+    assert_eq!(priors.len(), 1);
+    assert_eq!(priors[0].asid, "pi_primary_before_switch");
+
+    let (bot, home) = store::bot_for_home_asid(&upgraded, "oc_active_after_switch")
+        .await
+        .unwrap()
+        .expect("active home lookup succeeds");
+    assert_eq!(bot.id, bot_id);
+    assert_eq!(home.agent_id, "opencode");
+
+    let _ = std::fs::remove_file(&path);
+}

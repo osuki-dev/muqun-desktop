@@ -10,11 +10,13 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::time::Instant;
 
-use super::peer_client::{FeedItem, PeerClient, PeerError, RemoteTask, TaskFeed};
+use super::peer_client::{
+    FeedItem, PeerCallError, PeerClient, PeerError, RemoteTask, RemoteTaskDetail, TaskFeed,
+};
 use super::peers::Peer;
 use crate::tasks::domain::{
     now_ms, one_line, Requested, Task, TaskBinding, TaskChange, TaskFilter, TaskId, TaskKind,
-    TaskState,
+    TaskState, REPORTED_STATES,
 };
 use crate::tasks::service::{DelegateRequest, TaskError, TaskView, OPEN_STATES, SUMMARY_CHARS};
 use crate::AppState;
@@ -45,7 +47,7 @@ const IDLE_CHECK: Duration = if cfg!(test) {
 /// The first wait before a socket is opened again, doubling up to the last.
 /// A socket that lived less than [`IDLE_CHECK`] counts as a failed one.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
-const RETRY_MOST: Duration = Duration::from_secs(60);
+const RETRY_MOST: Duration = Duration::from_secs(15);
 /// How long a mirror whose create got no answer looks for its task over
 /// there before it fails as not confirmed.
 const ADOPT_WITHIN: Duration = Duration::from_secs(120);
@@ -140,14 +142,17 @@ pub(crate) async fn delegate_with_auto_approve(
         body["auto_approve"] = json!(enabled);
     }
     let created = match PeerClient::for_peer(&peer) {
-        Ok(client) => client.create_task(&body).await,
-        Err(_) => Err(PeerError::Unreachable("client".into())),
+        Ok(client) => client.create_task_detailed(&body).await,
+        Err(_) => Err(PeerError::Unreachable("client".into()).into()),
     };
     let remote = match created {
         Ok(remote) => Some(remote),
-        Err(PeerError::NoAnswer(_)) => None,
+        Err(PeerCallError {
+            error: PeerError::NoAnswer(_),
+            ..
+        }) => None,
         Err(error) => {
-            let error = refusal(state, &peer, error).await;
+            let error = refusal_detailed(state, &peer, error).await;
             state
                 .tasks
                 .record_failure(&mirror, failed(&error.to_string()))
@@ -203,9 +208,9 @@ pub(crate) async fn delegate_with_auto_approve(
         apply(state, &mirror, remote).await;
         // A frame sent before the binding above found no mirror: read once.
         if let Ok(client) = PeerClient::for_peer(&peer) {
-            if let Ok(now) = client.read_task(&remote.task_id).await {
+            if let Ok(detail) = client.read_task_full_detail(&remote.task_id).await {
                 if let Some(mirror) = state.tasks.task(&mirror.id).await? {
-                    apply(state, &mirror, &now).await;
+                    apply_detail(state, &mirror, &detail).await;
                 }
             }
         }
@@ -326,14 +331,17 @@ pub(crate) async fn run_command(
         body["ready"] = json!(ready);
     }
     let created = match PeerClient::for_peer(&peer) {
-        Ok(client) => client.create_command(&body).await,
-        Err(_) => Err(PeerError::Unreachable("client".into())),
+        Ok(client) => client.create_command_detailed(&body).await,
+        Err(_) => Err(PeerError::Unreachable("client".into()).into()),
     };
     let (remote, answer) = match created {
         Ok((remote, answer)) => (Some(remote), Some(answer)),
-        Err(PeerError::NoAnswer(_)) => (None, None),
+        Err(PeerCallError {
+            error: PeerError::NoAnswer(_),
+            ..
+        }) => (None, None),
         Err(error) => {
-            let error = refusal(state, &peer, error).await;
+            let error = refusal_detailed(state, &peer, error).await;
             state
                 .tasks
                 .record_failure(&mirror, failed(&error.to_string()))
@@ -416,25 +424,99 @@ pub(crate) async fn command_result(state: &AppState, task: &Task) -> Option<(Opt
     Some((there.exit_code, tail))
 }
 
-/// The reference a new mirror keeps: the kernel's own, which finds it again
-/// after a restart, else a new one.
+/// The reference a new mirror keeps: the caller's explicit idempotency/auto
+/// reference or the kernel's own effect reference, else a new random nonce.
 fn mirror_ref(asked: Option<&str>) -> String {
     asked
-        .filter(|asked| crate::orchestration::kernel::store::is_reserved_ref(asked))
+        .map(str::trim)
+        .filter(|asked| !asked.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
 }
 
-/// The reference a mirror sends with its create: its own, but for one of the
-/// kernel's (which another computer refuses, and which names this
-/// computer's run) a digest of it, the same every time.
+/// The reference a mirror sends with its create: its own when already a plain
+/// peer-safe token, or a deterministic hex SHA-256 digest for kernel-reserved
+/// references and prefixed MCP idempotency keys (`idem:...`, `auto:...`).
 fn sent_ref(kept: &str) -> String {
     use sha2::{Digest, Sha256};
-    if !crate::orchestration::kernel::store::is_reserved_ref(kept) {
+    let safe_plain = !crate::orchestration::kernel::store::is_reserved_ref(kept)
+        && !kept.is_empty()
+        && kept.len() <= 64
+        && kept
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if safe_plain {
         return kept.to_owned();
     }
     let digest = Sha256::digest(kept.as_bytes());
     digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reconcile an unconfirmed peer delegation mirror (`Dispatching` with empty
+/// `remote_task_id`) when the caller retries with the same `idempotency_key`:
+/// - if the task exists on the peer, bind `remote_task_id` immediately and
+///   return the updated [`TaskView`] so the retry deduplicates cleanly;
+/// - if the peer answers `own_tasks()` without a match after the initial 5s
+///   connect grace window, mark the orphaned mirror failed (`NOT_CONFIRMED`)
+///   and return `None` so the caller can re-dispatch instead of being stuck in
+///   `dispatching`.
+pub(crate) async fn reconcile_unconfirmed_on_retry(
+    state: &AppState,
+    id: &TaskId,
+) -> Option<TaskView> {
+    const RETRY_GRACE_MS: u64 = 5_000;
+    let mirror = state.tasks.task(id).await.ok().flatten()?;
+    let TaskBinding::Peer {
+        ref peer_id,
+        ref remote_task_id,
+        ..
+    } = mirror.binding
+    else {
+        return Some(state.tasks.present(&mirror).await);
+    };
+    if mirror.state != TaskState::Dispatching || !remote_task_id.is_empty() {
+        return Some(state.tasks.present(&mirror).await);
+    }
+    let Some(peer) = state.peers.get(peer_id).await else {
+        return Some(state.tasks.present(&mirror).await);
+    };
+    let Ok(client) = PeerClient::for_peer(&peer) else {
+        return Some(state.tasks.present(&mirror).await);
+    };
+    match client.own_tasks().await {
+        Ok(theirs) => {
+            if let Some(remote) = theirs.into_iter().find(|task| sent_for(&mirror, task)) {
+                let (agent, model) = reported_agent(&mirror);
+                let bound = with_agent(binding(&peer, remote.task_id.clone()), agent, model);
+                if let Ok(updated) = state
+                    .tasks
+                    .move_to(
+                        &mirror.id,
+                        TaskChange {
+                            binding: Some(bound),
+                            to: TaskState::Dispatching,
+                            source: SOURCE.into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    apply(state, &updated, &remote).await;
+                }
+                let refreshed = state.tasks.task(id).await.ok().flatten().unwrap_or(mirror);
+                return Some(state.tasks.present(&refreshed).await);
+            }
+            if now_ms().saturating_sub(mirror.created_ms) >= RETRY_GRACE_MS {
+                state
+                    .tasks
+                    .record_failure(&mirror, ended(&mirror, NOT_CONFIRMED))
+                    .await;
+                return None;
+            }
+            Some(state.tasks.present(&mirror).await)
+        }
+        Err(_) => Some(state.tasks.present(&mirror).await),
+    }
 }
 
 /// Whether `theirs` is the task `mirror`'s create opened over there.
@@ -487,8 +569,12 @@ fn reported_agent(task: &Task) -> (Option<String>, Option<String>) {
 /// What the peer's refusal means for the caller; a link the peer no longer
 /// knows is forgotten here, so the phone's reconciler links it afresh (§10.10).
 async fn refusal(state: &AppState, peer: &Peer, error: PeerError) -> TaskError {
+    refusal_detailed(state, peer, error.into()).await
+}
+
+async fn refusal_detailed(state: &AppState, peer: &Peer, error: PeerCallError) -> TaskError {
     let machine = peer.name.clone();
-    match error {
+    match error.error {
         PeerError::Unreachable(_) | PeerError::NoAnswer(_) => {
             TaskError::MachineUnreachable(machine)
         }
@@ -499,7 +585,11 @@ async fn refusal(state: &AppState, peer: &Peer, error: PeerError) -> TaskError {
         PeerError::Refused { code, .. } if code == "delegations_disabled" => {
             TaskError::DelegationsDisabled(machine)
         }
-        PeerError::Refused { code, .. } => TaskError::PeerRefused { machine, code },
+        PeerError::Refused { code, .. } => TaskError::PeerRefused {
+            machine,
+            code,
+            detail: error.detail,
+        },
     }
 }
 
@@ -537,8 +627,38 @@ pub(crate) fn mirror_change(mirror: &Task, remote: &RemoteTask) -> Option<TaskCh
 }
 
 /// Copy `remote` into `mirror`: its progress line, and its state when that
-/// says something new. Whether the mirror moved.
+/// says something new. When a delegation mirror settles into a reported state,
+/// also fetch and cache its full untruncated detail (`answer`, `WorkResult`,
+/// archived `report`) from the peer before transitioning so notices and
+/// subsequent offline reads retain the full result. Whether the mirror moved.
 pub(crate) async fn apply(state: &AppState, mirror: &Task, remote: &RemoteTask) -> bool {
+    if mirror.kind == TaskKind::Delegation
+        && REPORTED_STATES.contains(&remote.state)
+        && remote.reopen_count >= mirror.reopen_count
+    {
+        if let Some(detail) = fetch_peer_detail(state, mirror).await {
+            return apply_detail(state, mirror, &detail).await;
+        }
+    }
+    apply_inner(state, mirror, remote, None).await
+}
+
+/// Apply a pre-fetched [`RemoteTaskDetail`] onto `mirror`, caching its full
+/// `answer`, `WorkResult`, and archived `report` durably on this gateway.
+pub(crate) async fn apply_detail(
+    state: &AppState,
+    mirror: &Task,
+    detail: &RemoteTaskDetail,
+) -> bool {
+    apply_inner(state, mirror, &detail.task, Some(detail)).await
+}
+
+async fn apply_inner(
+    state: &AppState,
+    mirror: &Task,
+    remote: &RemoteTask,
+    detail: Option<&RemoteTaskDetail>,
+) -> bool {
     if remote.reopen_count < mirror.reopen_count {
         return false;
     }
@@ -555,6 +675,7 @@ pub(crate) async fn apply(state: &AppState, mirror: &Task, remote: &RemoteTask) 
                     to: TaskState::Working,
                     source: SOURCE.into(),
                     reopen: true,
+                    clear_round: true,
                     expected_seq: Some(mirror.seq),
                     reopen_count: Some(remote.reopen_count),
                     reopened_ms: remote.reopened_ms,
@@ -581,20 +702,100 @@ pub(crate) async fn apply(state: &AppState, mirror: &Task, remote: &RemoteTask) 
         let binding = with_agent(mirror.binding.clone(), reported.0, reported.1);
         state.tasks.mirror_rebound(&mirror.id, &binding).await;
     }
-    let Some(change) = mirror_change(mirror, remote) else {
+    if remote.state.is_terminal() {
+        state.tasks.take_queued_sends(&mirror.id);
+    }
+    let Some(mut change) = mirror_change(mirror, remote) else {
+        if let Some(detail) = detail {
+            if mirror.kind == TaskKind::Delegation
+                && REPORTED_STATES.contains(&mirror.state)
+                && !state.tasks.is_peer_result_hydrated(mirror).await
+            {
+                state.tasks.cache_peer_detail(mirror, detail).await;
+            }
+        }
         return reopened.is_some();
     };
-    moved(state, mirror, change).await
-}
-
-async fn moved(state: &AppState, mirror: &Task, change: TaskChange) -> bool {
+    if let Some(detail) = detail {
+        if mirror.kind == TaskKind::Delegation && REPORTED_STATES.contains(&change.to) {
+            if let Some(ref work_result) = detail.result {
+                let _ = state.tasks.set_result(&mirror.id, work_result).await;
+            }
+            if let Some(ref report) = detail.report {
+                let _ = state.tasks.save_report(&mirror.id, report).await;
+            }
+            let full_answer = detail
+                .answer
+                .as_deref()
+                .or(detail.completion_note.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if full_answer.is_some() {
+                change.note = full_answer;
+            }
+        }
+    }
     match state.tasks.move_to(&mirror.id, change).await {
-        Ok(_) => true,
+        Ok(updated) => {
+            if let Some(detail) = detail {
+                if updated.kind == TaskKind::Delegation && REPORTED_STATES.contains(&updated.state)
+                {
+                    state.tasks.cache_peer_detail(&updated, detail).await;
+                }
+            }
+            true
+        }
         Err(error) => {
             tracing::debug!(task = %mirror.id.0, %error, "mirror not moved");
             false
         }
     }
+}
+
+async fn fetch_peer_detail(state: &AppState, mirror: &Task) -> Option<RemoteTaskDetail> {
+    let TaskBinding::Peer {
+        peer_id,
+        remote_task_id,
+        ..
+    } = &mirror.binding
+    else {
+        return None;
+    };
+    if remote_task_id.is_empty() {
+        return None;
+    }
+    let peer = state
+        .peers
+        .get(peer_id)
+        .await
+        .filter(|peer| !peer.unauthorized)?;
+    let client = PeerClient::for_peer_probe(&peer).ok()?;
+    let detail = client.read_task_full_detail(remote_task_id).await.ok()?;
+    state.peers.mark_seen(peer_id).await;
+    Some(detail)
+}
+
+/// Ensure a settled peer delegation mirror has its full untruncated `answer`,
+/// `WorkResult`, and archived `report` cached locally. Returns `true` when the
+/// full result is already cached or was just fetched from the peer, and `false`
+/// when the peer could not be reached so only the 240-char preview is present.
+pub(crate) async fn hydrate_peer_result(state: &AppState, mirror: &Task) -> bool {
+    if mirror.kind != TaskKind::Delegation || !REPORTED_STATES.contains(&mirror.state) {
+        return true;
+    }
+    if state.tasks.is_peer_result_hydrated(mirror).await {
+        return true;
+    }
+    let Some(detail) = fetch_peer_detail(state, mirror).await else {
+        return false;
+    };
+    if detail.task.reopen_count > mirror.reopen_count {
+        apply_detail(state, mirror, &detail).await;
+        return true;
+    }
+    state.tasks.cache_peer_detail(mirror, &detail).await;
+    true
 }
 
 /// Follow `peer_id`'s task socket unless a follower already does.
@@ -630,8 +831,15 @@ async fn follow(state: AppState, peer_id: String) {
             return;
         };
         if !state.peers.reachable(&peer, now_ms()) {
-            tokio::time::sleep(retry).await;
-            retry = (retry * 2).min(RETRY_MOST);
+            let wake = state.peers.sockets.notifier(&peer_id);
+            tokio::select! {
+                _ = tokio::time::sleep(retry) => {
+                    retry = (retry * 2).min(RETRY_MOST);
+                }
+                _ = wake.notified() => {
+                    retry = RETRY_FIRST;
+                }
+            }
             continue;
         }
         let Ok(client) = PeerClient::for_peer(&peer) else {
@@ -663,8 +871,15 @@ async fn follow(state: AppState, peer_id: String) {
                 }
             }
         }
-        tokio::time::sleep(retry).await;
-        retry = (retry * 2).min(RETRY_MOST);
+        let wake = state.peers.sockets.notifier(&peer_id);
+        tokio::select! {
+            _ = tokio::time::sleep(retry) => {
+                retry = (retry * 2).min(RETRY_MOST);
+            }
+            _ = wake.notified() => {
+                retry = RETRY_FIRST;
+            }
+        }
     }
 }
 
@@ -764,8 +979,8 @@ async fn refresh(
     let read = if remote_id(mirror).is_empty() {
         adopt(state, client, peer, mirror).await
     } else {
-        match client.read_task(remote_id(mirror)).await {
-            Ok(remote) => Ok(apply(state, mirror, &remote).await),
+        match client.read_task_full_detail(remote_id(mirror)).await {
+            Ok(detail) => Ok(apply_detail(state, mirror, &detail).await),
             Err(PeerError::Refused { status: 404, .. }) => {
                 state
                     .tasks
@@ -830,7 +1045,20 @@ async fn adopt(
         agent,
         model,
     ));
-    Ok(moved(state, mirror, change).await)
+    match state.tasks.move_to(&mirror.id, change).await {
+        Ok(updated) => {
+            if updated.kind == TaskKind::Delegation && REPORTED_STATES.contains(&updated.state) {
+                if let Ok(detail) = client.read_task_full_detail(&remote.task_id).await {
+                    state.tasks.cache_peer_detail(&updated, &detail).await;
+                }
+            }
+            Ok(true)
+        }
+        Err(error) => {
+            tracing::debug!(task = %mirror.id.0, %error, "mirror not moved");
+            Ok(false)
+        }
+    }
 }
 
 /// The peer answered 401/403: it was unlinked there, or this computer's
@@ -935,7 +1163,15 @@ pub(crate) async fn converge(state: &AppState, mirror: &Task) -> bool {
         state.tasks.record_failure(mirror, why).await;
         return true;
     };
-    let Ok(client) = PeerClient::for_peer(&peer) else {
+    let peer = if state.peers.presence.is_down(peer_id) {
+        let Some(checked) = state.peers.checked(state, peer).await else {
+            return false;
+        };
+        checked
+    } else {
+        peer
+    };
+    let Ok(client) = PeerClient::for_peer_probe(&peer) else {
         return false;
     };
     let Some(moved) = refresh(state, &client, &peer, mirror).await else {
@@ -1030,28 +1266,241 @@ pub(crate) async fn forward_send(
                 .own_tasks()
                 .await
                 .map_err(|_| TaskError::MachineUnreachable(peer_name.clone()))?;
+            let missing_err = if matches!(mirror.state, TaskState::Queued | TaskState::Dispatching)
+            {
+                TaskError::BetweenAttempts
+            } else {
+                TaskError::NotFound
+            };
             theirs
                 .into_iter()
                 .find(|task| sent_for(mirror, task))
                 .map(|task| task.task_id)
-                .ok_or(TaskError::NotFound)?
+                .ok_or(missing_err)?
         }
         known => known.to_owned(),
     };
-    client
-        .send_task(&remote_id, message, delivery)
+    let remote = client
+        .send_task_detailed(&remote_id, message, delivery)
         .await
-        .map(|_| ())
-        .map_err(|e| match e {
-            PeerError::Unreachable(_) | PeerError::NoAnswer(_) => {
-                TaskError::MachineUnreachable(peer_name.clone())
+        .map_err(|e| map_peer_task_call_error(peer_name, e))?;
+    apply(state, mirror, &remote).await;
+    Ok(())
+}
+
+fn map_peer_task_error(peer_name: &str, error: PeerError) -> TaskError {
+    map_peer_task_call_error(peer_name, error.into())
+}
+
+fn map_peer_task_call_error(peer_name: &str, error: PeerCallError) -> TaskError {
+    match error.error {
+        PeerError::Unreachable(_) | PeerError::NoAnswer(_) => {
+            TaskError::MachineUnreachable(peer_name.to_owned())
+        }
+        PeerError::Unauthorized => TaskError::PeerUnauthorized(peer_name.to_owned()),
+        PeerError::Refused { code, .. } => TaskError::PeerRefused {
+            machine: peer_name.to_owned(),
+            code,
+            detail: error.detail,
+        },
+    }
+}
+
+/// Pull fresh `progress` / state from the peer when an open mirror has no
+/// in-memory progress line yet (for example right after a local restart or
+/// before the next WebSocket push).
+pub(crate) async fn refresh_progress_if_missing(state: &AppState, mirror: &Task) {
+    if mirror.state.is_terminal() {
+        return;
+    }
+    let TaskBinding::Peer {
+        peer_id,
+        remote_task_id,
+        ..
+    } = &mirror.binding
+    else {
+        return;
+    };
+    if remote_task_id.is_empty() {
+        return;
+    }
+    let Some(peer) = state
+        .peers
+        .get(peer_id)
+        .await
+        .filter(|peer| !peer.unauthorized)
+    else {
+        return;
+    };
+    let Ok(client) = PeerClient::for_peer(&peer) else {
+        return;
+    };
+    if let Ok((remote, stdout_tail)) = client.read_task_detail(remote_task_id).await {
+        state.peers.mark_seen(peer_id).await;
+        apply(state, mirror, &remote).await;
+        if remote.progress.is_none() {
+            if let Some(tail) = stdout_tail {
+                if let Some(last_line) = tail.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+                    state
+                        .tasks
+                        .note_progress(state, &mirror.id, last_line)
+                        .await;
+                }
             }
-            PeerError::Unauthorized => TaskError::PeerUnauthorized(peer_name.clone()),
-            PeerError::Refused { code, .. } => TaskError::PeerRefused {
-                machine: peer_name.clone(),
-                code,
-            },
-        })
+        }
+    }
+}
+
+/// Read recent timeline items for a delegated peer task, falling back to a
+/// live `GET /api/tasks/{id}` progress/output snapshot when the peer Gateway
+/// runs an older build without `GET /api/tasks/{id}/timeline` or runs a pane
+/// command with `stdout_tail`.
+pub(crate) async fn forward_read_timeline(
+    state: &AppState,
+    mirror: &Task,
+    cursor: Option<u64>,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, TaskError> {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let TaskBinding::Peer {
+        peer_id,
+        peer_name,
+        remote_task_id,
+        ..
+    } = &mirror.binding
+    else {
+        return Err(TaskError::NoTimeline);
+    };
+    let Some(peer) = state.peers.get(peer_id).await else {
+        return Err(TaskError::UnknownMachine {
+            wanted: peer_name.clone(),
+            known: state.peers.names(),
+        });
+    };
+    let client = PeerClient::for_peer(&peer)
+        .map_err(|_| TaskError::MachineUnreachable(peer_name.clone()))?;
+    let remote_id = match remote_task_id.as_str() {
+        "" => {
+            let theirs = client
+                .own_tasks()
+                .await
+                .map_err(|_| TaskError::MachineUnreachable(peer_name.clone()))?;
+            match theirs
+                .into_iter()
+                .find(|task| sent_for(mirror, task))
+                .map(|task| task.task_id)
+            {
+                Some(id) => id,
+                None if matches!(mirror.state, TaskState::Queued | TaskState::Dispatching) => {
+                    return Ok(json!({
+                        "task_id": mirror.id.0,
+                        "machine": peer_name,
+                        "items": [],
+                        "cursor": cursor.unwrap_or(0),
+                    }));
+                }
+                None => return Err(TaskError::NotFound),
+            }
+        }
+        known => known.to_owned(),
+    };
+
+    match client.read_task_timeline(&remote_id, cursor, limit).await {
+        Ok(mut page) => {
+            state.peers.mark_seen(peer_id).await;
+            page["task_id"] = json!(mirror.id.0);
+            page["remote_task_id"] = json!(remote_id);
+            page["machine"] = json!(peer_name);
+            Ok(page)
+        }
+        Err(PeerError::Refused { status: 404, .. }) => {
+            let detail = client
+                .read_task_full_detail(&remote_id)
+                .await
+                .map_err(|e| map_peer_task_error(peer_name, e))?;
+            state.peers.mark_seen(peer_id).await;
+            apply_detail(state, mirror, &detail).await;
+            let snapshot_text = detail
+                .stdout_tail
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(detail.answer.as_deref())
+                .or(detail.completion_note.as_deref())
+                .or(detail.task.progress.as_deref())
+                .or(detail.task.summary.as_deref())
+                .unwrap_or("");
+            let digest =
+                Sha256::digest(format!("{:?}\n{snapshot_text}", detail.task.state).as_bytes());
+            let rev = (u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+                & ((1_u64 << 53) - 1))
+                | 1;
+            let items = if snapshot_text.is_empty() || cursor == Some(rev) {
+                Vec::new()
+            } else {
+                vec![json!({
+                    "seq": rev,
+                    "role": "assistant",
+                    "kind": if detail.stdout_tail.is_some() {
+                        "command_output"
+                    } else if detail.answer.is_some() || detail.completion_note.is_some() {
+                        "text"
+                    } else {
+                        "progress"
+                    },
+                    "text": snapshot_text,
+                })]
+            };
+            let mut out = json!({
+                "task_id": mirror.id.0,
+                "remote_task_id": remote_id,
+                "machine": peer_name,
+                "state": detail.task.state,
+                "items": items,
+                "cursor": rev,
+                "peer_timeline_fallback": true,
+            });
+            if let Some(progress) = detail.task.progress {
+                out["progress"] = json!(progress);
+            }
+            if let Some(tail) = detail.stdout_tail {
+                out["stdout_tail"] = json!(tail);
+            }
+            Ok(out)
+        }
+        Err(PeerError::Refused { ref code, .. }) if code == "no_timeline" => {
+            if let Ok((remote, Some(tail))) = client.read_task_detail(&remote_id).await {
+                state.peers.mark_seen(peer_id).await;
+                apply(state, mirror, &remote).await;
+                let digest = Sha256::digest(tail.as_bytes());
+                let rev = (u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+                    & ((1_u64 << 53) - 1))
+                    | 1;
+                let items = if tail.trim().is_empty() || cursor == Some(rev) {
+                    Vec::new()
+                } else {
+                    vec![json!({
+                        "seq": rev,
+                        "role": "assistant",
+                        "kind": "command_output",
+                        "text": tail,
+                    })]
+                };
+                return Ok(json!({
+                    "task_id": mirror.id.0,
+                    "remote_task_id": remote_id,
+                    "machine": peer_name,
+                    "state": remote.state,
+                    "items": items,
+                    "stdout_tail": tail,
+                    "cursor": rev,
+                }));
+            }
+            Err(TaskError::NoTimeline)
+        }
+        Err(other) => Err(map_peer_task_error(peer_name, other)),
+    }
 }
 
 /// `peer_id` was unlinked here: its open mirrors fail (reason `peer_unlinked`).
@@ -1087,6 +1536,42 @@ pub(crate) fn reason(task: &Task, reachable: Option<bool>) -> Option<&'static st
             .map(|(_, reason)| *reason);
     }
     (!task.state.is_terminal() && reachable == Some(false)).then_some("peer_unreachable")
+}
+
+/// Diagnostic fields for peer-mirrored tasks so Leads can distinguish an
+/// actively heartbeating remote `working` task from one whose peer went silent.
+pub(crate) fn peer_reachability_note(
+    peer_name: &str,
+    peer_reachable: Option<bool>,
+    peer_last_seen_ms: Option<u64>,
+    now: u64,
+) -> (Option<&'static str>, Option<u64>, Option<String>) {
+    match peer_reachable {
+        Some(true) => (Some("reachable"), None, None),
+        Some(false) => {
+            let offline_ms = peer_last_seen_ms.map(|seen| now.saturating_sub(seen));
+            let reason = match offline_ms {
+                Some(ms) => {
+                    let secs = ms / 1000;
+                    if secs >= 120 {
+                        format!(
+                            "Peer {peer_name} is unreachable (last heartbeat {}m ago); remote task state may be stale.",
+                            secs / 60
+                        )
+                    } else {
+                        format!(
+                            "Peer {peer_name} is unreachable (last heartbeat {secs}s ago); remote task state may be stale."
+                        )
+                    }
+                }
+                None => format!(
+                    "Peer {peer_name} is unreachable (no heartbeat recorded yet); remote task state may be stale."
+                ),
+            };
+            (Some("unreachable"), offline_ms, Some(reason))
+        }
+        None => (None, None, None),
+    }
 }
 
 fn failed(why: &str) -> TaskChange {
@@ -1700,13 +2185,24 @@ mod tests {
             .await
             .is_none());
 
-        // It ends there: the wait here answers its exit code and tail.
+        // Unnamed remote commands must not register an unsolicited wake-up notice.
+        assert!(
+            coding.tasks.notice_of(&mirror_id).await.is_none(),
+            "unnamed remote exec.run should not register an async task notice"
+        );
+
+        // It ends there with output exceeding TaskView's 240-char one-line summary cap:
+        // the wait here answers its exit code and full un-truncated tail.
+        let full_output = format!(
+            "Documents\n{}Notes.txt\n",
+            "ffmpeg-progress-line-0123456789\n".repeat(12)
+        );
         mini.tasks
             .move_to(
                 &remote_id,
                 TaskChange {
                     to: TaskState::Done,
-                    summary: Some("exit 0\nDocuments\nNotes.txt\n".into()),
+                    summary: Some(format!("exit 0\n{full_output}")),
                     exit_code: Some(0),
                     source: "test".into(),
                     ..Default::default()
@@ -1722,10 +2218,7 @@ mod tests {
             .unwrap();
         assert_eq!(waited.task.state, TaskState::Done);
         assert_eq!(waited.task.exit_code, Some(0));
-        assert_eq!(
-            waited.stdout_tail.as_deref(),
-            Some("Documents\nNotes.txt\n")
-        );
+        assert_eq!(waited.stdout_tail.as_deref(), Some(full_output.as_str()));
         // A caller may wait only after the result frame has already arrived.
         // Finished mirrors must still return the command output on reread.
         let reread = coding
@@ -2160,6 +2653,476 @@ mod tests {
         );
     }
 
+    /// A peer mirror filed under a Shepherd orchestration run has no local
+    /// `task_attempts` session row, yet `tasks.send` must still steer its
+    /// remote session (never fail with `BetweenAttempts`) and `tasks.read`
+    /// (`Timeline` and `Summary`) must surface intermediate remote progress
+    /// and timeline items.
+    #[tokio::test]
+    async fn run_filed_peer_mirror_accepts_send_and_reads_remote_timeline() {
+        use crate::agents::domain::TimelineItem;
+        use crate::tasks::service::ReadWhat;
+        use serde_json::json;
+
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        let item: TimelineItem = serde_json::from_value(json!({
+            "id": "item-1",
+            "seq": 1,
+            "message_id": "m-1",
+            "role": "assistant",
+            "part": {
+                "type": "text",
+                "text": "Building Android APK on mini",
+            },
+            "updated_ms": 10,
+        }))
+        .unwrap();
+        let mini_agent = FakeAgent::new("claude")
+            .with_sessions(&[("ses_mini_run", 1)])
+            .with_timeline(vec![item]);
+        let mini_prompts = mini_agent.prompts.clone();
+        let mini_deliveries = mini_agent.deliveries.clone();
+        mini.agent_runtime
+            .attach_for_test(mini_agent.manager())
+            .await;
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+
+        let receiver = mini.clone();
+        let router = peer_router(mini.clone()).layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let receiver = receiver.clone();
+                async move {
+                    use axum::response::IntoResponse as _;
+                    if request.method() != axum::http::Method::POST
+                        || request.uri().path() != "/api/tasks"
+                    {
+                        return next.run(request).await;
+                    }
+                    let caller = match crate::platform::http::require_device_or_peer(
+                        &receiver,
+                        request.headers(),
+                    ) {
+                        Ok(caller) => caller,
+                        Err(error) => return error.into_response(),
+                    };
+                    let body = axum::body::to_bytes(request.into_body(), 32768)
+                        .await
+                        .unwrap();
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    let mut task = mirror(TaskState::Working, None);
+                    task.origin = TaskOrigin::Peer;
+                    task.created_by = TaskPrincipal {
+                        kind: PrincipalKind::Gateway,
+                        id: caller.device_id,
+                    };
+                    task.binding = TaskBinding::AgentSession {
+                        agent_id: "claude".into(),
+                        asid: "ses_mini_run".into(),
+                    };
+                    task.goal = body["goal"].as_str().unwrap().to_owned();
+                    task.client_ref = body["client_ref"].as_str().map(str::to_owned);
+                    let task = receiver.tasks.record(&task).await.unwrap();
+                    receiver
+                        .tasks
+                        .note_progress(&receiver, &task.id, "Bash `./gradlew assembleDebug`")
+                        .await;
+                    axum::Json(receiver.tasks.present(&task).await).into_response()
+                }
+            },
+        ));
+        let url = serve(router).await;
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &url, Some(now_ms())))
+            .await;
+
+        let view = delegate_as(&coding, "mini", "bring up osuki-merchant on emulator")
+            .await
+            .unwrap();
+        let (mirror_id, _remote_id) = ids(&view);
+        coding
+            .tasks
+            .assign_run(&mirror_id, "o_test_shepherd_run")
+            .await
+            .unwrap();
+        let by = owner(&coding, &mirror_id).await;
+
+        // 1. Summary read pulls live progress from mini even before a new WS frame.
+        let summary = coding
+            .tasks
+            .read(&coding, &by, &mirror_id, ReadWhat::Summary, None)
+            .await
+            .unwrap();
+        assert_eq!(summary["progress"], "Bash `./gradlew assembleDebug`");
+
+        // 2. Timeline read forwards to mini's `/api/tasks/{id}/timeline` instead of `NoTimeline`.
+        let timeline = coding
+            .tasks
+            .read(&coding, &by, &mirror_id, ReadWhat::Timeline, None)
+            .await
+            .unwrap();
+        assert_eq!(timeline["task_id"], mirror_id.0);
+        assert_eq!(timeline["machine"], "mini");
+        let items = timeline["items"].as_array().expect("timeline items");
+        assert_eq!(items.len(), 1);
+        assert!(items[0]
+            .to_string()
+            .contains("Building Android APK on mini"));
+
+        // 3. `tasks.send` on a run-filed peer mirror steers mini instead of returning `BetweenAttempts`.
+        let (sent_view, delivery_state) = coding
+            .tasks
+            .send_to_task_with_delivery(
+                &coding,
+                &by,
+                false,
+                &mirror_id,
+                "focus on Android only; skip iOS",
+                Some("steer"),
+            )
+            .await
+            .expect("peer mirror send inside a Shepherd run must succeed");
+        assert_eq!(delivery_state, "steered_active_turn");
+        assert_eq!(sent_view.state, TaskState::Working);
+        assert!(
+            mini_prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|msg| msg.contains("focus on Android only; skip iOS")),
+            "mini session must receive the forwarded steer prompt"
+        );
+        assert_eq!(
+            mini_deliveries.lock().unwrap().as_slice(),
+            &[Some("steer".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_delegation_preserves_idempotency_key_and_recovers_unconfirmed_dispatching_mirror(
+    ) {
+        use crate::mcp::tokens::{AssistantSession, TokenBinding};
+        use crate::mcp::tools::{DelegateArgs, MuqunMcp};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+        let mut claude = FakeAgent::new("claude")
+            .with_sessions(&[("ses_mini_idem_1", 1), ("ses_mini_idem_2", 2)]);
+        claude.scoped = Some(Default::default());
+        mini.agent_runtime.attach_for_test(claude.manager()).await;
+        let url = serve(peer_router(mini.clone())).await;
+
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &url, Some(now_ms())))
+            .await;
+
+        let session = AssistantSession {
+            token_id: "tok-%1".into(),
+            binding: TokenBinding::Pane {
+                session_id: "default".into(),
+                pane_id: "%1".into(),
+            },
+            label: "test".into(),
+            expires_ms: None,
+        };
+        let mcp = MuqunMcp::new(coding.clone(), session);
+        let args = || DelegateArgs {
+            goal: "Audit tablet navigation".into(),
+            machine: Some("mini".into()),
+            agent_id: Some("claude".into()),
+            idempotency_key: Some("t7-audit-tablet".into()),
+            ..Default::default()
+        };
+
+        let first_raw =
+            serde_json::to_value(mcp.tasks_delegate(Parameters(args())).await.unwrap()).unwrap();
+        let first: Value =
+            serde_json::from_str(first_raw["content"][0]["text"].as_str().unwrap()).unwrap();
+        let first_id = first["task_id"].as_str().unwrap().to_owned();
+        assert!(first.get("deduplicated").is_none(), "{first}");
+
+        // Retrying with the same idempotency_key returns the existing remote mirror.
+        let retry_raw =
+            serde_json::to_value(mcp.tasks_delegate(Parameters(args())).await.unwrap()).unwrap();
+        let retry: Value =
+            serde_json::from_str(retry_raw["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(retry["task_id"].as_str(), Some(first_id.as_str()));
+        assert_eq!(retry["deduplicated"], json!(true));
+
+        // Simulate an earlier timed-out create that never reached `mini` (`remote_task_id` empty,
+        // created 10s ago): retrying marks the orphaned ghost failed and dispatches once.
+        let ghost_id = coding
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_ghost_unconfirmed".into()),
+                kind: TaskKind::Delegation,
+                goal: "Ghost attempt".into(),
+                cwd: None,
+                binding: TaskBinding::Peer {
+                    peer_id: "srv-mini".into(),
+                    peer_server_id: "srv-mini".into(),
+                    remote_task_id: String::new(),
+                    peer_name: "mini".into(),
+                    agent_id: Some("claude".into()),
+                    model: None,
+                },
+                state: TaskState::Dispatching,
+                summary: None,
+                exit_code: None,
+                created_by: owner(&coding, &TaskId(first_id)).await,
+                created_ms: now_ms().saturating_sub(10_000),
+                updated_ms: now_ms().saturating_sub(10_000),
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: Some("idem:t7-ghost-key".into()),
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+
+        let recovered_raw = serde_json::to_value(
+            mcp.tasks_delegate(Parameters(DelegateArgs {
+                goal: "Recovered tablet audit".into(),
+                machine: Some("mini".into()),
+                agent_id: Some("claude".into()),
+                idempotency_key: Some("t7-ghost-key".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let recovered: Value =
+            serde_json::from_str(recovered_raw["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_ne!(recovered["task_id"].as_str(), Some(ghost_id.0.as_str()));
+        assert_eq!(
+            coding.tasks.get_for_test(&ghost_id).await.state,
+            TaskState::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_peer_recovers_via_on_demand_probe_and_tasks_read_exposes_peer_heartbeat() {
+        use crate::mcp::tokens::{AssistantSession, TokenBinding};
+        use crate::mcp::tools::{MuqunMcp, ReadArgs, What};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        // 1. Start with a genuinely unreachable peer address (closed ephemeral port) and a
+        //    10-minute-old `last_seen_ms` heartbeat.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}");
+        let ten_min_ago = now_ms().saturating_sub(10 * 60 * 1000);
+
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &dead_url, Some(ten_min_ago)))
+            .await;
+        coding.peers.presence.down("srv-mini");
+
+        let owner_session = AssistantSession {
+            token_id: "tok-%1".into(),
+            binding: TokenBinding::Pane {
+                session_id: "default".into(),
+                pane_id: "%1".into(),
+            },
+            label: "test".into(),
+            expires_ms: None,
+        };
+        let mirror_id = coding
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_peer_stale_heartbeat".into()),
+                kind: TaskKind::Delegation,
+                goal: "3-hour remote build on mini".into(),
+                cwd: None,
+                binding: TaskBinding::Peer {
+                    peer_id: "srv-mini".into(),
+                    peer_server_id: "srv-mini".into(),
+                    remote_task_id: "t_remote_1".into(),
+                    peer_name: "mini".into(),
+                    agent_id: Some("claude".into()),
+                    model: None,
+                },
+                state: TaskState::Working,
+                summary: None,
+                exit_code: None,
+                created_by: owner_session.principal(),
+                created_ms: ten_min_ago,
+                updated_ms: ten_min_ago,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Mcp,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: Vec::new(),
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+
+        let mcp = MuqunMcp::new(coding.clone(), owner_session);
+        // `tasks.read(what: "status")` exposes `peer_last_seen_ms`, `peer_offline_ms`,
+        // `peer_status: "unreachable"`, and a clear `waiting_reason`.
+        let status_raw = serde_json::to_value(
+            mcp.tasks_read(Parameters(ReadArgs {
+                task_id: Some(mirror_id.0.clone()),
+                what: What::Status,
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let status_body = &status_raw["structuredContent"];
+        assert_eq!(status_body["peer_reachable"], json!(false), "{status_body}");
+        assert_eq!(
+            status_body["peer_last_seen_ms"],
+            json!(ten_min_ago),
+            "{status_body}"
+        );
+        assert_eq!(
+            status_body["peer_status"],
+            json!("unreachable"),
+            "{status_body}"
+        );
+        assert!(
+            status_body["peer_offline_ms"].as_u64().unwrap_or(0) >= 600_000,
+            "{status_body}"
+        );
+        assert!(
+            status_body["waiting_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mini is unreachable"),
+            "{status_body}"
+        );
+
+        // `tasks.read(what: "summary")` also carries `peer_last_seen_ms`, `peer_offline_ms`,
+        // `peer_status`, and `waiting_reason`.
+        let summary_raw = serde_json::to_value(
+            mcp.tasks_read(Parameters(ReadArgs {
+                task_id: Some(mirror_id.0.clone()),
+                what: What::Summary,
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let summary_body: Value =
+            serde_json::from_str(summary_raw["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            summary_body["peer_reachable"],
+            json!(false),
+            "{summary_body}"
+        );
+        assert_eq!(
+            summary_body["peer_last_seen_ms"],
+            json!(ten_min_ago),
+            "{summary_body}"
+        );
+        assert_eq!(
+            summary_body["peer_status"],
+            json!("unreachable"),
+            "{summary_body}"
+        );
+        assert!(
+            summary_body["peer_offline_ms"].as_u64().unwrap_or(0) >= 600_000,
+            "{summary_body}"
+        );
+        assert!(
+            summary_body["waiting_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mini is unreachable"),
+            "{summary_body}"
+        );
+
+        // 2. Now `mini` comes back online at a reachable address while `coding` STILL has
+        //    `presence.down("srv-mini")` and stale `last_seen_ms`: on-demand `exec.run`
+        //    and `fleet.describe` probe immediately and succeed on the very first call!
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+        let live_url = serve(peer_router(mini.clone())).await;
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &live_url, Some(ten_min_ago)))
+            .await;
+        coding.peers.presence.down("srv-mini");
+        assert!(coding.peers.presence.is_down("srv-mini"));
+
+        // `fleet.describe("mini")` recovers the offline peer on the first call.
+        let described = coding
+            .fleet
+            .describe(&coding, Some("mini"))
+            .await
+            .expect("on-demand probe must recover reachable peer before failing");
+        assert_eq!(described["label"], json!("mini"));
+        assert!(!coding.peers.presence.is_down("srv-mini"));
+
+        // Mark `mini` down again and verify `exec.run(machine: "mini")` also wakes it on demand.
+        coding.peers.presence.down("srv-mini");
+        let ran = run_as(&coding, "mini", "echo recovered", 5)
+            .await
+            .expect("exec.run must trigger on-demand probe and succeed");
+        assert_eq!(ran["machine"], json!("mini"));
+        assert!(!coding.peers.presence.is_down("srv-mini"));
+
+        // Verify `refresh_later` (used by `fleet.list`) does not stay stuck offline forever
+        // when `presence.down` is set without a recent probe timestamp.
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &live_url, Some(ten_min_ago)))
+            .await;
+        coding.peers.presence.down("srv-mini");
+        let stored_mini = coding.peers.get("srv-mini").await.unwrap();
+        // Reset `pinged_at` by using a fresh PeerService or calling `refresh_later` after unlink/re-store.
+        let fresh_coding = named(output_state(&herdr), "srv-coding-2", "coding-2");
+        fresh_coding.peers.store_for_test(stored_mini.clone()).await;
+        fresh_coding.peers.presence.down("srv-mini");
+        assert_eq!(
+            fresh_coding.peers.reachability(&stored_mini, now_ms()),
+            Some(false)
+        );
+        fresh_coding.peers.refresh_later(&fresh_coding, stored_mini);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fresh_coding.peers.presence.is_down("srv-mini") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "refresh_later must re-probe a peer marked down instead of leaving it stuck offline"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     fn ids(view: &Value) -> (TaskId, TaskId) {
         (
             TaskId(view["task_id"].as_str().unwrap().into()),
@@ -2169,5 +3132,481 @@ mod tests {
 
     async fn owner(state: &AppState, id: &TaskId) -> TaskPrincipal {
         state.tasks.get_for_test(id).await.created_by
+    }
+
+    /// `tasks.send` resumes a completed (`done`) peer task on `mini` even when
+    /// `pending_queued_messages == 1` lingered at completion, delivers the
+    /// follow-up prompt to the warm session on `mini`, and propagates specific
+    /// peer refusal messages when `mini` returns `400 invalid_request`.
+    #[tokio::test]
+    async fn tasks_send_resumes_done_peer_task_with_pending_queued_and_propagates_peer_refusal_reason(
+    ) {
+        use crate::mcp::tokens::{AssistantSession, TokenBinding};
+        use crate::mcp::tools::{MuqunMcp, SendArgs};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+        let mut agent = FakeAgent::new("claude").with_sessions(&[("mini-ios-warm", 1)]);
+        agent.scoped = Some(std::sync::Arc::default());
+        let prompts = agent.prompts.clone();
+        mini.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let url = serve(peer_router(mini.clone())).await;
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &url, Some(now_ms())))
+            .await;
+
+        // Delegate to `mini`.
+        let owner_session = AssistantSession {
+            token_id: "tok-send-peer".into(),
+            binding: TokenBinding::Runtime {
+                agent_id: "claude".into(),
+            },
+            label: "claude".into(),
+            expires_ms: None,
+        };
+        let mcp = MuqunMcp::new(coding.clone(), owner_session.clone());
+        let delegated = delegate_as(&coding, "mini", "Build iOS release archive")
+            .await
+            .expect("peer delegation succeeds");
+        let _ = &scratch;
+        let (local_id, remote_id) = ids(&delegated);
+        let mirror_owner = owner(&coding, &local_id).await;
+
+        // Simulate a stale queued send count on the mirror when the remote task completes.
+        coding.tasks.note_queued_send(&local_id);
+        assert_eq!(coding.tasks.pending_queued_sends(&local_id), 1);
+
+        // Complete the task on `mini`.
+        mini.tasks
+            .complete_with(&remote_id, "Archive v1 succeeded", Outcome::Done, None)
+            .await
+            .unwrap();
+        // Wait for mirror convergence to `done`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = coding.tasks.get_for_test(&local_id).await;
+            if current.state == TaskState::Done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "mirror did not converge to done: {:?}",
+                current.state
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Completing a mirror clears stale queued_sends; also test when a stale
+        // queued count is present right as `tasks.send` resumes a `done` task.
+        assert_eq!(coding.tasks.pending_queued_sends(&local_id), 0);
+        coding.tasks.note_queued_send(&local_id);
+        assert_eq!(coding.tasks.pending_queued_sends(&local_id), 1);
+
+        // Send a follow-up via `tasks.send` to the `done` peer task.
+        let (view, delivery_state) = coding
+            .tasks
+            .send_to_task_with_options(
+                &coding,
+                &mirror_owner,
+                false,
+                &local_id,
+                "Now upload the archive to TestFlight",
+                None,
+                true,
+            )
+            .await
+            .expect("tasks.send must resume a done peer task instead of returning invalid_request");
+        assert_eq!(delivery_state, "started_new_turn");
+        assert_eq!(view.state, TaskState::Working);
+        assert_eq!(view.reopen_count, 1);
+        assert_eq!(coding.tasks.pending_queued_sends(&local_id), 0);
+
+        let remote_after = mini.tasks.get_for_test(&remote_id).await;
+        assert_eq!(remote_after.state, TaskState::Working);
+        assert_eq!(remote_after.reopen_count, 1);
+        assert!(
+            prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("Now upload the archive to TestFlight")),
+            "follow-up prompt must reach warm session on mini: {:?}",
+            *prompts.lock().unwrap()
+        );
+
+        // Now cancel the remote task on `mini`, keep the local mirror open, and
+        // verify a 400 `invalid_request` from `mini` surfaces `mini`'s actual reason.
+        mini.tasks
+            .cancel(
+                &mini,
+                &TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "d1".into(),
+                },
+                &remote_id,
+            )
+            .await
+            .unwrap();
+        // Create a fresh mirror pointing to the cancelled remote task so `tasks.send`
+        // reaches `mini`'s `POST /api/tasks/{id}/send` endpoint and triggers `mini`'s refusal.
+        let probe_mirror_id = coding
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId::new(),
+                kind: TaskKind::Delegation,
+                goal: "probe refusal".into(),
+                cwd: None,
+                binding: TaskBinding::Peer {
+                    peer_id: "srv-mini".into(),
+                    peer_server_id: "srv-mini".into(),
+                    remote_task_id: remote_id.0.clone(),
+                    peer_name: "mini".into(),
+                    agent_id: Some("claude".into()),
+                    model: None,
+                },
+                state: TaskState::Working,
+                summary: None,
+                exit_code: None,
+                created_by: owner_session.principal(),
+                created_ms: now_ms(),
+                updated_ms: now_ms(),
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Mcp,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: Vec::new(),
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+        let refused_raw = serde_json::to_value(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: probe_mirror_id.0.clone(),
+                message: "follow up on cancelled task".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(refused_raw["isError"], json!(true), "{refused_raw}");
+        let msg = refused_raw["structuredContent"]["message"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            msg.contains("mini refused the arguments (invalid_request):")
+                && msg.contains("cancelled task"),
+            "expected specific peer refusal reason, got: {refused_raw}"
+        );
+    }
+
+    /// Remote peer `tasks.read(what: "result" | "report" | "timeline")` preserves
+    /// the full multi-KiB `answer`, structured `WorkResult`, archived `report`,
+    /// and real `timeline` across a linked peer (and retains them locally if the
+    /// peer later goes offline), while reporting `truncated: true` and
+    /// `truncation_reason: "peer_unreachable_full_result_pending"` when the peer
+    /// went offline before full hydration.
+    #[tokio::test]
+    async fn peer_task_read_result_report_timeline_preserves_full_payload_and_flags_offline_preview_truncated(
+    ) {
+        use crate::agents::domain::{AgentPart, TimelineItem, TimelineRole};
+        use crate::mcp::tokens::{AssistantSession, TokenBinding};
+        use crate::mcp::tools::{MuqunMcp, ReadArgs, What};
+        use crate::orchestration::kernel::types::{VerifyClaim, WorkResult};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+        let mut agent = FakeAgent::new("claude").with_sessions(&[("mini-full-1", 1)]);
+        agent.scoped = Some(std::sync::Arc::default());
+        agent.timeline = vec![
+            TimelineItem {
+                id: "p1".into(),
+                message_id: "m1".into(),
+                role: TimelineRole::User,
+                part: AgentPart::Text {
+                    text: "Run full iOS verification".into(),
+                },
+                seq: 1,
+                updated_ms: 1_700_000_000_001,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            },
+            TimelineItem {
+                id: "p2".into(),
+                message_id: "m2".into(),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: "Executed xcodebuild test and collected all 42 test results.".into(),
+                },
+                seq: 2,
+                updated_ms: 1_700_000_000_002,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            },
+        ];
+        mini.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let url = serve(peer_router(mini.clone())).await;
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &url, Some(now_ms())))
+            .await;
+
+        let delegated = delegate_as(&coding, "mini", "Run full iOS verification")
+            .await
+            .expect("peer delegation succeeds");
+        let _ = &scratch;
+        let (local_id, remote_id) = ids(&delegated);
+        let mirror_owner = owner(&coding, &local_id).await;
+
+        // Complete the task on `mini` with a multi-KiB answer (> 240 chars),
+        // structured `WorkResult`, and an archived markdown `report`.
+        let long_body = format!(
+            "Full iOS verification completed cleanly across all targets.\n{}",
+            "- Verified simulator matrix entry and code signing check OK.\n".repeat(45)
+        );
+        assert!(long_body.len() > 2000);
+        let archived_report = format!(
+            "# iOS Release Report\n\n## Build\n- Archive signed cleanly.\n\n## Tests\n{}\n",
+            "- Suite passed with 0 regressions.\n".repeat(25)
+        );
+        mini.tasks
+            .save_report(&remote_id, &archived_report)
+            .await
+            .unwrap();
+        mini.tasks
+            .complete_with(
+                &remote_id,
+                &long_body,
+                Outcome::Done,
+                Some(&WorkResult {
+                    files: vec!["ios/MuqunApp/Sources/AppDelegate.swift".into()],
+                    verification: vec![VerifyClaim {
+                        command: "xcodebuild test".into(),
+                        passed: Some(true),
+                    }],
+                    open_issues: vec!["Follow-up: profile cold launch on iOS 18".into()],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Wait for mirror convergence to `done`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = coding.tasks.get_for_test(&local_id).await;
+            if current.state == TaskState::Done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "mirror did not converge to done: {:?}",
+                current.state
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let _ = mirror_owner;
+        let owner_session = AssistantSession {
+            token_id: "tok-%1".into(),
+            binding: TokenBinding::Pane {
+                session_id: "default".into(),
+                pane_id: "%1".into(),
+            },
+            label: "test".into(),
+            expires_ms: None,
+        };
+        let mcp = MuqunMcp::new(coding.clone(), owner_session.clone());
+
+        // 1. `tasks.read(what: "result")` returns the FULL multi-KiB `answer`,
+        //    structured `result`, `has_report: true`, and `truncated: false`.
+        let res_raw = serde_json::to_value(
+            mcp.tasks_read(Parameters(ReadArgs {
+                task_id: Some(local_id.0.clone()),
+                what: What::Result,
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let res = &res_raw["structuredContent"];
+        assert_eq!(res["truncated"], json!(false), "{res}");
+        assert_eq!(res["has_report"], json!(true), "{res}");
+        let answer_text = res["answer"].as_str().expect("full answer string");
+        assert!(
+            answer_text.len() > 2000 && answer_text.contains("Full iOS verification completed"),
+            "expected full untruncated answer (>2000 chars), got {} chars: {answer_text}",
+            answer_text.len()
+        );
+        assert_eq!(
+            res["result"]["files"][0],
+            json!("ios/MuqunApp/Sources/AppDelegate.swift"),
+            "{res}"
+        );
+        assert_eq!(
+            res["result"]["verification"][0]["command"],
+            json!("xcodebuild test"),
+            "{res}"
+        );
+
+        // 2. `tasks.read(what: "report")` returns the full archived report.
+        let rep_raw = serde_json::to_value(
+            mcp.tasks_read(Parameters(ReadArgs {
+                task_id: Some(local_id.0.clone()),
+                what: What::Report,
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let rep = &rep_raw["structuredContent"];
+        assert_eq!(rep["has_report"], json!(true), "{rep}");
+        assert!(
+            rep["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("# iOS Release Report"),
+            "{rep}"
+        );
+
+        // 3. `tasks.read(what: "timeline")` returns real timeline items from `mini`,
+        //    NOT a 1-item `peer_timeline_fallback`.
+        let tl_raw = serde_json::to_value(
+            mcp.tasks_read(Parameters(ReadArgs {
+                task_id: Some(local_id.0.clone()),
+                what: What::Timeline,
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let tl: Value =
+            serde_json::from_str(tl_raw["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            tl.get("peer_timeline_fallback").is_none(),
+            "expected real peer timeline, got fallback: {tl}"
+        );
+        let items = tl["items"].as_array().expect("timeline items");
+        assert!(items.len() >= 2, "expected real timeline items: {tl}");
+        assert!(
+            items.iter().any(|item| item["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("42 test results")),
+            "{tl}"
+        );
+
+        // 4. Now take `mini` offline: the hydrated local mirror on `coding` STILL
+        //    serves the full cached `answer`, `result`, and `report` with `truncated: false`.
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", "http://127.0.0.1:9", Some(1)))
+            .await;
+        coding.peers.presence.down("srv-mini");
+        let cached_raw = serde_json::to_value(
+            mcp.tasks_read(Parameters(ReadArgs {
+                task_id: Some(local_id.0.clone()),
+                what: What::Result,
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let cached = &cached_raw["structuredContent"];
+        assert_eq!(cached["truncated"], json!(false), "{cached}");
+        assert!(
+            cached["answer"].as_str().unwrap_or("").len() > 2000,
+            "cached full answer must survive peer disconnect: {cached}"
+        );
+        assert_eq!(
+            cached["result"]["files"][0],
+            json!("ios/MuqunApp/Sources/AppDelegate.swift")
+        );
+
+        // 5. A peer mirror that settled with only a 240-char preview while `mini`
+        //    was ALREADY offline (never hydrated) MUST report `truncated: true`
+        //    and `truncation_reason: "peer_unreachable_full_result_pending"`.
+        let preview_summary = format!("{}…", "Preview line from mini ".repeat(11));
+        let unhydrated_id = coding
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId::new(),
+                kind: TaskKind::Delegation,
+                goal: "Offline peer task".into(),
+                cwd: None,
+                binding: TaskBinding::Peer {
+                    peer_id: "srv-mini".into(),
+                    peer_server_id: "srv-mini".into(),
+                    remote_task_id: "t_remote_unfetched".into(),
+                    peer_name: "mini".into(),
+                    agent_id: Some("claude".into()),
+                    model: None,
+                },
+                state: TaskState::Done,
+                summary: Some(preview_summary),
+                exit_code: None,
+                created_by: owner_session.principal(),
+                created_ms: now_ms(),
+                updated_ms: now_ms(),
+                seq: 1,
+                parent: None,
+                origin: TaskOrigin::Mcp,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: Vec::new(),
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+        let offline_raw = serde_json::to_value(
+            mcp.tasks_read(Parameters(ReadArgs {
+                task_id: Some(unhydrated_id.0.clone()),
+                what: What::Result,
+                ..Default::default()
+            }))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let offline = &offline_raw["structuredContent"];
+        assert_eq!(offline["truncated"], json!(true), "{offline}");
+        assert_eq!(
+            offline["truncation_reason"],
+            json!("peer_unreachable_full_result_pending"),
+            "{offline}"
+        );
     }
 }

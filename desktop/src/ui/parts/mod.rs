@@ -239,56 +239,74 @@ pub fn open_markdown_link(s: &mut UiState, url: &str, tx: &mut rune::Tx) {
         return;
     }
 
-    let file_target = muqun_gateway::agents::message_images::strip_file_or_sandbox_uri(url);
     // Preserve `#L10` / `#L10-L20` line anchors for `open_timeline_file`; strip non-line `#section` fragments.
-    let path = match file_target.rsplit_once('#') {
+    let target = match url.rsplit_once('#') {
         Some((_, frag))
             if frag
                 .strip_prefix('L')
                 .or_else(|| frag.strip_prefix('l'))
                 .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) =>
         {
-            file_target
+            url
         }
         Some((before, _)) => before,
-        None => file_target,
+        None => url,
     };
-    s.open_timeline_file(path);
+    s.open_timeline_file(target);
+}
+
+/// Apply theme-aware math ink, subtle inline pill highlight, and display card styling.
+pub(crate) fn apply_math_theme(style: MarkdownStyle, k: &Kit) -> MarkdownStyle {
+    style
+        .math_color(k.c.text_base.mix(k.c.text_accent, 0.68))
+        .math_inline_bg(k.c.bg_accent.alpha(if k.dark { 0.14 } else { 0.11 }))
+        .math_block(
+            k.c.layer_01.mix(k.c.bg_accent, 0.08).alpha(0.78),
+            k.c.bg_accent.alpha(0.22),
+        )
 }
 
 /// Theme roles keep rich text readable in both palette variants.
 pub(crate) fn message_style(k: &Kit) -> MarkdownStyle {
-    MarkdownStyle::from_kit(k)
-        .body_font(k.ty.body.lh(k.ty.body.size * 1.65))
-        .strong_weight(650.0)
-        .link(k.c.text_accent)
-        .link_underline(k.c.bg_accent.alpha(0.35))
-        .inline_code_bg(k.c.bg_accent.alpha(0.10))
-        .quote(k.c.bg_accent.alpha(0.55), 2.0, 14.0, k.c.text_muted)
-        .rule(k.c.border_muted.alpha(0.6))
-        .list(24.0, 8.0)
-        // `list` shrinks the marker column from rune-kit's 32 px default to 24 px;
-        // set `left = 0` so task checkboxes align flush-left with surrounding prose
-        // and keep an 8 px gap (`24 - 0 - 16`) before the item text.
-        .task_checkbox(
-            16.0,
-            k.radius.sm,
-            0.0,
-            None,
-            k.c.surface_weak,
-            k.c.std_icon,
-            rune::Color::TRANSPARENT,
-            k.c.border_weak,
-        )
-        .table(k.c.border_muted.alpha(0.45), k.c.bg_accent.alpha(0.08))
-        .table_header_text(k.c.text_base.mix(k.c.text_accent, 0.75))
-        .table_header_weight(650.0)
-        .table_header_rule(k.c.bg_accent.alpha(0.25))
-        .table_cell_padding(12.0, 9.0)
-        .table_margin(14.0, 18.0)
-        .code_block(k.c.layer_01, k.c.border_muted.alpha(0.45))
-        .code_block_padding(14.0, 12.0)
-        .code_margin(12.0, 12.0)
+    let inline_bg =
+        k.c.surface_raised_base
+            .alpha(1.0)
+            .mix(k.c.bg_accent, 0.14)
+            .alpha((k.c.layer_02.a * 0.65).clamp(0.0, 0.42));
+    apply_math_theme(
+        MarkdownStyle::from_kit(k)
+            .body_font(k.ty.body.lh(k.ty.body.size * 1.65))
+            .strong_weight(650.0)
+            .link(k.c.text_accent)
+            .link_underline(k.c.bg_accent.alpha(0.35))
+            .inline_code_bg(inline_bg)
+            .quote(k.c.bg_accent.alpha(0.55), 2.0, 14.0, k.c.text_muted)
+            .rule(k.c.border_muted.alpha(0.6))
+            .list(24.0, 8.0)
+            // `list` shrinks the marker column from rune-kit's 32 px default to 24 px;
+            // set `left = 0` so task checkboxes align flush-left with surrounding prose
+            // and keep an 8 px gap (`24 - 0 - 16`) before the item text.
+            .task_checkbox(
+                16.0,
+                k.radius.sm,
+                0.0,
+                None,
+                k.c.surface_weak,
+                k.c.std_icon,
+                rune::Color::TRANSPARENT,
+                k.c.border_weak,
+            )
+            .table(k.c.border_muted.alpha(0.45), k.c.bg_accent.alpha(0.08))
+            .table_header_text(k.c.text_base.mix(k.c.text_accent, 0.75))
+            .table_header_weight(650.0)
+            .table_header_rule(k.c.bg_accent.alpha(0.25))
+            .table_cell_padding(12.0, 9.0)
+            .table_margin(14.0, 18.0)
+            .code_block(k.c.layer_01, rune::Color::TRANSPARENT)
+            .code_block_padding(14.0, 12.0)
+            .code_margin(12.0, 12.0),
+        k,
+    )
 }
 
 /// Accent structural emphasis without changing the source or copied text.
@@ -297,15 +315,79 @@ pub(crate) fn prose_accents(
     k: &Kit,
 ) -> Vec<(std::ops::Range<usize>, rune_kit::markdown::Highlight)> {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    struct LinkSpan {
+        range: std::ops::Range<usize>,
+        heading: bool,
+        emphasis: bool,
+    }
+    struct ActiveLink {
+        dest_url: String,
+        label: String,
+        spans: Vec<LinkSpan>,
+    }
     let mut emphasis = 0_u32;
     let mut heading = false;
+    let mut active_link: Option<ActiveLink> = None;
     let mut ranges = Vec::new();
-    for (event, range) in Parser::new_ext(body, Options::all()).into_offset_iter() {
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    for (event, range) in Parser::new_ext(body, opts).into_offset_iter() {
         match event {
             Event::Start(Tag::Heading { .. }) => heading = true,
             Event::End(TagEnd::Heading(_)) => heading = false,
             Event::Start(Tag::Strong) => emphasis += 1,
             Event::End(TagEnd::Strong) => emphasis = emphasis.saturating_sub(1),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                active_link = Some(ActiveLink {
+                    dest_url: dest_url.into_string(),
+                    label: String::new(),
+                    spans: Vec::new(),
+                });
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some(link) = active_link.take() {
+                    if muqun_gateway::agents::skill_mentions::is_skill_markdown_link(
+                        &link.label,
+                        &link.dest_url,
+                    ) {
+                        for span in link.spans {
+                            ranges.push((
+                                span.range,
+                                rune_kit::markdown::Highlight::new()
+                                    .bg(k.c.bg_accent.alpha(if k.dark { 0.20 } else { 0.14 }))
+                                    .fg(k.c.text_accent)
+                                    .ring(
+                                        k.c.bg_accent.alpha(if k.dark { 0.36 } else { 0.26 }),
+                                        1.0,
+                                    ),
+                            ));
+                        }
+                    } else {
+                        for span in link.spans {
+                            if span.heading || span.emphasis {
+                                ranges.push((
+                                    span.range,
+                                    rune_kit::markdown::Highlight::new()
+                                        .bg(k.c.bg_base.alpha(0.0))
+                                        .fg(k.c.text_base.mix(
+                                            k.c.text_accent,
+                                            if span.heading { 0.85 } else { 0.65 },
+                                        )),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Text(t) | Event::Code(t) if active_link.is_some() => {
+                if let Some(link) = active_link.as_mut() {
+                    link.label.push_str(&t);
+                    link.spans.push(LinkSpan {
+                        range,
+                        heading,
+                        emphasis: emphasis > 0,
+                    });
+                }
+            }
             Event::Text(_) if heading || emphasis > 0 => {
                 ranges.push((
                     range,
@@ -1002,17 +1084,12 @@ impl<'a> ToolCard<'a> {
             .key(format!("card-{}", self.id))
             .w_full()
             .radius(k.radius.md)
-            .border(
-                1.0,
-                if self.attention {
-                    k.alpha(k.c.icon_accent, 0.5)
-                } else {
-                    k.c.border_weak
-                },
-            )
             .fill(k.c.surface_raised_base)
             .clip_rounded(k.radius.md)
             .child(header);
+        if self.attention {
+            card = card.border(1.0, k.alpha(k.c.icon_accent, 0.5));
+        }
         if let Some(preview) = self.preview {
             card = card.child(
                 col()
@@ -1119,7 +1196,7 @@ pub fn plate(k: &Kit, key: String) -> El {
         .key(key)
         .w_full()
         .radius(k.radius.md)
-        .border(1.0, k.c.border_weak)
+        .clip_rounded(k.radius.md)
         .fill(k.c.surface_raised_base)
 }
 
@@ -1393,5 +1470,261 @@ on:
             split_plugin_fences(body, &reg, &disabled_diagrams).is_none(),
             "disabling the fence plugin must fall back to plain markdown"
         );
+    }
+
+    #[test]
+    fn cjk_math_formulas_rasterize_with_theme_ink_and_non_overlapping_width() {
+        let warm_ink = rune::Color::srgb_u8(148, 52, 42);
+        // Bundled KaTeX glyphs always rasterize even on minimal headless Linux CI images
+        // that only install `fonts-dejavu-core` without a system CJK fallback font.
+        let (latin_w, latin_h, latin_rgba) = rune_kit::math::render_rgba_for_proof(
+            r"\text{Margin}=\frac{\text{Profit}}{\text{Cost}}\times100\%",
+            true,
+            14.0,
+            warm_ink,
+            2.0,
+        )
+        .expect("bundled KaTeX formula must always rasterize");
+        assert!(latin_w >= 200 && latin_h >= 24);
+        let (latin_chunks, _) = latin_rgba.as_chunks::<4>();
+        let mut latin_ink = 0usize;
+        for px in latin_chunks {
+            if px[3] > 32 {
+                latin_ink += 1;
+                assert!(
+                    px[0] > px[1].saturating_add(40) && px[0] > px[2].saturating_add(40),
+                    "expected bundled math ink pixel to adopt theme color: {px:?}"
+                );
+            }
+        }
+        assert!(latin_ink > 100);
+
+        if rune_kit::math::render_rgba_for_proof(r"\text{中}", false, 14.0, warm_ink, 2.0).is_none()
+        {
+            // Host has no system CJK fallback font installed (e.g. minimal Ubuntu CI container);
+            // graceful `None` fallback is expected so Markdown renders raw readable text instead of tofu.
+            return;
+        }
+
+        let cases: &[(&str, bool, u32)] = &[
+            (
+                r"\text{利润率}=\frac{\text{利润}}{\text{成本}}\times100\%",
+                true,
+                250,
+            ),
+            (r"(1+\text{百分比})", false, 120),
+            (r"(1-\text{百分比})", false, 120),
+            (r"\text{买进价}\times(1+20\%)", false, 200),
+            (r"\text{卖出价}-\text{实际成本}", false, 190),
+            (r"\text{卖出价}\div(1+20\%)", false, 200),
+            (
+                r"\text{利润率}=\frac{\text{利润}}{\text{实际成本}}\times 100\%",
+                true,
+                300,
+            ),
+            (r"x_{\text{总}}+\text{利润（元）}", false, 160),
+        ];
+
+        for &(tex, display, min_px_w) in cases {
+            let (w, h, rgba) =
+                rune_kit::math::render_rgba_for_proof(tex, display, 14.0, warm_ink, 2.0)
+                    .unwrap_or_else(|| panic!("expected CJK math to rasterize cleanly: {tex}"));
+            assert!(
+                w >= min_px_w && h >= 24,
+                "unexpected dimensions {w}x{h} for {tex} (min_w={min_px_w})"
+            );
+            assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+            let mut ink_pixels = 0usize;
+            let mut tinted_pixels = 0usize;
+            let (chunks, rem) = rgba.as_chunks::<4>();
+            assert!(rem.is_empty());
+            for px in chunks {
+                if px[3] > 32 {
+                    ink_pixels += 1;
+                    // Red channel dominates blue/green for `warm_ink`, confirming theme recoloring.
+                    if px[0] > px[1].saturating_add(40) && px[0] > px[2].saturating_add(40) {
+                        tinted_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                ink_pixels > 100,
+                "expected visible ink pixels for {tex}, got {ink_pixels}"
+            );
+            assert!(
+                tinted_pixels == ink_pixels,
+                "expected all unstyled math ink pixels to adopt theme color for {tex}: {tinted_pixels}/{ink_pixels}"
+            );
+        }
+
+        // Verify the 4-character denominator (`实际成本`) renders substantially wider than the
+        // 2-character denominator (`成本`), proving CJK characters advance cleanly without overlap.
+        let (w_short, _, _) = rune_kit::math::render_rgba_for_proof(
+            r"\text{利润率}=\frac{\text{利润}}{\text{成本}}\times100\%",
+            true,
+            14.0,
+            warm_ink,
+            2.0,
+        )
+        .expect("short denominator renders");
+        let (w_long, _, _) = rune_kit::math::render_rgba_for_proof(
+            r"\text{利润率}=\frac{\text{利润}}{\text{实际成本}}\times 100\%",
+            true,
+            14.0,
+            warm_ink,
+            2.0,
+        )
+        .expect("long denominator renders");
+        assert!(
+            w_long >= w_short + 50,
+            "expected 4-char CJK denominator to widen fraction bar ({w_long} vs {w_short})"
+        );
+    }
+
+    #[test]
+    fn markdown_style_math_properties_invalidate_hash_digest() {
+        use super::{Kit, MarkdownStyle};
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn hash_style(s: &MarkdownStyle) -> u64 {
+            let mut h = DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        }
+
+        let k = Kit::neutral(false);
+        let base = MarkdownStyle::from_kit(&k);
+        let h_base = hash_style(&base);
+
+        let with_color = base.clone().math_color(rune::Color::srgb_u8(153, 51, 25));
+        assert_ne!(
+            hash_style(&with_color),
+            h_base,
+            "math_color must change MarkdownStyle digest"
+        );
+
+        let with_inline_bg = base
+            .clone()
+            .math_inline_bg(rune::Color::srgba_u8(153, 51, 25, 31));
+        assert_ne!(
+            hash_style(&with_inline_bg),
+            h_base,
+            "math_inline_bg must change MarkdownStyle digest"
+        );
+
+        let with_block = base.clone().math_block(
+            rune::Color::srgba_u8(242, 235, 224, 204),
+            rune::Color::srgba_u8(153, 51, 25, 64),
+        );
+        assert_ne!(
+            hash_style(&with_block),
+            h_base,
+            "math_block must change MarkdownStyle digest"
+        );
+    }
+
+    #[test]
+    fn message_style_renders_cjk_display_and_inline_math_with_theme_accents() {
+        use super::{message_style, Kit, Markdown};
+        use rune::{Env, Runtime};
+
+        struct State {
+            body: &'static str,
+            math_rev: u64,
+        }
+
+        let has_cjk_font = rune_kit::math::render_rgba_for_proof(
+            r"\text{中}",
+            false,
+            14.0,
+            rune::Color::srgb_u8(148, 52, 42),
+            2.0,
+        )
+        .is_some();
+        let body = if has_cjk_font {
+            concat!(
+                "设原价为 $1$，利润为 $(1+\\text{百分比})$，核心公式：\n\n",
+                "$$\\text{利润率}=\\frac{\\text{利润}}{\\text{实际成本}}\\times 100\\%$$"
+            )
+        } else {
+            concat!(
+                "Let base price be $1$, factor be $(1+\\text{rate})$, core formula:\n\n",
+                "$$\\text{Margin}=\\frac{\\text{Profit}}{\\text{ActualCost}}\\times 100\\%$$"
+            )
+        };
+        let client = rune_kit::math::Client::default();
+        let mut rt = Runtime::new(
+            State { body, math_rev: 0 },
+            |s: &State, _: &mut rune::Cx<State>| {
+                let _ = s.math_rev;
+                let k = Kit::neutral(false);
+                Markdown::new(s.body).style(message_style(&k)).build(&k)
+            },
+            (720.0, 400.0),
+            Env::new(false, 2.0),
+        );
+        rt.frame(0.0);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if client.changed() {
+                rt.state.math_rev += 1;
+                rt.invalidate();
+                rt.frame(0.016);
+                let has_display_img = rt
+                    .elements()
+                    .iter()
+                    .any(|n| n.key.as_deref() == Some("math") && n.role == "img");
+                let image_quads = rt
+                    .instances
+                    .iter()
+                    .filter(|q| q.kind() == Some(rune::render::Kind::Image))
+                    .count();
+                if has_display_img && image_quads >= 3 {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let nodes = rt.elements();
+        let display_math = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("math") && n.role == "img")
+            .expect("CJK display math should render as an img node instead of raw fallback");
+        assert!(
+            display_math.rect[2] > 120.0 && display_math.rect[3] > 20.0,
+            "display math bounds should be non-trivial: {:?}",
+            display_math.rect
+        );
+        // 2 inline math formulas ($1$ and $(1+\text{百分比})$) + 1 display math formula = 3 image quads.
+        let image_quads = rt
+            .instances
+            .iter()
+            .filter(|q| q.kind() == Some(rune::render::Kind::Image))
+            .count();
+        assert!(
+            image_quads >= 3,
+            "expected all inline and display CJK formulas to render as images, got {image_quads}"
+        );
+    }
+
+    #[test]
+    fn prose_accents_highlights_skill_file_links_but_not_regular_web_links() {
+        let k = super::Kit::neutral(true);
+        let body = "[$weekend-homework](file:///home/ryu/.agents/skills/weekend-homework/SKILL.md) and [docs](https://example.com) and [$web](https://example.com/SKILL.md)";
+        let accents = super::prose_accents(body, &k);
+        assert_eq!(accents.len(), 1, "only local skill link should be accented");
+        assert_eq!(&body[accents[0].0.clone()], "$weekend-homework");
+
+        let spaced = "[$my-skill](<file:///home/ryu/my skills (v2)/SKILL.md>)";
+        let spaced_accents = super::prose_accents(spaced, &k);
+        assert_eq!(spaced_accents.len(), 1);
+        let multi = "[$alpha](file:///a/SKILL.md) [$beta](file:///b/SKILL.md)";
+        let multi_accents = super::prose_accents(multi, &k);
+        assert_eq!(multi_accents.len(), 2);
+        assert_eq!(&multi[multi_accents[0].0.clone()], "$alpha");
+        assert_eq!(&multi[multi_accents[1].0.clone()], "$beta");
     }
 }

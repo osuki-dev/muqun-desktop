@@ -882,6 +882,10 @@ fn said(s: &UiState, k: &Kit, asid: Option<&str>) -> Option<El> {
                         .child(
                             col().key("said-text").grow(1.0).shrink().min_w(0.0).child(
                                 Markdown::new(shown)
+                                    .style(crate::ui::parts::apply_math_theme(
+                                        rune_kit::MarkdownStyle::from_kit(k),
+                                        k,
+                                    ))
                                     .selectable(true)
                                     .on_link_tx(|s: &mut UiState, url: &str, tx: &mut rune::Tx| {
                                         crate::ui::parts::open_markdown_link(s, url, tx);

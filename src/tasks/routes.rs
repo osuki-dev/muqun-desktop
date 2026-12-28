@@ -40,6 +40,7 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
         )
         .route("/api/tasks/defaults", get(defaults))
         .route("/api/tasks/{id}", get(read).delete(delete))
+        .route("/api/tasks/{id}/timeline", get(read_timeline))
         .route("/api/tasks/{id}/cancel", post(cancel))
         .route("/api/tasks/{id}/complete", post(complete))
         .route("/api/tasks/{id}/send", post(send_message))
@@ -80,6 +81,11 @@ fn failed(error: TaskError) -> (StatusCode, Json<Value>) {
         TaskError::InvalidRequest(why) => {
             api_error(StatusCode::BAD_REQUEST, "invalid_request", &why)
         }
+        TaskError::NoTimeline => api_error(
+            StatusCode::CONFLICT,
+            "no_timeline",
+            "That task has no agent session timeline",
+        ),
         TaskError::FeatureUnsupported(why) => {
             api_error(StatusCode::NOT_IMPLEMENTED, "feature_unsupported", &why)
         }
@@ -726,21 +732,91 @@ async fn read(
     let by = caller_principal(&require_device_or_peer(&state, &headers)?);
     let task_id = TaskId(id);
     let (task, events) = state.tasks.history(&by, &task_id).await.map_err(failed)?;
+    let mut payload = json!({ "task": task, "events": events });
     if let Ok(Some(raw)) = state.tasks.task(&task_id).await {
-        if raw.kind == crate::tasks::domain::TaskKind::Command
-            && matches!(raw.binding, TaskBinding::Pane { .. })
-            && !raw.state.is_terminal()
-        {
-            if let Ok(handle) = state.tasks.poll_once(&state, &raw).await {
-                return Ok(Json(json!({
-                    "task": state.tasks.present(&handle.task).await,
-                    "events": events,
-                    "stdout_tail": handle.stdout_tail,
-                })));
+        if raw.kind == crate::tasks::domain::TaskKind::Command {
+            if matches!(raw.binding, TaskBinding::Pane { .. }) && !raw.state.is_terminal() {
+                if let Ok(handle) = state.tasks.poll_once(&state, &raw).await {
+                    return Ok(Json(json!({
+                        "task": state.tasks.present(&handle.task).await,
+                        "events": events,
+                        "stdout_tail": handle.stdout_tail,
+                    })));
+                }
+            } else if raw.state.is_terminal() {
+                if let Some((first, tail)) = raw
+                    .summary
+                    .as_deref()
+                    .and_then(|summary| summary.split_once('\n'))
+                    .filter(|(first, _)| first.starts_with("exit "))
+                {
+                    let _ = first;
+                    return Ok(Json(json!({
+                        "task": task,
+                        "events": events,
+                        "stdout_tail": tail,
+                    })));
+                }
+            }
+        } else {
+            let has_report = state.tasks.has_report(&task_id).await;
+            payload["has_report"] = json!(has_report);
+            if let Some((report, _)) = state.tasks.report_of(&task_id).await {
+                let (clean, _) = crate::mcp::reducer::redact_secrets(&report);
+                if !clean.trim().is_empty() {
+                    payload["report"] = json!(clean);
+                }
+            }
+            if let Ok(Some(result)) = state.tasks.result_of(&task_id).await {
+                let mut res_json = json!(result);
+                crate::mcp::tools::redact_json_strings(&mut res_json);
+                payload["result"] = res_json;
+            }
+            if crate::tasks::domain::REPORTED_STATES.contains(&raw.state) {
+                if let Some(answer) = crate::tasks::notices::task_report_body(&state, &raw).await {
+                    payload["answer"] = json!(answer);
+                }
             }
         }
     }
-    Ok(Json(json!({ "task": task, "events": events })))
+    Ok(Json(payload))
+}
+
+async fn read_timeline(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let by = caller_principal(&require_device_or_peer(&state, &headers)?);
+    let cursor = match query.get("cursor").filter(|text| !text.is_empty()) {
+        Some(text) => Some(text.parse::<u64>().map_err(|_| invalid_request())?),
+        None => None,
+    };
+    let limit = match query.get("limit").filter(|text| !text.is_empty()) {
+        Some(text) => Some(
+            text.parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(invalid_request)?
+                .min(50),
+        ),
+        None => None,
+    };
+    let (_, mut page) = state
+        .tasks
+        .read_observed_with_limit(
+            &state,
+            &by,
+            &TaskId(id),
+            super::service::ReadWhat::Timeline,
+            cursor,
+            limit,
+        )
+        .await
+        .map_err(failed)?;
+    crate::mcp::tools::redact_json_strings(&mut page);
+    Ok(Json(page))
 }
 
 async fn cancel(
@@ -771,17 +847,24 @@ async fn send_message(
     Path(id): Path<String>,
     body: Result<Json<SendTaskBody>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
-    let by = caller_principal(&require_device_or_peer(&state, &headers)?);
-    let Json(body) = body.map_err(|_| invalid_request())?;
-    let task = state
+    let caller = require_device_or_peer(&state, &headers)?;
+    let by = caller_principal(&caller);
+    let Json(body) = body.map_err(|_| {
+        refused(
+            "invalid_request",
+            "tasks.send body must be valid JSON with a non-empty message",
+        )
+    })?;
+    let (task, _) = state
         .tasks
-        .send_to_task(
+        .send_to_task_with_options(
             &state,
             &by,
             false,
             &TaskId(id),
             &body.message,
             body.delivery.as_deref(),
+            caller.kind == DeviceKind::Gateway,
         )
         .await
         .map_err(create_failed)?;

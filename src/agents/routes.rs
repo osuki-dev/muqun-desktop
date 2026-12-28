@@ -20,7 +20,9 @@ use crate::platform::vcs_routes::{
     self, VcsAiCommitBody, VcsAiCommitOutcome, VcsCheckoutBody, VcsCommitBody, VcsCommitsQuery,
     VcsDiscardBody, VcsFileQuery, VcsPrsQuery, VcsStageBody, VcsSyncBody,
 };
-use crate::tasks::transcript::{for_session, hide_in_event, hide_in_inbox, hide_in_items};
+use crate::tasks::transcript::{
+    for_session, hide_in_event, hide_in_inbox_with_plumbing, hide_in_items,
+};
 use crate::terminal::routes::git_error;
 use crate::{
     api_error, content_envelope, require_device, still_paired, stream_event, validate_text,
@@ -1250,14 +1252,13 @@ async fn socket_read_agent_session(
     apply_session_parent_links(state, std::slice::from_mut(&mut snapshot.info)).await;
     let plumbing = for_session(state, asid).await;
     hide_in_items(&mut snapshot.timeline, plumbing);
-    if plumbing.task {
-        hide_in_inbox(&mut snapshot.inbox);
-    }
+    hide_in_inbox_with_plumbing(&mut snapshot.inbox, plumbing);
     message_images::attach_to_items(state, asid, directory.as_deref(), &mut snapshot.timeline)
         .await;
     dedupe_redundant_tool_content(&mut snapshot.timeline);
     message_images::attach_to_inbox(state, asid, &mut snapshot.inbox).await;
     state.preview_cache.maybe_save(&state.db, &snapshot);
+    super::bot_stitch::stitch_snapshot(state, asid, &mut snapshot).await;
 
     // A session the reader is sitting on is polled and mostly unchanged; the
     // whole snapshot is the expensive thing to send twice.
@@ -1423,6 +1424,14 @@ async fn socket_history_window_grouped(
     grouped: bool,
 ) -> ApiResult<Json<Value>> {
     validate_history_cursor(cursor)?;
+    if let Some(bot_cursor) = cursor.filter(|c| super::bot_stitch::is_bot_prev_cursor(c)) {
+        let mut window = super::bot_stitch::history_window_for_bot_prev_cursor(
+            state, asid, bot_cursor, refresh, limit, if_seq, grouped, false,
+        )
+        .await?;
+        apply_session_parent_links(state, std::slice::from_mut(&mut window.snapshot.info)).await;
+        return finalize_history_window_json(window);
+    }
     let manager = session_manager_or_err(state, asid).await?;
     if !manager.agent().supports_earlier_timeline() {
         // Providers without older paging must retain the complete cached
@@ -1447,22 +1456,33 @@ async fn socket_history_window_grouped(
         state.preview_cache.maybe_save(&state.db, &snapshot);
         let plumbing = for_session(state, asid).await;
         hide_in_items(&mut snapshot.timeline, plumbing);
-        if plumbing.task {
-            hide_in_inbox(&mut snapshot.inbox);
-        }
+        hide_in_inbox_with_plumbing(&mut snapshot.inbox, plumbing);
         snapshot.timeline =
             super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
-        let window = super::adapters::memory_mirror::history_window::HistoryWindow {
+        let mut window = super::adapters::memory_mirror::history_window::HistoryWindow {
             snapshot,
             history_cursor: None,
             unchanged: false,
             omit_cursor: false,
         };
-        return project_history_window(state, asid, window, true).await;
+        prepare_active_history_window(state, asid, &mut window, true).await;
+        if cursor.is_none() {
+            super::bot_stitch::stitch_history_window(
+                state,
+                asid,
+                Some(&manager),
+                &mut window,
+                limit,
+                true,
+                false,
+            )
+            .await;
+        }
+        return finalize_history_window_json(window);
     }
     let plumbing = for_session(state, asid).await;
     let session_id = AgentSessionId(asid.to_owned());
-    let window = manager
+    let mut window = manager
         .sessions()
         .history_window_with_options(
             &session_id,
@@ -1482,7 +1502,20 @@ async fn socket_history_window_grouped(
     } else {
         state.preview_cache.maybe_save(&state.db, &window.snapshot);
     }
-    project_history_window(state, asid, window, grouped).await
+    prepare_active_history_window(state, asid, &mut window, grouped).await;
+    if cursor.is_none() && !window.unchanged {
+        super::bot_stitch::stitch_history_window(
+            state,
+            asid,
+            Some(&manager),
+            &mut window,
+            limit,
+            grouped,
+            false,
+        )
+        .await;
+    }
+    finalize_history_window_json(window)
 }
 
 /// A peek at what the Gateway already retains for a session. A session the
@@ -1508,6 +1541,14 @@ async fn retained_history_window_grouped(
     grouped: bool,
 ) -> ApiResult<Json<Value>> {
     validate_history_cursor(cursor)?;
+    if let Some(bot_cursor) = cursor.filter(|c| super::bot_stitch::is_bot_prev_cursor(c)) {
+        let mut window = super::bot_stitch::history_window_for_bot_prev_cursor(
+            state, asid, bot_cursor, false, limit, if_seq, grouped, true,
+        )
+        .await?;
+        apply_session_parent_links(state, std::slice::from_mut(&mut window.snapshot.info)).await;
+        return finalize_history_window_json(window);
+    }
     let not_retained = || {
         api_error(
             StatusCode::NOT_FOUND,
@@ -1517,95 +1558,111 @@ async fn retained_history_window_grouped(
     };
     let plumbing = for_session(state, asid).await;
     let session_id = AgentSessionId(asid.to_owned());
-    let (window, already_filtered) =
-        if let Some(manager) = state.agent_runtime.retained_manager(asid).await {
-            let pageable = manager.agent().supports_earlier_timeline();
-            let limit = if pageable { limit } else { usize::MAX };
-            match manager
-                .sessions()
-                .retained_window_with_options(&session_id, cursor, limit, if_seq, grouped, plumbing)
-                .await
-                .map_err(agent_error)?
-            {
-                Some(mut window) => {
-                    if !pageable {
-                        window.history_cursor = None;
-                    }
-                    (window, grouped)
+    let retained_manager = state.agent_runtime.retained_manager(asid).await;
+    let (mut window, already_filtered) = if let Some(ref manager) = retained_manager {
+        let pageable = manager.agent().supports_earlier_timeline();
+        let eff_limit = if pageable { limit } else { usize::MAX };
+        match manager
+            .sessions()
+            .retained_window_with_options(&session_id, cursor, eff_limit, if_seq, grouped, plumbing)
+            .await
+            .map_err(agent_error)?
+        {
+            Some(mut window) => {
+                if !pageable {
+                    window.history_cursor = None;
                 }
-                None if cursor.is_none() => {
-                    let mut snapshot = match state.preview_cache.load(&state.db, asid).await {
-                        Some(snapshot) => snapshot,
-                        None => manager
-                            .sessions()
-                            .preview_snapshot(&session_id)
-                            .await
-                            .ok_or_else(not_retained)?,
-                    };
-                    if grouped {
-                        hide_in_items(&mut snapshot.timeline, plumbing);
-                        snapshot.timeline = super::domain::group_timeline_items(
-                            &snapshot.timeline,
-                            &snapshot.permissions,
-                        );
-                    }
-                    let omit_cursor = pageable && !snapshot.timeline.is_empty();
-                    (
-                        super::adapters::memory_mirror::history_window::HistoryWindow {
-                            snapshot,
-                            history_cursor: None,
-                            unchanged: false,
-                            omit_cursor,
-                        },
-                        grouped,
-                    )
+                (window, grouped)
+            }
+            None if cursor.is_none() => {
+                let mut snapshot = match state.preview_cache.load(&state.db, asid).await {
+                    Some(snapshot) => snapshot,
+                    None => manager
+                        .sessions()
+                        .preview_snapshot(&session_id)
+                        .await
+                        .ok_or_else(not_retained)?,
+                };
+                if grouped {
+                    hide_in_items(&mut snapshot.timeline, plumbing);
+                    snapshot.timeline = super::domain::group_timeline_items(
+                        &snapshot.timeline,
+                        &snapshot.permissions,
+                    );
                 }
-                None => return Err(not_retained()),
+                let omit_cursor = pageable && !snapshot.timeline.is_empty();
+                (
+                    super::adapters::memory_mirror::history_window::HistoryWindow {
+                        snapshot,
+                        history_cursor: None,
+                        unchanged: false,
+                        omit_cursor,
+                    },
+                    grouped,
+                )
             }
-        } else if cursor.is_none() {
-            let mut snapshot = state
-                .preview_cache
-                .load(&state.db, asid)
-                .await
-                .ok_or_else(not_retained)?;
-            if grouped {
-                hide_in_items(&mut snapshot.timeline, plumbing);
-                snapshot.timeline =
-                    super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
-            }
-            let omit_cursor = !snapshot.timeline.is_empty();
-            (
-                super::adapters::memory_mirror::history_window::HistoryWindow {
-                    snapshot,
-                    history_cursor: None,
-                    unchanged: false,
-                    omit_cursor,
-                },
-                grouped,
-            )
-        } else {
-            return Err(not_retained());
-        };
-    project_history_window(state, asid, window, already_filtered).await
+            None => return Err(not_retained()),
+        }
+    } else if cursor.is_none() {
+        let mut snapshot = state
+            .preview_cache
+            .load(&state.db, asid)
+            .await
+            .ok_or_else(not_retained)?;
+        if grouped {
+            hide_in_items(&mut snapshot.timeline, plumbing);
+            snapshot.timeline =
+                super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
+        }
+        let omit_cursor = !snapshot.timeline.is_empty();
+        (
+            super::adapters::memory_mirror::history_window::HistoryWindow {
+                snapshot,
+                history_cursor: None,
+                unchanged: false,
+                omit_cursor,
+            },
+            grouped,
+        )
+    } else {
+        return Err(not_retained());
+    };
+    prepare_active_history_window(state, asid, &mut window, already_filtered).await;
+    if cursor.is_none() && !window.unchanged {
+        super::bot_stitch::stitch_history_window(
+            state,
+            asid,
+            retained_manager.as_ref(),
+            &mut window,
+            limit,
+            grouped,
+            true,
+        )
+        .await;
+    }
+    finalize_history_window_json(window)
 }
 
-async fn project_history_window(
+async fn prepare_active_history_window(
     state: &AppState,
     asid: &str,
-    mut window: super::adapters::memory_mirror::history_window::HistoryWindow,
+    window: &mut super::adapters::memory_mirror::history_window::HistoryWindow,
     already_filtered: bool,
-) -> ApiResult<Json<Value>> {
+) {
     let snapshot = &mut window.snapshot;
     apply_session_parent_links(state, std::slice::from_mut(&mut snapshot.info)).await;
     let plumbing = for_session(state, asid).await;
     if !already_filtered {
         hide_in_items(&mut snapshot.timeline, plumbing);
     }
-    if plumbing.task {
-        hide_in_inbox(&mut snapshot.inbox);
-    }
+    hide_in_inbox_with_plumbing(&mut snapshot.inbox, plumbing);
     message_images::attach_window(state, asid, snapshot).await;
     dedupe_redundant_tool_content(&mut snapshot.timeline);
+}
+
+fn finalize_history_window_json(
+    window: super::adapters::memory_mirror::history_window::HistoryWindow,
+) -> ApiResult<Json<Value>> {
     let mut data = json!(window);
     if window.omit_cursor {
         data.as_object_mut().unwrap().remove("history_cursor");
@@ -1640,6 +1697,12 @@ async fn socket_history_page_grouped(
             "A history cursor is required",
         )
     })?;
+    if super::bot_stitch::is_bot_prev_cursor(cursor) {
+        let page =
+            super::bot_stitch::history_page_for_bot_prev_cursor(state, asid, cursor, grouped)
+                .await?;
+        return Ok(Json(content_envelope(json!(page))));
+    }
     let manager = session_manager_or_err(state, asid).await?;
     let plumbing = for_session(state, asid).await;
     let mut page = manager
@@ -1649,6 +1712,13 @@ async fn socket_history_page_grouped(
         .map_err(agent_error)?;
     if !grouped {
         hide_in_items(&mut page.items, plumbing);
+    }
+    if page.items.is_empty() && page.exhausted {
+        if let Some(bridged) =
+            super::bot_stitch::bridge_exhausted_active_page(state, asid, grouped).await
+        {
+            return Ok(Json(content_envelope(json!(bridged))));
+        }
     }
     message_images::attach_to_items(state, asid, None, &mut page.items).await;
     dedupe_redundant_tool_content(&mut page.items);
@@ -1666,6 +1736,9 @@ async fn socket_timeline_group(
             "invalid_group_id",
             "Invalid timeline group identifier",
         ));
+    }
+    if let Some(stitched) = super::bot_stitch::maybe_timeline_group(state, asid, group_id).await {
+        return stitched;
     }
     let manager = session_manager_or_err(state, asid).await?;
     let plumbing = for_session(state, asid).await;
@@ -1694,7 +1767,7 @@ async fn socket_timeline_group(
 /// Drop `ToolCall.content` on the wire when it is an exact pure-text duplicate
 /// of `ToolCall.output`. Any content array carrying files, images, diffs, or
 /// non-text structured blocks is preserved verbatim.
-fn dedupe_redundant_tool_content(items: &mut [super::domain::TimelineItem]) {
+pub(super) fn dedupe_redundant_tool_content(items: &mut [super::domain::TimelineItem]) {
     for item in items {
         match &mut item.part {
             super::domain::AgentPart::Tool(call) => dedupe_single_tool_call(call),
@@ -2082,6 +2155,10 @@ async fn do_send_agent_prompt(
     let context = super::computer_context::context(state, &body.computer_ids)
         .await
         .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+    crate::orchestration::bots::cwd_tracker::prepare_direct_bot_prompt_workspace(
+        state, &manager, asid, &body.text,
+    )
+    .await;
     let text = if let Some(context) = context {
         let info = manager
             .sessions()
@@ -2100,23 +2177,47 @@ async fn do_send_agent_prompt(
     } else {
         body.text.clone()
     };
+    let bot_injection =
+        crate::orchestration::bots::runtime::prepare_direct_bot_prompt(state, &manager, asid).await;
+    if bot_injection.is_some() {
+        state.tasks.mark_task_session(asid);
+    }
+    let text = match bot_injection.as_ref() {
+        Some(inj) if !inj.appendix.is_empty() => format!("{text}\n\n{}", inj.appendix),
+        _ => text,
+    };
     let text = if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
-        if body.computer_ids.is_empty() {
+        let ready = if body.computer_ids.is_empty() {
             let info = manager
                 .sessions()
                 .get_session(asid)
                 .await
                 .map_err(agent_error)?;
-            super::computer_context::prepare(
+            match super::computer_context::prepare(
                 state,
                 manager.agent().as_ref(),
                 asid,
                 info.directory.as_deref(),
             )
             .await
-            .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+            {
+                Ok(()) => true,
+                Err(err)
+                    if manager.agent().mcp_registration()
+                        == crate::agents::ports::agent::McpRegistration::RuntimeToken =>
+                {
+                    return Err(err.before_dispatch());
+                }
+                Err(_) => false,
+            }
+        } else {
+            true
+        };
+        if ready {
+            crate::mcp::inject::brief_session(manager.agent().as_ref(), asid, &text).await
+        } else {
+            text
         }
-        crate::mcp::inject::brief_session(manager.agent().as_ref(), asid, &text).await
     } else {
         text
     };
@@ -2131,6 +2232,7 @@ async fn do_send_agent_prompt(
     state.tasks.detach_idle_callback_tasks(state, asid).await;
     // Stamped before it goes: the turn it starts may delegate at once.
     let prompted = state.tasks.person_prompted(asid);
+    state.agent_messaging.reset_hop(asid);
     let native_message_id = manager
         .prompts()
         .send_with_receipt(
@@ -2148,6 +2250,9 @@ async fn do_send_agent_prompt(
             | super::ports::agent::AgentError::OpenRequired(_) => agent_error(e),
             _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
         })?;
+    if let Some(inj) = bot_injection {
+        crate::orchestration::bots::runtime::finish_direct_bot_prompt(state, inj).await;
+    }
 
     crate::orchestration::kernel::observe_lead_prompt(
         state,
@@ -2332,9 +2437,9 @@ async fn do_handoff_agent_session(
     let comp_context = super::computer_context::context(state, &body.computer_ids)
         .await
         .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
-    let discover_tools =
+    let mut discover_tools =
         crate::mcp::inject::enabled(&state.config) && target_manager.agent().adds_mcp_servers();
-    if comp_context.is_some() || discover_tools {
+    if comp_context.is_some() {
         super::computer_context::prepare(
             state,
             target_manager.agent().as_ref(),
@@ -2343,6 +2448,22 @@ async fn do_handoff_agent_session(
         )
         .await
         .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+    } else if discover_tools {
+        if let Err(err) = super::computer_context::prepare(
+            state,
+            target_manager.agent().as_ref(),
+            &target_info.asid.0,
+            target_info.directory.as_deref(),
+        )
+        .await
+        {
+            if target_manager.agent().mcp_registration()
+                == crate::agents::ports::agent::McpRegistration::RuntimeToken
+            {
+                return Err(err.before_dispatch());
+            }
+            discover_tools = false;
+        }
     }
 
     let wire_text = super::handoff::format_handoff_wire_prompt(
@@ -2350,6 +2471,19 @@ async fn do_handoff_agent_session(
         handoff_context.as_deref(),
         comp_context.as_deref(),
     );
+    let bot_injection = crate::orchestration::bots::runtime::prepare_direct_bot_prompt(
+        state,
+        &target_manager,
+        &target_info.asid.0,
+    )
+    .await;
+    if bot_injection.is_some() {
+        state.tasks.mark_task_session(&target_info.asid.0);
+    }
+    let wire_text = match bot_injection.as_ref() {
+        Some(inj) if !inj.appendix.is_empty() => format!("{wire_text}\n\n{}", inj.appendix),
+        _ => wire_text,
+    };
     let wire_text = if discover_tools {
         crate::mcp::inject::brief_session(
             target_manager.agent().as_ref(),
@@ -2376,6 +2510,7 @@ async fn do_handoff_agent_session(
         .detach_idle_callback_tasks(state, &target_sid.0)
         .await;
     let prompted = state.tasks.person_prompted(&target_sid.0);
+    state.agent_messaging.reset_hop(&target_sid.0);
     let native_message_id = target_manager
         .prompts()
         .send_with_receipt(
@@ -2393,6 +2528,9 @@ async fn do_handoff_agent_session(
             | super::ports::agent::AgentError::OpenRequired(_) => agent_error(e),
             _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
         })?;
+    if let Some(inj) = bot_injection {
+        crate::orchestration::bots::runtime::finish_direct_bot_prompt(state, inj).await;
+    }
 
     let origin = super::domain::MessageOrigin {
         device_id: caller.device_id,
@@ -3309,6 +3447,27 @@ async fn do_list_agent_directories(
 pub(crate) fn agent_event_record(
     event: &super::domain::AgentDomainEvent,
 ) -> (&'static str, String) {
+    if let super::domain::AgentDomainEvent::SessionUpdated { asid, info, seq } = event {
+        if let Some(override_dir) =
+            crate::orchestration::bots::cwd_tracker::active_cwd_override(&asid.0)
+        {
+            if info.directory.as_deref() != Some(override_dir.as_str()) {
+                let mut overlaid = (**info).clone();
+                overlaid.directory = Some(override_dir.clone());
+                overlaid.git_info =
+                    crate::agents::domain::session::inspect_session_git_info(&override_dir);
+                let patched = super::domain::AgentDomainEvent::SessionUpdated {
+                    asid: asid.clone(),
+                    info: Box::new(overlaid),
+                    seq: *seq,
+                };
+                return (
+                    patched.event_name(),
+                    serde_json::to_string(&patched).unwrap_or_default(),
+                );
+            }
+        }
+    }
     (
         event.event_name(),
         serde_json::to_string(event).unwrap_or_default(),
@@ -4079,7 +4238,7 @@ macro_rules! session_manager_or_err {
 /// retries. Only an id no route and no attached agent knows is 404, which
 /// the app takes as the session being gone, so a session id from before a
 /// restart is never handed to an agent that will not recognise it either.
-async fn session_manager_or_err(
+pub(super) async fn session_manager_or_err(
     state: &AppState,
     asid: &str,
 ) -> ApiResult<std::sync::Arc<super::manager::AgentManager>> {
@@ -4116,7 +4275,7 @@ async fn session_manager_or_err(
     }
 }
 
-fn agent_error(err: super::ports::agent::AgentError) -> (StatusCode, Json<Value>) {
+pub(super) fn agent_error(err: super::ports::agent::AgentError) -> (StatusCode, Json<Value>) {
     // A folder that is gone is not an agent fault, and answering 502 for it
     // told the user their agent had broken when their directory had simply
     // been deleted. It is a 404 that names the folder, and it carries the path
@@ -4377,6 +4536,25 @@ async fn do_prepare_agent_session(
         .agent_runtime
         .record_session_route(asid, manager.agent().kind())
         .await;
+    if let Ok(info) = manager.sessions().get_session(asid).await {
+        if let Some(dir) = info
+            .directory
+            .as_deref()
+            .filter(|d| std::path::Path::new(d).is_dir())
+        {
+            if let Some(tid) = state.tasks.latest_task_id_for_session(asid).await {
+                if let Ok(Some(task)) = state.tasks.task(&tid).await {
+                    if task
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|tcwd| !std::path::Path::new(tcwd).is_dir())
+                    {
+                        sync_session_cwd_bindings(state, asid, dir).await;
+                    }
+                }
+            }
+        }
+    }
     Ok(Json(content_envelope(json!({"prepared":true}))))
 }
 
@@ -4800,6 +4978,54 @@ async fn refresh_agent_worktrees(
 /// exists -- including one in another project -- and refuses a missing one
 /// with a 400. Inventing a narrower rule here would refuse moves OpenCode
 /// itself allows, which is the gateway deciding policy it was not given.
+/// Keep any bound task and Shepherd orchestration run `cwd` synchronized when
+/// an existing session's working directory is moved or healed.
+pub(crate) async fn sync_session_cwd_bindings(state: &AppState, asid: &str, directory: &str) {
+    let asid_owned = asid.to_owned();
+    let dir_owned = directory.to_owned();
+    let now = crate::tasks::domain::now_ms() as i64;
+    let bot_home_changed = state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE tasks SET cwd = ?1, updated_ms = ?2 \
+                 WHERE json_extract(binding, '$.asid') = ?3 AND COALESCE(cwd, '') != ?1",
+                rusqlite::params![dir_owned, now, asid_owned],
+            )?;
+            c.execute(
+                "UPDATE orchestration_runs \
+                 SET request = json_set(request, '$.cwd', ?1) \
+                 WHERE json_extract(state_json, '$.coder_asid') = ?2 \
+                   AND COALESCE(json_extract(request, '$.cwd'), '') != ?1",
+                rusqlite::params![dir_owned, asid_owned],
+            )?;
+            let homes_updated = c.execute(
+                "UPDATE bot_homes SET cwd = ?1, updated_ms = ?2 \
+                 WHERE asid = ?3 AND COALESCE(cwd, '') != ?1",
+                rusqlite::params![dir_owned, now, asid_owned],
+            )?;
+            let agent_homes_updated = c.execute(
+                "UPDATE bot_agent_homes SET cwd = ?1, updated_ms = ?2 \
+                 WHERE asid = ?3 AND COALESCE(cwd, '') != ?1",
+                rusqlite::params![dir_owned, now, asid_owned],
+            )?;
+            Ok(homes_updated > 0 || agent_homes_updated > 0)
+        })
+        .await
+        .unwrap_or(false);
+    if bot_home_changed {
+        if let Ok(Some((bot, _))) =
+            crate::orchestration::bots::store::bot_for_home_asid(&state.db, asid).await
+        {
+            let _ = state.orchestration_events.send(
+                crate::orchestration::events::OrchestrationEvent::Bots(
+                    crate::orchestration::bots::BotsChange::Upsert(Box::new(bot)),
+                ),
+            );
+        }
+    }
+}
+
 async fn move_agent_session(
     State(state): State<AppState>,
     Path(asid): Path<String>,
@@ -4822,6 +5048,13 @@ async fn move_agent_session(
         .move_session(&asid, directory)
         .await
         .map_err(agent_error)?;
+    crate::orchestration::bots::cwd_tracker::note_explicit_move(
+        &state.generation,
+        &asid,
+        directory,
+        false,
+    );
+    sync_session_cwd_bindings(&state, &asid, directory).await;
     let info = manager
         .sessions()
         .get_session(&asid)
@@ -5072,9 +5305,8 @@ async fn get_agent_inbox(
         .mirror()
         .set_inbox(&AgentSessionId(asid.clone()), items.clone())
         .await;
-    if for_session(&state, &asid).await.task {
-        hide_in_inbox(&mut items);
-    }
+    let plumbing = for_session(&state, &asid).await;
+    hide_in_inbox_with_plumbing(&mut items, plumbing);
     message_images::attach_to_inbox(&state, &asid, &mut items).await;
     Ok(Json(content_envelope(json!({ "items": items }))))
 }
@@ -5926,6 +6158,48 @@ mod tests {
         let sent = prompts.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(crate::agents::ports::prompt_display_body(&sent[0]), "hello");
+    }
+
+    #[tokio::test]
+    async fn startup_mcp_agent_delivers_plain_prompt_when_session_has_no_mcp_tools() {
+        use crate::agents::ports::agent::McpRegistration;
+        use crate::test_support::FakeMcp;
+
+        let mut agent = FakeAgent::new("claude").with_sessions(&[("isolated-session", 1)]);
+        agent.mcp_registration = McpRegistration::Startup;
+        // Driver has Muqun MCP configured (`adds_mcp_servers() == true`),
+        // while this specific session is not connected (`connected: false`).
+        agent.mcp = Some(std::sync::Arc::new(std::sync::Mutex::new(FakeMcp {
+            connected: false,
+            ..Default::default()
+        })));
+        let prompts = agent.prompts.clone();
+        let state = state_with(vec![agent]).await;
+
+        // 1. Explicit `@computer` reference still fails closed before dispatch.
+        let with_computer = serde_json::from_value(json!({
+            "text": "Check @mini",
+            "computer_ids": [state.config.server_id]
+        }))
+        .unwrap();
+        let (status, Json(refusal)) =
+            do_send_agent_prompt(&state, "isolated-session", with_computer, &device_headers())
+                .await
+                .unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal["error"]["code"], "computer_tools_not_ready");
+        assert!(prompts.lock().unwrap().is_empty());
+
+        // 2. Plain chat without `@computer` references delivers cleanly instead of 503.
+        let plain = serde_json::from_value(json!({ "text": "Summarize progress" })).unwrap();
+        let Json(accepted) =
+            do_send_agent_prompt(&state, "isolated-session", plain, &device_headers())
+                .await
+                .unwrap();
+        assert_eq!(accepted["data"]["submitted"], true);
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0], "Summarize progress");
     }
 
     #[tokio::test]
@@ -8609,10 +8883,18 @@ mod tests {
 
     impl PagedHeavyHistoryAgent {
         fn new(asid: &str, full_timeline: Vec<crate::agents::domain::TimelineItem>) -> Self {
+            Self::with_kind("opencode", asid, full_timeline)
+        }
+
+        fn with_kind(
+            kind: &'static str,
+            asid: &str,
+            full_timeline: Vec<crate::agents::domain::TimelineItem>,
+        ) -> Self {
             let total = full_timeline.len();
             let initial_start = total.saturating_sub(80);
             Self {
-                inner: FakeAgent::new("opencode").with_sessions(&[(asid, 1)]),
+                inner: FakeAgent::new(kind).with_sessions(&[(asid, 1)]),
                 full_timeline,
                 cursor: std::sync::Mutex::new(initial_start),
             }
@@ -9268,5 +9550,305 @@ mod tests {
             !listed_ids.contains(&ephem_id.as_str()),
             "ephemeral session must never appear in GET /api/agent-sessions: {listed_ids:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_prompt_http_route_detaches_finished_bot_task_without_reopening() {
+        use crate::agents::domain::{AgentPart, TimelineItem, TimelineRole};
+        use crate::tasks::domain::{
+            PrincipalKind, Requested, TaskId, TaskOrigin, TaskPrincipal, TaskState,
+        };
+        use crate::tasks::service::{DelegateRequest, Outcome};
+        use tower::ServiceExt;
+
+        let state = state_with(vec![
+            FakeAgent::new("opencode").with_sessions(&[("lead-ses", 10), ("bot-ses", 20)])
+        ])
+        .await;
+
+        let owner = TaskPrincipal {
+            kind: PrincipalKind::Device,
+            id: "dev_owner".into(),
+        };
+        let lead_view = state
+            .tasks
+            .delegate_with(
+                &state,
+                Requested::mcp(owner.clone()),
+                DelegateRequest {
+                    goal: "Lead orchestration goal".into(),
+                    agent_id: Some("opencode".into()),
+                    ..Default::default()
+                },
+                Some("lead-ses"),
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let lead_id = TaskId(lead_view.task_id);
+        let mut child_req = Requested::mcp(owner);
+        child_req.parent = Some(lead_id);
+        child_req.origin = TaskOrigin::Agent;
+        let bot_view = state
+            .tasks
+            .delegate_with(
+                &state,
+                child_req,
+                DelegateRequest {
+                    goal: "Delegated sub-task".into(),
+                    agent_id: Some("opencode".into()),
+                    ..Default::default()
+                },
+                Some("bot-ses"),
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let bot_id = TaskId(bot_view.task_id);
+        state
+            .tasks
+            .complete(&bot_id, "Sub-task completed cleanly", Outcome::Done)
+            .await
+            .unwrap();
+        assert!(!state.tasks.is_session_detached("bot-ses"));
+
+        // Drive an actual HTTP `POST /api/agent-sessions/bot-ses/prompt` user chat request
+        // into the session holding the finished delegated sub-task.
+        let mut headers = device_headers();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/agent-sessions/bot-ses/prompt");
+        *request.headers_mut().unwrap() = headers;
+        let resp = mount(Router::new())
+            .with_state(state.clone())
+            .oneshot(
+                request
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({
+                            "text": "Can we inspect the local styles without touching the old task?"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            state.tasks.is_session_detached("bot-ses"),
+            "HTTP prompt route must detach finished callback-bound tasks on the session"
+        );
+
+        // Even after the new interactive turn settles with new user/assistant timeline items,
+        // the finished delegated sub-task stays Done with reopen_count == 0.
+        let follow_up_items = vec![TimelineItem {
+            id: "u-chat-1".into(),
+            message_id: "m-chat-1".into(),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "Can we inspect the local styles without touching the old task?".into(),
+            },
+            seq: 55,
+            updated_ms: crate::tasks::domain::now_ms() + 10_000,
+            ordinal: 55,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }];
+        let stored_bot = state.tasks.task(&bot_id).await.unwrap().unwrap();
+        assert_eq!(stored_bot.state, TaskState::Done);
+        assert_eq!(stored_bot.reopen_count, 0);
+        assert!(
+            !state
+                .tasks
+                .reopen_session(&state, &stored_bot, &follow_up_items)
+                .await,
+            "interactive HTTP prompt must never reopen the finished Bot task"
+        );
+        let after = state.tasks.task(&bot_id).await.unwrap().unwrap();
+        assert_eq!(after.state, TaskState::Done);
+        assert_eq!(after.reopen_count, 0);
+    }
+
+    #[tokio::test]
+    async fn bot_cross_agent_paged_history_bridges_active_and_prior_pageable_sessions_and_honors_if_seq(
+    ) {
+        use crate::agents::domain::{AgentPart, TimelineItem, TimelineRole};
+        use crate::orchestration::bots::store::{self as bot_store, Wrote};
+        use crate::orchestration::bots::NewBot;
+        use crate::orchestration::ReviewerSpec;
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        let make_messages = |prefix: &str, count: usize, base_ms: u64| -> Vec<TimelineItem> {
+            (0..count)
+                .map(|i| TimelineItem {
+                    id: format!("{prefix}-item-{i:03}"),
+                    message_id: format!("{prefix}-msg-{i:03}"),
+                    role: if i % 2 == 0 {
+                        TimelineRole::User
+                    } else {
+                        TimelineRole::Assistant
+                    },
+                    part: AgentPart::Text {
+                        text: format!("{prefix} message {i}"),
+                    },
+                    seq: (i + 1) as u64,
+                    updated_ms: base_ms + i as u64,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                })
+                .collect()
+        };
+
+        let pi_items = make_messages("pi", 90, 100);
+        let oc_items = make_messages("oc", 100, 500);
+
+        let state = state_with(vec![]).await;
+        let pi_mgr = Arc::new(crate::agents::manager::AgentManager::for_test(Arc::new(
+            PagedHeavyHistoryAgent::with_kind("pi", "pi-paged", pi_items),
+        )));
+        let oc_mgr = Arc::new(crate::agents::manager::AgentManager::for_test(Arc::new(
+            PagedHeavyHistoryAgent::with_kind("opencode", "oc-paged", oc_items),
+        )));
+        state.agent_runtime.attach_for_test(pi_mgr).await;
+        state.agent_runtime.attach_for_test(oc_mgr).await;
+        state
+            .agent_runtime
+            .record_session_route("pi-paged", "pi")
+            .await;
+        state
+            .agent_runtime
+            .record_session_route("oc-paged", "opencode")
+            .await;
+
+        let Wrote::Created(bot) = bot_store::create(
+            &state.db,
+            NewBot {
+                name: "PagedBot".into(),
+                role: String::new(),
+                spec: ReviewerSpec {
+                    agent: "opencode".into(),
+                    model: None,
+                    variant: None,
+                    machine: None,
+                },
+                fallback: Vec::new(),
+            },
+            "owner",
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Created");
+        };
+        bot_store::set_bot_home(&state.db, &bot.id, "pi", "pi-paged", "", 1)
+            .await
+            .unwrap();
+        bot_store::set_bot_home(&state.db, &bot.id, "opencode", "oc-paged", "", 1)
+            .await
+            .unwrap();
+
+        // Active `oc-paged` has 40 items > limit=25, so initial window serves active's newest 25 items.
+        let Json(win) = history_window_global(
+            State(state.clone()),
+            Path("oc-paged".into()),
+            Query(HistoryWindowQuery {
+                limit: Some(25),
+                grouped: true,
+                ..Default::default()
+            }),
+            device_headers(),
+        )
+        .await
+        .unwrap();
+        let win_rows = win["data"]["timeline"].as_array().unwrap();
+        assert_eq!(win_rows.len(), 25);
+        let mut cursor = win["data"]["history_cursor"].as_str().unwrap().to_owned();
+        assert!(
+            !cursor.starts_with("botprev:"),
+            "while active session still has older pages, cursor stays on active: {cursor}"
+        );
+
+        // `if_seq` unchanged check on the active cursor returns unchanged immediately.
+        let seq = win["data"]["seq"].as_u64().unwrap();
+        let Json(unchanged) = history_window_global(
+            State(state.clone()),
+            Path("oc-paged".into()),
+            Query(HistoryWindowQuery {
+                limit: Some(25),
+                cursor: Some(cursor.clone()),
+                if_seq: Some(seq),
+                grouped: true,
+                ..Default::default()
+            }),
+            device_headers(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unchanged["data"]["unchanged"], true);
+
+        // Page all the way up: must cross from `oc-paged` (100 items) -> divider (1) -> `pi-paged` (90 items) = 191 unique items!
+        let mut all_ids: HashSet<String> = win_rows
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect();
+        let mut saw_divider = false;
+        let mut saw_pi_item = false;
+        loop {
+            let Json(page) = history_page_global(
+                State(state.clone()),
+                Path("oc-paged".into()),
+                device_headers(),
+                Json(HistoryWindowQuery {
+                    cursor: Some(cursor.clone()),
+                    grouped: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let items = page["data"]["items"].as_array().unwrap();
+            if items.is_empty() {
+                assert_eq!(page["data"]["exhausted"], true);
+                break;
+            }
+            for item in items {
+                let id = item["id"].as_str().unwrap().to_owned();
+                if item["part"]["description"] == "Agent switched" {
+                    saw_divider = true;
+                }
+                if item["part"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("pi message "))
+                {
+                    saw_pi_item = true;
+                }
+                assert!(
+                    all_ids.insert(id),
+                    "duplicate item across active->prior page"
+                );
+            }
+            cursor = page["data"]["history_cursor"].as_str().unwrap().to_owned();
+        }
+        assert!(saw_divider, "expected Agent switched divider when bridging");
+        assert!(
+            saw_pi_item,
+            "expected pi-paged items after active exhausted"
+        );
+        assert_eq!(all_ids.len(), 191, "100 active + 1 divider + 90 prior");
     }
 }

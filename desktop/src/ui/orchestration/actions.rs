@@ -27,6 +27,7 @@ pub(super) enum Act {
     Pause,
     Freeze,
     SkipItem(String),
+    SkipAll,
     Cancel,
     /// Today's compact banner on a run whose review asked for changes:
     /// opens the inspector (a run without `attention`).
@@ -60,7 +61,7 @@ pub struct ControlPress {
 
 /// The gateway's action names, in the order their buttons are drawn: the
 /// primary ones first.
-const ORDER: [&str; 8] = [
+const ORDER: [&str; 9] = [
     "resume",
     "retry_item",
     "rework",
@@ -68,6 +69,7 @@ const ORDER: [&str; 8] = [
     "pause",
     "freeze",
     "skip_item",
+    "skip_all",
     "cancel",
 ];
 
@@ -96,6 +98,7 @@ pub(super) fn offered(s: &UiState, run: &MaoRun, place: Place) -> Vec<Act> {
                 "pause" => Act::Pause,
                 "freeze" => Act::Freeze,
                 "skip_item" => Act::SkipItem(item.clone()?),
+                "skip_all" => Act::SkipAll,
                 _ => Act::Cancel,
             })
         })
@@ -187,6 +190,7 @@ pub(super) fn buttons(s: &UiState, k: &Kit, run: &MaoRun, place: Place) -> Vec<E
                 Act::Pause => (tr(language, "Pause"), ButtonVariant::Neutral, "pause"),
                 Act::Freeze => (tr(language, "Freeze"), ButtonVariant::GhostMuted, "freeze"),
                 Act::SkipItem(_) => (tr(language, "Skip"), ButtonVariant::Neutral, "skip-item"),
+                Act::SkipAll => (tr(language, "Skip all"), ButtonVariant::Neutral, "skip-all"),
                 Act::Cancel => (tr(language, "Stop"), ButtonVariant::GhostMuted, "stop"),
                 Act::Review => (tr(language, "Review"), ButtonVariant::Submit, "review"),
                 Act::SwitchToFallback => (
@@ -324,6 +328,16 @@ pub(super) fn press_at(s: &mut UiState, run_id: &str, act: Act, now: std::time::
         Act::SkipItem(item) => {
             let path = format!("items/{item}/skip");
             call(s, run_id, &path, serde_json::json!({}), None, now);
+        }
+        Act::SkipAll => {
+            call(
+                s,
+                run_id,
+                "items/skip-all",
+                serde_json::json!({}),
+                None,
+                now,
+            );
         }
         Act::Review => open_run_inspector(s, run_id),
         Act::SwitchToFallback => {

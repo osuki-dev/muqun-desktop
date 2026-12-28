@@ -1118,6 +1118,7 @@ mod tests {
             forms: vec![],
             inbox: vec![],
             seq: 1,
+            earlier_exhausted: None,
         })
     }
     fn state() -> UiState {

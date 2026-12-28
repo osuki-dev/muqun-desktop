@@ -265,7 +265,11 @@ fn contains_absolute_path_hint(text: &str) -> bool {
 /// A session's directory as an image fence: it has to exist, be a directory,
 /// and not be the filesystem root.
 pub(crate) fn image_root(directory: &str) -> Option<PathBuf> {
-    let root = std::fs::canonicalize(directory.trim()).ok()?;
+    let trimmed = directory.trim();
+    if crate::agents::domain::session::is_fs_path_stalled(Path::new(trimmed)) {
+        return None;
+    }
+    let root = std::fs::canonicalize(trimmed).ok()?;
     (root.is_dir() && root.parent().is_some()).then_some(root)
 }
 

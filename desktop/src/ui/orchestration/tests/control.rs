@@ -494,3 +494,148 @@ fn gateway_text_is_one_safe_line() {
     assert_eq!(line.chars().count(), 160);
     assert!(line.ends_with('\u{2026}'));
 }
+
+#[test]
+fn skip_all_action_renders_and_posts_skip_all_command() {
+    let (mut s, mut rx) = state();
+    let run = run_with(
+        "o_multi",
+        "item_failed",
+        &[
+            "retry_item",
+            "skip_item",
+            "skip_all",
+            "cancel",
+            "requirement",
+        ],
+        MaoAttentionParams {
+            item: Some("t_1".into()),
+            title: Some("First failed bot".into()),
+            ..Default::default()
+        },
+    );
+    s.orchestration.runs = vec![run.clone()];
+    let k = Kit::neutral(false);
+
+    for place in [Place::Banner, Place::BannerCompact, Place::Detail] {
+        assert_eq!(
+            actions::offered(&s, &run, place),
+            [
+                Act::RetryItem("t_1".into()),
+                Act::SkipItem("t_1".into()),
+                Act::SkipAll,
+                Act::Cancel,
+            ],
+            "{place:?}"
+        );
+        assert_eq!(actions::buttons(&s, &k, &run, place).len(), 4);
+    }
+
+    actions::press(&mut s, "o_multi", Act::SkipAll);
+    let out = sent(&mut rx);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].computer, "peer-b");
+    assert_eq!(out[0].what, "POST o_multi/items/skip-all {}");
+}
+
+#[test]
+fn item_failed_banner_count_uses_authoritative_v2_items() {
+    use super::super::banner::{shown, Shown};
+    use super::super::wire::{MaoItem, MaoItemStatus, MaoV2};
+
+    let mut run = run_with(
+        "o_count",
+        "item_failed",
+        &["retry_item", "skip_item", "cancel"],
+        MaoAttentionParams {
+            item: Some("t_1".into()),
+            title: Some("Build web".into()),
+            ..Default::default()
+        },
+    );
+    // Authoritative v2 items: only 1 item is actually failed.
+    run.v2 = MaoV2 {
+        items: vec![
+            MaoItem {
+                task_id: "t_lead".into(),
+                role: "lead".into(),
+                status: MaoItemStatus {
+                    kind: "running".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            MaoItem {
+                task_id: "t_1".into(),
+                role: "bot".into(),
+                title: "Build web".into(),
+                status: MaoItemStatus {
+                    kind: "failed".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    // 14 historical failed subtasks/commands must NOT inflate the count to (1/14).
+    run.subtasks = (0..14)
+        .map(|i| MaoSubtaskView {
+            task_id: format!("t_old_{i}"),
+            kind: "command".into(),
+            state: "failed".into(),
+            ..MaoSubtaskView::default()
+        })
+        .collect();
+    match shown(&run, Language::En) {
+        Shown::Text(text) => {
+            assert_eq!(text, "Task failed: Build web");
+            assert!(!text.contains("(1/"), "{text}");
+        }
+        other => panic!("expected Text, got {other:?}"),
+    }
+
+    // Two failed v2 items show (1/2).
+    run.v2.items.push(MaoItem {
+        task_id: "t_2".into(),
+        role: "bot".into(),
+        title: "Build mobile".into(),
+        status: MaoItemStatus {
+            kind: "failed".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    match shown(&run, Language::En) {
+        Shown::Text(text) => assert_eq!(text, "Task failed: Build web (1/2)"),
+        other => panic!("expected Text, got {other:?}"),
+    }
+
+    // Legacy run without v2 items ignores superseded subtasks and commands.
+    run.v2.items.clear();
+    run.subtasks = vec![
+        MaoSubtaskView {
+            task_id: "t_cmd".into(),
+            kind: "command".into(),
+            state: "failed".into(),
+            ..MaoSubtaskView::default()
+        },
+        MaoSubtaskView {
+            task_id: "t_sup".into(),
+            kind: "delegation".into(),
+            state: "failed".into(),
+            superseded: true,
+            ..MaoSubtaskView::default()
+        },
+        MaoSubtaskView {
+            task_id: "t_1".into(),
+            kind: "delegation".into(),
+            state: "failed".into(),
+            ..MaoSubtaskView::default()
+        },
+    ];
+    match shown(&run, Language::En) {
+        Shown::Text(text) => assert_eq!(text, "Task failed: Build web"),
+        other => panic!("expected Text, got {other:?}"),
+    }
+}

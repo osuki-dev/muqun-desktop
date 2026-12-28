@@ -82,6 +82,9 @@ pub struct SkillInfo {
     /// `Skill.Info.autoinvoke`: the agent may activate this one by itself.
     #[serde(default)]
     pub autoinvoke: bool,
+    /// Local `SKILL.md` file path on the host when reported or resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 /// One model as a provider lists it.

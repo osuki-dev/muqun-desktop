@@ -135,15 +135,22 @@ impl MemoryMirror {
             }
             None => take_newest_blocks(state.timeline.ordered().rev(), limit, MAX_WINDOW_RAW_ROWS),
         };
+        let history_cursor = if unchanged {
+            cursor.map(str::to_owned)
+        } else if decoded.is_none()
+            && state.history_exhausted
+            && rows.first().map(|row| row.id.as_str())
+                == state.timeline.ordered().next().map(|row| row.id.as_str())
+        {
+            None
+        } else {
+            rows.first()
+                .map(|row| state.encode_cursor(row, Some(state.snapshot_state_seq)))
+        };
         Ok(HistoryWindow {
             unchanged,
             omit_cursor: false,
-            history_cursor: if unchanged {
-                cursor.map(str::to_owned)
-            } else {
-                rows.first()
-                    .map(|row| state.encode_cursor(row, Some(state.snapshot_state_seq)))
-            },
+            history_cursor,
             snapshot: AgentSessionSnapshot {
                 info: state.info.clone(),
                 timeline: rows.iter().map(|row| (*row).clone()).collect(),
@@ -151,6 +158,7 @@ impl MemoryMirror {
                 forms: state.forms.values().cloned().collect(),
                 inbox: state.inbox.clone(),
                 seq: state.current_seq,
+                earlier_exhausted: None,
             },
         })
     }
@@ -178,10 +186,15 @@ impl MemoryMirror {
         mut items: Vec<TimelineItem>,
         exhausted: bool,
     ) -> Result<HistoryPage, AgentError> {
-        let sessions = self.sessions.read().await;
-        let state = sessions.get(asid).ok_or(AgentError::HistoryCursorLost)?;
+        let mut sessions = self.sessions.write().await;
+        let state = sessions
+            .get_mut(asid)
+            .ok_or(AgentError::HistoryCursorLost)?;
         if state.decode_cursor(cursor)?.anchor != boundary.id {
             return Err(AgentError::HistoryCursorLost);
+        }
+        if exhausted {
+            state.history_exhausted = true;
         }
         let boundary = state.timeline.get(&boundary.id).unwrap_or(boundary);
         items.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
@@ -207,12 +220,17 @@ impl MemoryMirror {
         fetched: &[TimelineItem],
         exhausted: bool,
     ) -> Result<HistoryPage, AgentError> {
-        let sessions = self.sessions.read().await;
-        let state = sessions.get(asid).ok_or(AgentError::HistoryCursorLost)?;
+        let mut sessions = self.sessions.write().await;
+        let state = sessions
+            .get_mut(asid)
+            .ok_or(AgentError::HistoryCursorLost)?;
         // A fetch can advance the retained frontier. Check the epoch/removal
         // boundary against a token for the old row without requiring retention.
         if state.decode_cursor(cursor)?.anchor != boundary.id {
             return Err(AgentError::HistoryCursorLost);
+        }
+        if exhausted {
+            state.history_exhausted = true;
         }
         let boundary = state.timeline.get(&boundary.id).unwrap_or(boundary);
         let mut rows = take_newest_blocks(
@@ -374,18 +392,30 @@ impl MemoryMirror {
                         &perms,
                     )
                 };
+                let mut trimmed_older = false;
                 if grouped.len() > limit {
                     grouped.drain(..grouped.len() - limit);
+                    trimmed_older = true;
                 } else if !exhausted
+                    && !state.history_exhausted
                     && grouped.len() > 1
                     && matches!(grouped[0].part, AgentPart::ToolGroup(_))
                 {
                     grouped.remove(0);
+                    trimmed_older = true;
                 }
+                let before_wire_trim = grouped.len();
                 trim_blocks_to_wire_budget(&mut grouped, HARD_MAX_SLICE_BYTES, item_wire_bytes);
-                let next_cursor = grouped.first().map(|first| {
-                    state.encode_cursor_id(raw_anchor_id(first), Some(state.snapshot_state_seq))
-                });
+                if grouped.len() < before_wire_trim {
+                    trimmed_older = true;
+                }
+                let next_cursor = if state.history_exhausted && !trimmed_older {
+                    None
+                } else {
+                    grouped.first().map(|first| {
+                        state.encode_cursor_id(raw_anchor_id(first), Some(state.snapshot_state_seq))
+                    })
+                };
                 (grouped, next_cursor)
             }
         };
@@ -404,6 +434,7 @@ impl MemoryMirror {
                 forms: state.forms.values().cloned().collect(),
                 inbox: state.inbox.clone(),
                 seq: state.current_seq,
+                earlier_exhausted: None,
             },
         })
     }
@@ -429,6 +460,9 @@ impl MemoryMirror {
             .ok_or(AgentError::HistoryCursorLost)?;
         if state.decode_cursor(cursor)?.anchor != boundary.id {
             return Err(AgentError::HistoryCursorLost);
+        }
+        if exhausted {
+            state.history_exhausted = true;
         }
         let boundary_key = state
             .timeline
@@ -818,6 +852,7 @@ mod tests {
             forms: vec![],
             inbox: vec![],
             seq: 0,
+            earlier_exhausted: None,
         };
         let commit = HistoryCommit {
             order: [
@@ -1161,6 +1196,7 @@ mod tests {
                     forms: Vec::new(),
                     inbox: Vec::new(),
                     seq: 0,
+                    earlier_exhausted: None,
                 },
                 revision,
             )
@@ -1206,5 +1242,67 @@ mod tests {
             cursor = page.history_cursor.unwrap();
         }
         assert_eq!(seen.len(), total);
+    }
+
+    #[tokio::test]
+    async fn new_session_keeps_null_cursor_while_all_messages_fit_in_window() {
+        let plumbing = crate::tasks::transcript::Plumbing {
+            streaming: crate::tasks::transcript::Streaming(false),
+            task: false,
+        };
+        let mirror = MemoryMirror::for_agent("opencode");
+        let id = AgentSessionId("brand-new".into());
+        mirror
+            .update_session(crate::test_support::fake_session("brand-new", 1))
+            .await;
+        mirror.mark_history_initialized(&id).await;
+
+        // Empty newly created session returns null history_cursor in both raw and grouped modes.
+        let empty = mirror
+            .history_window(&id, None, WINDOW_ROWS, None)
+            .await
+            .unwrap();
+        assert!(empty.snapshot.timeline.is_empty());
+        assert_eq!(empty.history_cursor, None);
+        let empty_grouped = mirror
+            .history_window_grouped(&id, None, WINDOW_ROWS, None, false, plumbing)
+            .await
+            .unwrap();
+        assert!(empty_grouped.snapshot.timeline.is_empty());
+        assert_eq!(empty_grouped.history_cursor, None);
+
+        // Sending a few messages keeps history_cursor == None while everything fits in the window.
+        mirror
+            .upsert_timeline_items(&id, (0..6).map(row).collect())
+            .await;
+        let short = mirror
+            .history_window(&id, None, WINDOW_ROWS, None)
+            .await
+            .unwrap();
+        assert_eq!(short.snapshot.timeline.len(), 6);
+        assert_eq!(short.history_cursor, None);
+        let short_grouped = mirror
+            .history_window_grouped(&id, None, WINDOW_ROWS, None, false, plumbing)
+            .await
+            .unwrap();
+        assert_eq!(short_grouped.snapshot.timeline.len(), 6);
+        assert_eq!(short_grouped.history_cursor, None);
+
+        // Once messages exceed the window limit, a cursor is emitted so older rows can be paged.
+        mirror
+            .upsert_timeline_items(&id, (6..120).map(row).collect())
+            .await;
+        let paged = mirror
+            .history_window(&id, None, WINDOW_ROWS, None)
+            .await
+            .unwrap();
+        assert_eq!(paged.snapshot.timeline.len(), WINDOW_ROWS);
+        assert!(paged.history_cursor.is_some());
+        let paged_grouped = mirror
+            .history_window_grouped(&id, None, WINDOW_ROWS, None, false, plumbing)
+            .await
+            .unwrap();
+        assert_eq!(paged_grouped.snapshot.timeline.len(), WINDOW_ROWS);
+        assert!(paged_grouped.history_cursor.is_some());
     }
 }

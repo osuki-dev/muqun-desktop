@@ -19,7 +19,7 @@ use super::types::{
     Action, ActionOutcome, AttemptEnd, Decision, FailedAgent, FailingClaim, GateStatus, Hold,
     Input, Item, ItemStatus, Outgoing, PauseMode, PendingRun, Planned, QuotaWait, Requirement,
     ReviewOutcome, ReviewSettle, ReviewVerdict, ReviewerPick, Role, SeenTurn, SendMode, SettleNote,
-    Tier, Told, VerifyRun, WorkPurpose, WorkResult, WorkSpec,
+    Tier, Told, VerifyEscalation, VerifyRun, WorkPurpose, WorkResult, WorkSpec,
 };
 use crate::orchestration::Phase;
 
@@ -119,6 +119,7 @@ fn command_action(input: &Input) -> Option<&'static str> {
         Input::Cancel => "cancel",
         Input::RetryItem { .. } => "retry_item",
         Input::SkipItem { .. } => "skip_item",
+        Input::SkipAllFailed => "skip_all",
         _ => return None,
     })
 }
@@ -156,6 +157,11 @@ fn offered(state: &RunState, input: &Input, action: &str) -> bool {
                     .any(|item| &item.task_id == task_id && item.role != Role::Lead)
                 && state.lead_task_id.as_ref() != Some(task_id)
         }
+        Input::SkipAllFailed => state.items.iter().any(|item| {
+            matches!(item.status, ItemStatus::Failed { .. })
+                && item.role != Role::Lead
+                && state.lead_task_id.as_deref() != Some(item.task_id.as_str())
+        }),
         _ => true,
     }
 }
@@ -287,7 +293,10 @@ fn final_plan(items: &[Item], skipped: &[String], failing: &[String]) -> quality
     kept.extend(
         items
             .iter()
-            .filter(|item| !matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. }))
+            .filter(|item| {
+                !matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. })
+                    && !settled_as(item, &["escalated_failed"])
+            })
             .cloned(),
     );
     let mut plan = quality::final_plan(&kept);
@@ -369,6 +378,7 @@ impl Step {
                 if attention::finished_state(&self.state) {
                     return "ignored";
                 }
+                self.archive_stale_bot_failures_on_user_turn(true);
                 self.state.requirements.push(Requirement {
                     text: text.clone(),
                     at_ms: self.now,
@@ -394,6 +404,7 @@ impl Step {
             Input::Cancel => self.cancel(),
             Input::RetryItem { task_id, agent } => self.retry(task_id, agent.as_ref()),
             Input::SkipItem { task_id } => self.skip(task_id),
+            Input::SkipAllFailed => self.skip_all_failed(),
             Input::ItemCreated {
                 task_id,
                 role,
@@ -562,8 +573,9 @@ impl Step {
             .filter_map(|claim| {
                 let item = self.item(&claim.task_id)?;
                 Some(format!(
-                    "Verification failed: {} reported that `{}` did not pass.",
+                    "Verification failed: {} reported that `{}` did not pass (if it passes on the integrated branch, record `{}` with `passed: true` in `tasks.complete`).",
                     item.title.trim(),
+                    claim.command.trim(),
                     claim.command.trim()
                 ))
             })
@@ -571,11 +583,14 @@ impl Step {
         (!quoted.is_empty()).then(|| quoted.join(" "))
     }
 
-    /// Whether `claim` counts: its item works on (is not skipped or failed).
+    /// Whether `claim` counts: it has not been answered yet, and its item
+    /// works on (is not skipped or failed).
     fn claim_counts(&self, claim: &FailingClaim) -> bool {
-        self.item(&claim.task_id).is_some_and(|item| {
-            !matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. })
-        })
+        !claim.answered
+            && self.item(&claim.task_id).is_some_and(|item| {
+                !matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. })
+                    && !settled_as(item, &["escalated_failed"])
+            })
     }
 
     /// Whether `task_id` waits frozen for its "continue".
@@ -612,11 +627,14 @@ impl Step {
     }
 
     /// Keep the checks result of `task_id` reports, bounded: claims, never
-    /// run. A new result replaces the task's failing claims.
+    /// run. A new result replaces the task's failing claims; a passing claim
+    /// reported by the Lead on the integrated branch supersedes older Bot
+    /// failing claims for the same command.
     fn record_reported(&mut self, task_id: &str, result: Option<&WorkResult>) {
         let Some(result) = result else {
             return;
         };
+        let is_lead = self.lead_id().as_deref() == Some(task_id);
         let gates = &mut self.state.gates;
         gates
             .failing_claims
@@ -626,12 +644,14 @@ impl Step {
             if command.is_empty() {
                 continue;
             }
+            if is_lead && claim.passed == Some(true) {
+                gates
+                    .failing_claims
+                    .retain(|existing| !claim_command_matches(&existing.command, command));
+            }
             // A failure counts whatever its length: it is kept shortened.
             if claim.passed == Some(false) && gates.failing_claims.len() < MAX_REPORTED {
-                let shown = match command.char_indices().nth(MAX_REPORTED_CHARS) {
-                    Some((at, _)) => format!("{}...", &command[..at]),
-                    None => command.to_owned(),
-                };
+                let shown = shortened_claim_command(command);
                 gates.failing_claims.push(FailingClaim {
                     task_id: task_id.into(),
                     command: shown,
@@ -1618,7 +1638,122 @@ impl Step {
         }
     }
 
+    /// Record or clear the `items.len()` snapshot for a Bot item's
+    /// `verify_failed` escalation.
+    fn set_verify_escalation(&mut self, task_id: &str, items_len: usize) {
+        self.clear_verify_escalation(task_id);
+        self.state.gates.verify_escalations.push(VerifyEscalation {
+            task_id: task_id.into(),
+            items_len,
+        });
+    }
+
+    fn clear_verify_escalation(&mut self, task_id: &str) {
+        self.state
+            .gates
+            .verify_escalations
+            .retain(|entry| entry.task_id != task_id);
+    }
+
+    fn verify_escalation_len(&self, task_id: &str) -> Option<usize> {
+        self.state
+            .gates
+            .verify_escalations
+            .iter()
+            .find(|entry| entry.task_id == task_id)
+            .map(|entry| entry.items_len)
+    }
+
+    /// When the user sends a new instruction/requirement to the Lead, archive
+    /// stale prior-round Bot failures (`Failed` / `verify_failed`) as `Skipped`
+    /// so they never stay pinned in `Needs you` across user turns. If the Lead
+    /// itself was `Failed`, reset it so the new turn can run cleanly.
+    fn archive_stale_bot_failures_on_user_turn(&mut self, lead_running: bool) {
+        let lead_id = self.lead_id();
+        let mut archived = Vec::new();
+        for item in &mut self.state.items {
+            let is_lead =
+                item.role == Role::Lead || lead_id.as_deref() == Some(item.task_id.as_str());
+            if is_lead {
+                if matches!(item.status, ItemStatus::Failed { .. }) {
+                    item.status = if lead_running {
+                        ItemStatus::Running
+                    } else {
+                        ItemStatus::Settled {
+                            state: "done".into(),
+                        }
+                    };
+                }
+            } else if item.role == Role::Bot
+                && (matches!(item.status, ItemStatus::Failed { .. })
+                    || settled_as(item, &["verify_failed"]))
+            {
+                item.status = ItemStatus::Skipped;
+                archived.push(item.task_id.clone());
+            }
+        }
+        for task_id in archived {
+            self.clear_verify_escalation(&task_id);
+        }
+    }
+
+    /// Inspect `Role::Bot` items created after a `verify_failed` escalation
+    /// (`items[since_len..]`). Returns `(has_done, has_open)`.
+    fn newer_bot_state(&self, since_len: Option<usize>) -> (bool, bool) {
+        let Some(since) = since_len else {
+            return (false, false);
+        };
+        let mut has_done = false;
+        let mut has_open = false;
+        for item in self.state.items.iter().skip(since) {
+            if item.role != Role::Bot {
+                continue;
+            }
+            if settled_as(item, &["done", "idle_unconfirmed"]) {
+                has_done = true;
+            }
+            if holds_gate(item) {
+                has_open = true;
+            }
+        }
+        (has_done, has_open)
+    }
+
+    /// When a newer `Role::Bot` sub-task settles `done`, supersede any earlier
+    /// `verify_failed` Bot items whose escalation happened before this Bot was
+    /// created.
+    fn supersede_verify_failed_for(&mut self, done_task_id: &str) {
+        let Some(done_idx) = self
+            .state
+            .items
+            .iter()
+            .position(|item| item.task_id == done_task_id && item.role == Role::Bot)
+        else {
+            return;
+        };
+        let superseded: Vec<String> = self
+            .state
+            .items
+            .iter()
+            .filter(|item| {
+                item.role == Role::Bot
+                    && settled_as(item, &["verify_failed"])
+                    && self
+                        .verify_escalation_len(&item.task_id)
+                        .is_some_and(|since| done_idx >= since)
+            })
+            .map(|item| item.task_id.clone())
+            .collect();
+        for task_id in superseded {
+            if let Some(item) = self.item_mut(&task_id) {
+                item.status = ItemStatus::Skipped;
+            }
+            self.clear_verify_escalation(&task_id);
+        }
+    }
+
     fn requirement(&mut self, text: &str, lead_busy: bool) -> &'static str {
+        self.archive_stale_bot_failures_on_user_turn(false);
         let index = self.state.requirements.len();
         self.state.requirements.push(Requirement {
             text: text.into(),
@@ -1748,6 +1883,7 @@ impl Step {
         item.fix_rounds = 0;
         item.status = ItemStatus::Between;
         let attempt = item.attempt;
+        self.clear_verify_escalation(task_id);
         let failed = self.failed_for(task_id);
         // A retry is a new selection from current settings. An explicitly
         // named candidate is still checked at the actual start boundary.
@@ -1784,8 +1920,31 @@ impl Step {
             return "noop";
         };
         item.status = ItemStatus::Skipped;
+        self.clear_verify_escalation(task_id);
         self.work_settled();
         "skip_item"
+    }
+
+    fn skip_all_failed(&mut self) -> &'static str {
+        let lead_id = self.lead_id();
+        let mut skipped = Vec::new();
+        for item in &mut self.state.items {
+            if matches!(item.status, ItemStatus::Failed { .. })
+                && item.role != Role::Lead
+                && lead_id.as_deref() != Some(item.task_id.as_str())
+            {
+                item.status = ItemStatus::Skipped;
+                skipped.push(item.task_id.clone());
+            }
+        }
+        if skipped.is_empty() {
+            return "noop";
+        }
+        for task_id in skipped {
+            self.clear_verify_escalation(&task_id);
+        }
+        self.work_settled();
+        "skip_all"
     }
 
     // --- what the gateway reports ----------------------------------------
@@ -2016,14 +2175,33 @@ impl Step {
         // A change already counted when it came; what is left here is a
         // gate held over a pause.
         self.drop_gate(false);
-        let rechecks: Vec<(String, Vec<String>)> = self
+        let rechecks: Vec<(String, Vec<String>, Option<usize>)> = self
             .state
             .items
             .iter()
             .filter(|item| settled_as(item, &["verify_failed"]))
-            .map(|item| (item.task_id.clone(), item.spec.verify.clone()))
+            .map(|item| {
+                (
+                    item.task_id.clone(),
+                    item.spec.verify.clone(),
+                    self.verify_escalation_len(&item.task_id),
+                )
+            })
             .collect();
-        for (task_id, commands) in rechecks {
+        for (task_id, commands, since_len) in rechecks {
+            let (newer_done, newer_open) = self.newer_bot_state(since_len);
+            if newer_done {
+                if let Some(item) = self.item_mut(&task_id) {
+                    item.status = ItemStatus::Skipped;
+                }
+                self.clear_verify_escalation(&task_id);
+                continue;
+            }
+            if newer_open {
+                // Replacement Bot sub-task(s) delegated after this escalation
+                // are still running: do not fail the old worktree prematurely.
+                continue;
+            }
             let Some(item) = self.item_mut(&task_id) else {
                 continue;
             };
@@ -2033,6 +2211,7 @@ impl Step {
                     reason: "Its verification failed and it has no command to check it again."
                         .into(),
                 };
+                self.clear_verify_escalation(&task_id);
                 continue;
             }
             item.status = ItemStatus::Running;
@@ -2342,8 +2521,11 @@ impl Step {
         let Some(item) = self.item_mut(task_id) else {
             return "ignored";
         };
-        // A late report does not bring back what the person settled.
-        if matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. }) {
+        // A late report does not bring back what the person settled or what was
+        // already escalated as failed to the Lead.
+        if matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. })
+            || settled_as(item, &["escalated_failed"])
+        {
             return "recorded";
         }
         match task_state {
@@ -2376,6 +2558,7 @@ impl Step {
                 self.record_reported(task_id, result);
                 self.invalidate_gate();
                 if settles {
+                    self.supersede_verify_failed_for(task_id);
                     self.work_settled();
                     return "item_settled";
                 }
@@ -2424,6 +2607,7 @@ impl Step {
         }
         if n < item.attempt
             || matches!(item.status, ItemStatus::Failed { .. } | ItemStatus::Skipped)
+            || settled_as(item, &["escalated_failed"])
             // A repeat: the item already waits for its next agent.
             || (item.status == ItemStatus::Between && !frozen)
             || !matches!(end, AttemptEnd::Quota { .. } | AttemptEnd::Failed { .. })
@@ -2434,13 +2618,24 @@ impl Step {
         let authored = writes(item);
         let ended = item.agent.take();
         let failed = item.takeovers > MAX_TAKEOVERS;
-        item.status = if failed {
-            ItemStatus::Failed {
-                reason: format!("No model finished it after {MAX_TAKEOVERS} takeovers"),
-            }
-        } else {
-            ItemStatus::Between
-        };
+        let is_bot = item.role == Role::Bot;
+        let title = item.title.clone();
+        let lead = self.lead_id();
+        let escalate_to_lead = failed && is_bot && lead.as_deref().is_some_and(|l| l != task_id);
+        let reason = format!("No model finished it after {MAX_TAKEOVERS} takeovers");
+        if let Some(item) = self.item_mut(task_id) {
+            item.status = if escalate_to_lead {
+                ItemStatus::Settled {
+                    state: "escalated_failed".into(),
+                }
+            } else if failed {
+                ItemStatus::Failed {
+                    reason: reason.clone(),
+                }
+            } else {
+                ItemStatus::Between
+            };
+        }
         // A frozen item whose attempt ended needs a new agent, not "continue".
         self.state
             .outbox
@@ -2459,7 +2654,7 @@ impl Step {
             _ => {}
         }
         // The Lead has no live attempt: a pause after its turn is complete.
-        if self.lead_id().as_deref() == Some(task_id) {
+        if lead.as_deref() == Some(task_id) {
             if let Hold::Paused {
                 mode: PauseMode::AfterTurn,
                 settled,
@@ -2468,6 +2663,15 @@ impl Step {
             {
                 *settled = true;
             }
+        }
+        if escalate_to_lead {
+            self.clear_quota(task_id);
+            let lead = lead.expect("checked");
+            let text = format!(
+                "Item \"{title}\" ({task_id}) failed: {reason}. Decide: delegate a replacement, adjust your plan, or handle it yourself."
+            );
+            self.send(&lead, format!("ef.{task_id}.{n}"), text, SendMode::Turn);
+            return "item_escalated";
         }
         if failed {
             return "item_failed";
@@ -2633,10 +2837,13 @@ impl Step {
         }
     }
 
-    /// An item (the Lead's included) cannot be reached: it fails, so the
-    /// person sees it (row 13) and can retry it.
+    /// An item cannot be reached: for a `Role::Bot` when a Lead exists,
+    /// escalate to the Lead so it can replace or work around it; for the Lead
+    /// itself or when no Lead exists, fail the item so the person sees it
+    /// (row 13) and can retry it.
     fn unreachable(&mut self, task_id: &str, reason: String) -> &'static str {
-        let is_lead = self.lead_id().as_deref() == Some(task_id);
+        let lead = self.lead_id();
+        let is_lead = lead.as_deref() == Some(task_id);
         let item = if is_lead {
             self.lead_item()
         } else {
@@ -2645,8 +2852,30 @@ impl Step {
         let Some(item) = item else {
             return "recorded";
         };
-        if matches!(item.status, ItemStatus::Failed { .. } | ItemStatus::Skipped) {
+        if matches!(item.status, ItemStatus::Failed { .. } | ItemStatus::Skipped)
+            || settled_as(item, &["escalated_failed"])
+        {
             return "recorded";
+        }
+        if !is_lead && item.role == Role::Bot {
+            if let Some(lead) = lead {
+                let title = item.title.clone();
+                let attempt = item.attempt;
+                item.status = ItemStatus::Settled {
+                    state: "escalated_failed".into(),
+                };
+                self.clear_quota(task_id);
+                let text = format!(
+                    "Item \"{title}\" ({task_id}) failed: {reason}. Decide: delegate a replacement, adjust your plan, or handle it yourself."
+                );
+                self.send(
+                    &lead,
+                    format!("u.{task_id}.{attempt}"),
+                    text,
+                    SendMode::Turn,
+                );
+                return "item_escalated";
+            }
         }
         item.status = ItemStatus::Failed { reason };
         "item_failed"
@@ -2843,6 +3072,7 @@ impl Step {
     /// the Lead. Other items keep running either way.
     fn item_verified(&mut self, task_id: &str, failed: Option<&VerifyRun>) -> &'static str {
         let lead = self.lead_id();
+        let items_len = self.state.items.len();
         let Some(item) = self.item_mut(task_id) else {
             return "recorded";
         };
@@ -2855,7 +3085,9 @@ impl Step {
             item.status = ItemStatus::Settled {
                 state: "done".into(),
             };
+            self.clear_verify_escalation(task_id);
             self.clear_quota(task_id);
+            self.supersede_verify_failed_for(task_id);
             return self.item_checked("item_verified");
         }
         if item.status != ItemStatus::Running {
@@ -2865,6 +3097,8 @@ impl Step {
             item.status = ItemStatus::Settled {
                 state: "done".into(),
             };
+            self.clear_verify_escalation(task_id);
+            self.supersede_verify_failed_for(task_id);
             return self.item_checked("item_verified");
         };
         let what = failure_text(failed);
@@ -2879,6 +3113,7 @@ impl Step {
             item.status = ItemStatus::Failed {
                 reason: format!("{what} There is no Lead to decide what to do."),
             };
+            self.clear_verify_escalation(task_id);
             return "item_failed";
         };
         item.status = ItemStatus::Settled {
@@ -2888,6 +3123,7 @@ impl Step {
             "Item \"{}\" failed verification. {what} Decide: send it again, choose a strong model, or fix it yourself.",
             item.title
         );
+        self.set_verify_escalation(task_id, items_len);
         let index = self
             .state
             .gates
@@ -2901,20 +3137,42 @@ impl Step {
 
     /// The item the Lead chose to fix itself was checked again.
     fn rechecked(&mut self, task_id: &str, failed: Option<&VerifyRun>) -> &'static str {
+        let since_len = self.verify_escalation_len(task_id);
+        let (newer_done, newer_open) = if failed.is_some() {
+            self.newer_bot_state(since_len)
+        } else {
+            (false, false)
+        };
         let Some(item) = self.item_mut(task_id) else {
             return "recorded";
         };
         if item.status != ItemStatus::Running {
             return "recorded";
         }
-        item.status = match failed {
-            None => ItemStatus::Settled {
-                state: "done".into(),
-            },
-            Some(failed) => ItemStatus::Failed {
-                reason: format!("{} The Lead's turn did not fix it.", failure_text(failed)),
-            },
-        };
+        match failed {
+            None => {
+                item.status = ItemStatus::Settled {
+                    state: "done".into(),
+                };
+                self.clear_verify_escalation(task_id);
+                self.supersede_verify_failed_for(task_id);
+            }
+            Some(_) if newer_done => {
+                item.status = ItemStatus::Skipped;
+                self.clear_verify_escalation(task_id);
+            }
+            Some(_) if newer_open => {
+                item.status = ItemStatus::Settled {
+                    state: "verify_failed".into(),
+                };
+            }
+            Some(failed) => {
+                item.status = ItemStatus::Failed {
+                    reason: format!("{} The Lead's turn did not fix it.", failure_text(failed)),
+                };
+                self.clear_verify_escalation(task_id);
+            }
+        }
         self.item_checked("item_rechecked")
     }
 
@@ -2966,6 +3224,17 @@ impl Step {
             (None, GateStatus::Passed) => GateStatus::Passed,
             _ => GateStatus::Unverified,
         };
+        if let Some(curr) = current {
+            self.state.gates.failing_claims.retain(|claim| {
+                let Some(last_run) = final_runs
+                    .iter()
+                    .rfind(|run| claim_command_matches(&claim.command, &run.command))
+                else {
+                    return true;
+                };
+                !(last_run.exit_code == Some(0) && last_run.fingerprint.as_deref() == Some(curr))
+            });
+        }
         let claimed = self.claimed_failure();
         if status != GateStatus::Failed && claimed.is_none() {
             self.state.gates.verified = (status == GateStatus::Passed)
@@ -3026,6 +3295,19 @@ impl Step {
 /// of reviews started, which only grows (a given-back round is not reused).
 fn review_tag(gates: &super::types::Gates) -> String {
     format!("{}.{}", gates.generation, gates.reviews)
+}
+
+fn shortened_claim_command(command: &str) -> String {
+    match command.char_indices().nth(MAX_REPORTED_CHARS) {
+        Some((at, _)) => format!("{}...", &command[..at]),
+        None => command.to_owned(),
+    }
+}
+
+fn claim_command_matches(stored: &str, command: &str) -> bool {
+    let command = command.trim();
+    let stored = stored.trim();
+    stored == command || stored == shortened_claim_command(command)
 }
 
 fn requirement_text(text: &str) -> String {

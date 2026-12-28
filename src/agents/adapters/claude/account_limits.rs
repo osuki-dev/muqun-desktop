@@ -49,6 +49,25 @@ pub(crate) struct TestOverrides {
     pub credentials_path: Option<PathBuf>,
     pub usage_url: Option<String>,
     pub now_ms: Option<u64>,
+    pub settings_path: Option<PathBuf>,
+    pub nexus: Option<crate::agents::adapters::nexus_limits::TestOverrides>,
+}
+
+fn effective_nexus_overrides(
+    ov: &TestOverrides,
+) -> crate::agents::adapters::nexus_limits::TestOverrides {
+    let mut nexus = ov.nexus.clone().unwrap_or_default();
+    nexus.isolate_env = true;
+    if nexus.now_ms.is_none() {
+        nexus.now_ms = ov.now_ms;
+    }
+    if nexus.claude_config_dir.is_none() {
+        nexus.claude_config_dir = ov
+            .settings_path
+            .as_ref()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+    }
+    nexus
 }
 
 #[derive(Debug, Clone)]
@@ -520,6 +539,7 @@ pub(crate) fn map_oauth_usage_response(
         limits: vec![AccountLimit {
             id: "claude".into(),
             name: None,
+            provider_ids: Vec::new(),
             plan_type,
             model_id: None,
             credits,
@@ -540,6 +560,26 @@ pub(crate) async fn read_account_limits(
     let default_ov = TestOverrides::default();
     let ov = overrides.unwrap_or(&default_ov);
     let now_ms = ov.now_ms.unwrap_or_else(crate::tasks::domain::now_ms);
+
+    let nexus_ov = overrides.map(effective_nexus_overrides);
+    if crate::agents::adapters::nexus_limits::is_harness_active(
+        crate::agents::adapters::nexus_limits::Harness::Claude,
+        nexus_ov.as_ref(),
+    ) {
+        if let Some(mut limits) = crate::agents::adapters::nexus_limits::read_account_limits(
+            crate::agents::adapters::nexus_limits::Harness::Claude,
+            nexus_ov.as_ref(),
+        )
+        .await
+        {
+            for bucket in &mut limits.limits {
+                bucket.id = "default".into();
+                bucket.name = Some("Fireworks Nexus".into());
+                bucket.provider_ids.clear();
+            }
+            return limits;
+        }
+    }
 
     if signin_failure.is_some() {
         return AccountLimits::unavailable("not_authenticated");
@@ -817,6 +857,7 @@ fn project(state: &Value, signin_failure: Option<u64>) -> AccountLimits {
         limits: vec![AccountLimit {
             id: "claude".into(),
             name: None,
+            provider_ids: Vec::new(),
             plan_type: None,
             model_id: None,
             credits,
@@ -1108,6 +1149,7 @@ mod tests {
                 credentials_path: Some(cred_path),
                 usage_url: Some(format!("{base}/api/oauth/usage")),
                 now_ms: Some(now_ms),
+                ..Default::default()
             }),
         )
         .await;

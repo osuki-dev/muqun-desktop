@@ -84,7 +84,8 @@ enum OriginTarget {
 fn prompt_digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
     let body = crate::agents::ports::agent::prompt_display_body(text);
-    hex::encode(Sha256::digest(body.trim().as_bytes()))
+    let plain = crate::agents::skill_mentions::collapse_skill_blocks_to_plain(body);
+    hex::encode(Sha256::digest(plain.trim().as_bytes()))
 }
 
 fn now_ms() -> u64 {
@@ -259,6 +260,10 @@ struct SessionState {
     placeholder: bool,
     /// Metadata and live deltas do not prove that initial history was read.
     history_initialized: bool,
+    /// True once Gateway knows the retained mirror starts at the very beginning
+    /// of the session (either newly created with zero pre-existing history or
+    /// upstream paging reached exhaustion without subsequent trimming).
+    history_exhausted: bool,
     history_epoch: String,
     history_frontier: Option<TimelineItem>,
     history_gate: Arc<tokio::sync::Mutex<()>>,
@@ -285,6 +290,7 @@ impl SessionState {
             touched_ms: now_ms(),
             placeholder: false,
             history_initialized: false,
+            history_exhausted: false,
             history_epoch: uuid::Uuid::new_v4().to_string(),
             history_frontier: None,
             history_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -521,7 +527,11 @@ impl SessionState {
     /// `(message_id, ordinal)`, and message ids sort by creation, so the
     /// first keys are the oldest rows.
     fn trim_timeline(&mut self) {
+        let before = self.timeline.len();
         self.timeline.trim(MAX_TIMELINE_ITEMS);
+        if self.timeline.len() < before {
+            self.history_exhausted = false;
+        }
     }
 
     fn insert_item(&mut self, mut item: TimelineItem) {
@@ -1217,6 +1227,15 @@ impl MemoryMirror {
     pub(crate) async fn mark_history_initialized(&self, asid: &AgentSessionId) {
         if let Some(state) = self.sessions.write().await.get_mut(asid) {
             state.initialize_history();
+            state.history_exhausted = true;
+        }
+    }
+
+    /// Record that upstream history paging has no rows older than what is
+    /// already retained in the mirror.
+    pub(crate) async fn mark_history_exhausted(&self, asid: &AgentSessionId) {
+        if let Some(state) = self.sessions.write().await.get_mut(asid) {
+            state.history_exhausted = true;
         }
     }
 
@@ -2689,6 +2708,7 @@ impl MemoryMirror {
             }
         } else {
             state.timeline.clear();
+            state.history_exhausted = false;
         }
         for item in snapshot.timeline {
             state.insert_item(item);
@@ -2842,6 +2862,7 @@ impl SessionMirrorPort for MemoryMirror {
                 forms: state.forms.values().cloned().collect(),
                 inbox: state.inbox.clone(),
                 seq: state.current_seq,
+                earlier_exhausted: None,
             })
         })
     }
