@@ -1475,6 +1475,37 @@ on:
     #[test]
     fn cjk_math_formulas_rasterize_with_theme_ink_and_non_overlapping_width() {
         let warm_ink = rune::Color::srgb_u8(148, 52, 42);
+        // Bundled KaTeX glyphs always rasterize even on minimal headless Linux CI images
+        // that only install `fonts-dejavu-core` without a system CJK fallback font.
+        let (latin_w, latin_h, latin_rgba) = rune_kit::math::render_rgba_for_proof(
+            r"\text{Margin}=\frac{\text{Profit}}{\text{Cost}}\times100\%",
+            true,
+            14.0,
+            warm_ink,
+            2.0,
+        )
+        .expect("bundled KaTeX formula must always rasterize");
+        assert!(latin_w >= 200 && latin_h >= 24);
+        let (latin_chunks, _) = latin_rgba.as_chunks::<4>();
+        let mut latin_ink = 0usize;
+        for px in latin_chunks {
+            if px[3] > 32 {
+                latin_ink += 1;
+                assert!(
+                    px[0] > px[1].saturating_add(40) && px[0] > px[2].saturating_add(40),
+                    "expected bundled math ink pixel to adopt theme color: {px:?}"
+                );
+            }
+        }
+        assert!(latin_ink > 100);
+
+        if rune_kit::math::render_rgba_for_proof(r"\text{中}", false, 14.0, warm_ink, 2.0).is_none()
+        {
+            // Host has no system CJK fallback font installed (e.g. minimal Ubuntu CI container);
+            // graceful `None` fallback is expected so Markdown renders raw readable text instead of tofu.
+            return;
+        }
+
         let cases: &[(&str, bool, u32)] = &[
             (
                 r"\text{利润率}=\frac{\text{利润}}{\text{成本}}\times100\%",
@@ -1603,10 +1634,25 @@ on:
             math_rev: u64,
         }
 
-        let body = concat!(
-            "设原价为 $1$，利润为 $(1+\\text{百分比})$，核心公式：\n\n",
-            "$$\\text{利润率}=\\frac{\\text{利润}}{\\text{实际成本}}\\times 100\\%$$"
-        );
+        let has_cjk_font = rune_kit::math::render_rgba_for_proof(
+            r"\text{中}",
+            false,
+            14.0,
+            rune::Color::srgb_u8(148, 52, 42),
+            2.0,
+        )
+        .is_some();
+        let body = if has_cjk_font {
+            concat!(
+                "设原价为 $1$，利润为 $(1+\\text{百分比})$，核心公式：\n\n",
+                "$$\\text{利润率}=\\frac{\\text{利润}}{\\text{实际成本}}\\times 100\\%$$"
+            )
+        } else {
+            concat!(
+                "Let base price be $1$, factor be $(1+\\text{rate})$, core formula:\n\n",
+                "$$\\text{Margin}=\\frac{\\text{Profit}}{\\text{ActualCost}}\\times 100\\%$$"
+            )
+        };
         let client = rune_kit::math::Client::default();
         let mut rt = Runtime::new(
             State { body, math_rev: 0 },
