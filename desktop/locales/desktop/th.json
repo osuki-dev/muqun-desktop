@@ -1790,5 +1790,7 @@
   "MCP capability": "ความสามารถ MCP",
   "Continue with another agent": "ดำเนินการต่อด้วยเอเจนต์อื่น",
   "Handed over to another agent": "ส่งต่อให้เอเจนต์อื่นแล้ว",
-  "Sign-in expired": "การลงชื่อเข้าใช้หมดอายุ"
+  "Sign-in expired": "การลงชื่อเข้าใช้หมดอายุ",
+  "Stop the current turn before handing over": "โปรดหยุดรอบที่กำลังทำงานก่อนส่งต่อ",
+  "Cannot route handover to target computer": "ไม่สามารถกำหนดเส้นทางการส่งต่อไปยังคอมพิวเตอร์ปลายทางได้"
 }

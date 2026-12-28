@@ -1790,5 +1790,7 @@
   "MCP capability": "Capacidade MCP",
   "Continue with another agent": "Continuar com outro agente",
   "Handed over to another agent": "Transferido para outro agente",
-  "Sign-in expired": "Sessão expirada"
+  "Sign-in expired": "Sessão expirada",
+  "Stop the current turn before handing over": "Pare o turno atual antes de transferir",
+  "Cannot route handover to target computer": "Não foi possível encaminhar a transferência para o computador de destino"
 }

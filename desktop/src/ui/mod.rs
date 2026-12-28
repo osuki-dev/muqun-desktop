@@ -6663,7 +6663,11 @@ impl UiState {
                     }
                 }
                 Update::Ui(action) => self.on_action(action),
-                Update::Detail { asid, result } => self.on_detail(asid, result),
+                Update::Detail { asid, result } => {
+                    let comp = self.current_computer().to_string();
+                    orchestration::on_pending_handover_detail(self, &comp, &asid, &result);
+                    self.on_detail(asid, result);
+                }
                 Update::RemoteFileLoaded {
                     computer,
                     path,
@@ -7855,6 +7859,7 @@ impl UiState {
         if tracked {
             orchestration::on_session_status(self, &asid, snapshot.info.status);
         }
+        orchestration::on_pending_handover_snapshot(self, &computer, &asid);
         if !focused {
             return;
         }
@@ -8323,6 +8328,7 @@ impl UiState {
                 }
             }
             Update::Detail { asid, result } => {
+                orchestration::on_pending_handover_detail(self, &computer, &asid, &result);
                 if self.session_open_on_computer(&computer, &asid) {
                     self.on_detail(asid, result);
                 }

@@ -460,6 +460,7 @@ pub fn dispatch_gateway_start(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_gateway_start_with_computers(
     s: &mut UiState,
@@ -491,7 +492,38 @@ pub fn dispatch_gateway_start_with_computers(
             mode: coder_mode.map(str::to_string),
             asid: existing_asid.map(str::to_string),
             computer: None,
+            machine: None,
             explicit_lead: existing_asid.is_none() && coder_model.is_some(),
+        },
+        message,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gateway_handover_start(
+    s: &mut UiState,
+    pending_asid: &str,
+    token: u64,
+    prompt: &str,
+    cwd: &str,
+    coder_agent: &str,
+    coder_model: Option<&ModelRef>,
+    coder_mode: Option<&str>,
+    machine: Option<String>,
+) -> bool {
+    let message = ShepherdMessage::new(token, prompt.to_string(), Vec::new(), Vec::new(), None);
+    send_start(
+        s,
+        StartTarget {
+            pending: pending_asid.to_string(),
+            cwd: cwd.to_string(),
+            agent: coder_agent.to_string(),
+            model: coder_model.cloned(),
+            mode: coder_mode.map(str::to_string),
+            asid: None,
+            computer: None,
+            machine,
+            explicit_lead: true,
         },
         message,
     )
@@ -528,6 +560,7 @@ pub fn dispatch_gateway_start_from_home(
             mode: coder_mode.map(str::to_string),
             asid: None,
             computer: None,
+            machine: None,
             explicit_lead,
         },
         message,
@@ -592,7 +625,11 @@ struct StartTarget {
     /// The computer a held start was typed for; else that of `asid`, or
     /// the one shown.
     computer: Option<String>,
-    /// True when the user explicitly chose the agent, model, or effort on Home.
+    /// Explicit peer computer name (`Start.machine`) when the Lead itself is
+    /// placed on a linked computer.
+    machine: Option<String>,
+    /// True when the user explicitly chose the agent, model, or effort on Home
+    /// (or selected a specific handover target).
     explicit_lead: bool,
 }
 
@@ -650,7 +687,7 @@ enum HeldMessage {
         message: ShepherdMessage,
     },
     Start {
-        start: StartTarget,
+        start: Box<StartTarget>,
         message: ShepherdMessage,
     },
 }
@@ -1001,6 +1038,7 @@ fn release_held(s: &mut UiState, computer: &str) {
                 }
             }
             HeldMessage::Start { start, message } => {
+                let start = *start;
                 let pending = start.pending.clone();
                 let asid = start.asid.clone();
                 let unsent = message.clone();
@@ -1158,16 +1196,11 @@ pub(super) fn expire_unanswered(
         };
         let detail = Some("The computer is not connected".to_string());
         match held.what {
-            HeldMessage::Session { asid, message }
-            | HeldMessage::Start {
-                start: StartTarget {
-                    asid: Some(asid), ..
-                },
-                message,
-            } => fail_unsent(s, &asid, message, detail),
-            HeldMessage::Start { start, .. } => {
-                fail_home_start(s, &start.pending, token, None, detail)
-            }
+            HeldMessage::Session { asid, message } => fail_unsent(s, &asid, message, detail),
+            HeldMessage::Start { start, message } => match start.asid {
+                Some(asid) => fail_unsent(s, &asid, message, detail),
+                None => fail_home_start(s, &start.pending, token, None, detail),
+            },
         }
     }
     next
@@ -1357,6 +1390,7 @@ fn start_in_session(s: &mut UiState, asid: &str, message: ShepherdMessage) -> bo
         mode: info.as_ref().and_then(|i| i.mode.clone()),
         asid: Some(asid.to_string()),
         computer: None,
+        machine: None,
         explicit_lead: false,
     };
     send_start(s, start, message)
@@ -1400,15 +1434,18 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
         return false;
     }
     let computer = crate::config::normalize_active_computer(&computer);
+    if s.orchestration.intake.no_orchestration.contains(&computer) {
+        return false;
+    }
     let trimmed_cwd = start.cwd.trim().to_string();
     if trimmed_cwd.is_empty() {
         return false;
     }
     if !reported(s, &computer) {
-        let start = StartTarget {
+        let start = Box::new(StartTarget {
             computer: Some(computer.clone()),
             ..start
-        };
+        });
         hold(s, computer, HeldMessage::Start { start, message });
         return true;
     }
@@ -1457,9 +1494,7 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
     // A gateway that routes messages picks the Lead and the review itself;
     // an older one needs both named, as before.
     if !gateway_routes(s, &computer) {
-        let promoted_lead = start
-            .asid
-            .is_none()
+        let promoted_lead = (start.asid.is_none() && !start.explicit_lead)
             .then(|| resolve_shepherd_lead_for_new_start(s, &start.agent, start.model.as_ref()))
             .flatten();
         let lead_agent = promoted_lead
@@ -1491,6 +1526,14 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
             }
         }
     }
+    if let Some(machine) = start
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        body["machine"] = serde_json::json!(machine);
+    }
     if !message.computer_ids.is_empty() {
         body["computer_ids"] = serde_json::json!(message.computer_ids);
     }
@@ -1513,6 +1556,19 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
         message,
     );
     true
+}
+
+fn outgoing_targets_remote_machine(out: Option<&Outgoing>) -> bool {
+    let Some(out) = out else {
+        return false;
+    };
+    let crate::hub::OrchestrationRequest::Start(ref body) = out.request else {
+        return false;
+    };
+    body.get("machine")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case(&out.computer))
 }
 
 /// Send `message` as the ordinary prompt it was typed as.
@@ -2295,6 +2351,12 @@ pub fn on_gateway_orchestration(
                 let intake = &mut s.orchestration.intake;
                 intake.routing.remove(&key);
                 intake.no_orchestration.insert(key);
+                if outgoing_targets_remote_machine(out.as_ref()) {
+                    if let Some((pending_asid, token)) = pending_start {
+                        fail_home_start(s, &pending_asid, token, None, Some(err.message));
+                    }
+                    return;
+                }
                 if let Some(Outgoing {
                     route: Route::Start { target, .. },
                     message,
@@ -2386,6 +2448,19 @@ pub fn on_gateway_orchestration(
         // How a gateway that routes messages took this one.
         match payload.get("routed").and_then(|v| v.as_str()) {
             Some("plain") => {
+                if outgoing_targets_remote_machine(out.as_ref()) {
+                    fail_home_start(
+                        s,
+                        pending_asid,
+                        *token,
+                        None,
+                        Some(tr(
+                            s.cfg.general.language,
+                            "Cannot route handover to target computer",
+                        )),
+                    );
+                    return;
+                }
                 if let Some(Outgoing {
                     route: Route::Start { target, .. },
                     message,

@@ -1006,6 +1006,20 @@ pub enum SwitchReasonKind {
     Manual,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingHandover {
+    pub computer: String,
+    pub source_asid: String,
+    pub fallback: MaoRole,
+    pub reason_kind: SwitchReasonKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoverCandidate {
+    pub role: MaoRole,
+    pub routable: bool,
+}
+
 pub fn is_auth_or_login_expired_error(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1078,6 +1092,31 @@ fn is_cli_quota_limit_notice(text: &str) -> bool {
         || lower.starts_with("rate limit exceeded")
 }
 
+/// Recognizable CLI / adapter auth or quota error chunk that should be stripped
+/// from handover progress without discarding normal technical prose that happens
+/// to mention words like "quota" or "401 unauthorized".
+fn is_error_notice_text_chunk(text: &str) -> bool {
+    if !is_short_plain_cli_notice(text) {
+        return false;
+    }
+    if is_cli_auth_expiry_notice(text) || is_cli_quota_limit_notice(text) {
+        return true;
+    }
+    let lower = text.trim().to_ascii_lowercase();
+    (lower.starts_with("error:")
+        || lower.starts_with("api error")
+        || lower.starts_with("http 429")
+        || lower.starts_with("http 401")
+        || lower.starts_with("status 429")
+        || lower.starts_with("status 401")
+        || lower.starts_with("429 ")
+        || lower.starts_with("401 ")
+        || lower.starts_with("rate_limit_error")
+        || lower.starts_with("insufficient_quota"))
+        && (is_auth_or_login_expired_error(text)
+            || muqun_gateway::orchestration::is_quota_or_capacity_error(text))
+}
+
 fn agent_limits_not_authenticated(s: &UiState, agent_id: &str) -> bool {
     let Some(limits) = s
         .account_limits
@@ -1100,12 +1139,10 @@ fn agent_limits_not_authenticated(s: &UiState, agent_id: &str) -> bool {
         )
 }
 
-fn latest_meaningful_assistant_progress(
-    timelines: &HashMap<String, super::timeline::SessionTimeline>,
-    asid: &str,
-) -> Option<String> {
-    let tl = timelines.get(asid)?;
-    let last_item = tl.items.iter().rev().find(|item| {
+fn latest_meaningful_assistant_progress_items(
+    items: &[muqun_gateway::agents::TimelineItem],
+) -> Option<(usize, String)> {
+    let (last_valid_idx, last_item) = items.iter().enumerate().rev().find(|(_, item)| {
         if item.role != TimelineRole::Assistant {
             return false;
         }
@@ -1113,24 +1150,168 @@ fn latest_meaningful_assistant_progress(
             return false;
         };
         let t = text.trim();
-        !t.is_empty()
-            && !is_auth_or_login_expired_error(t)
-            && !muqun_gateway::orchestration::is_quota_or_capacity_error(t)
+        !t.is_empty() && !is_error_notice_text_chunk(t)
     })?;
     let target_msg = &last_item.message_id;
     let mut combined = String::new();
-    for item in &tl.items {
+    for item in &items[..=last_valid_idx] {
         if item.role == TimelineRole::Assistant && &item.message_id == target_msg {
             if let AgentPart::Text { text: chunk } = &item.part {
-                if !combined.is_empty() && !chunk.is_empty() {
+                let t = chunk.trim();
+                if t.is_empty() || is_error_notice_text_chunk(t) {
+                    continue;
+                }
+                if !combined.is_empty() {
                     combined.push('\n');
                 }
-                combined.push_str(chunk);
+                combined.push_str(t);
             }
         }
     }
     let trimmed = combined.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    (!trimmed.is_empty()).then(|| (last_valid_idx, trimmed.to_owned()))
+}
+
+fn collect_user_turns(items: &[muqun_gateway::agents::TimelineItem]) -> Vec<(usize, String)> {
+    let mut turns: Vec<(String, usize, String)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if item.role != TimelineRole::User {
+            continue;
+        }
+        let AgentPart::Text { text } = &item.part else {
+            continue;
+        };
+        let t = text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !item.message_id.is_empty()
+            && turns
+                .last()
+                .is_some_and(|(msg_id, _, _)| msg_id == &item.message_id)
+        {
+            if let Some((_, last_idx, body)) = turns.last_mut() {
+                *last_idx = idx;
+                body.push('\n');
+                body.push_str(t);
+            }
+        } else {
+            turns.push((item.message_id.clone(), idx, t.to_owned()));
+        }
+    }
+    turns
+        .into_iter()
+        .map(|(_, idx, body)| (idx, body))
+        .collect()
+}
+
+fn build_handover_conversation_context(
+    items: &[muqun_gateway::agents::TimelineItem],
+    fallback_title: &str,
+    prev_name: &str,
+) -> (String, String) {
+    let user_turns = collect_user_turns(items);
+    let latest_progress = latest_meaningful_assistant_progress_items(items);
+    let default_goal = {
+        let t = fallback_title.trim();
+        if t.is_empty() {
+            "Continue current development task".to_string()
+        } else {
+            t.to_string()
+        }
+    };
+
+    if user_turns.is_empty() {
+        let mut ctx = default_goal.clone();
+        if let Some((_, prog)) = latest_progress {
+            ctx.push_str(&format!(
+                "\n\nLatest progress from {prev_name}:\n{}",
+                concise_excerpt(&prog, 900)
+            ));
+        }
+        return (default_goal, ctx);
+    }
+
+    let first_goal = concise_excerpt(&user_turns[0].1, 1200);
+    if user_turns.len() == 1 {
+        let (user_idx, _) = user_turns[0];
+        let mut ctx = first_goal.clone();
+        match latest_progress {
+            Some((asst_idx, prog)) if asst_idx > user_idx => {
+                ctx.push_str(&format!(
+                    "\n\nLatest progress from {prev_name}:\n{}",
+                    concise_excerpt(&prog, 900)
+                ));
+            }
+            Some((_, prog)) => {
+                ctx.push_str(&format!(
+                    "\n\nPrior progress from {prev_name}:\n{}\n\nNote: {prev_name} stopped before completing the request above.",
+                    concise_excerpt(&prog, 900)
+                ));
+            }
+            None => {
+                ctx.push_str(&format!(
+                    "\n\nNote: {prev_name} stopped before producing a valid response to this request."
+                ));
+            }
+        }
+        return (first_goal, ctx);
+    }
+
+    let mut ctx = format!("Original task:\n{}", concise_excerpt(&user_turns[0].1, 600));
+    let mid_slice = &user_turns[1..user_turns.len() - 1];
+    if !mid_slice.is_empty() {
+        let start = mid_slice.len().saturating_sub(4);
+        ctx.push_str("\n\nFollow-up instructions & constraints:");
+        for (_, mid_text) in &mid_slice[start..] {
+            ctx.push_str(&format!("\n- {}", concise_excerpt(mid_text, 360)));
+        }
+    }
+
+    let (last_user_idx, latest_user_text) = &user_turns[user_turns.len() - 1];
+    let latest_unanswered = latest_progress
+        .as_ref()
+        .is_none_or(|(asst_idx, _)| *asst_idx < *last_user_idx);
+    match (&latest_progress, latest_unanswered) {
+        (Some((_, prog)), true) => {
+            ctx.push_str(&format!(
+                "\n\nPrior progress from {prev_name} (before latest request):\n{}",
+                concise_excerpt(prog, 900)
+            ));
+            ctx.push_str(&format!(
+                "\n\nLatest user request (unanswered — {prev_name} stopped before completing this request; address this next while respecting all earlier constraints):\n{}",
+                concise_excerpt(latest_user_text, 1200)
+            ));
+        }
+        (Some((_, prog)), false) => {
+            ctx.push_str(&format!(
+                "\n\nLatest user request:\n{}",
+                concise_excerpt(latest_user_text, 1200)
+            ));
+            ctx.push_str(&format!(
+                "\n\nLatest progress from {prev_name}:\n{}",
+                concise_excerpt(prog, 900)
+            ));
+        }
+        (None, _) => {
+            ctx.push_str(&format!(
+                "\n\nLatest user request (unanswered — {prev_name} stopped before completing this request):\n{}",
+                concise_excerpt(latest_user_text, 1200)
+            ));
+        }
+    }
+    (first_goal, ctx)
+}
+
+fn is_session_running_turn(
+    s: &UiState,
+    asid: &str,
+    info: &muqun_gateway::agents::AgentSessionInfo,
+) -> bool {
+    matches!(
+        info.status,
+        AgentSessionStatus::Busy | AgentSessionStatus::Retry
+    ) || s.session_busy(asid)
 }
 
 fn session_switch_banner_reason(s: &UiState, asid: &str) -> Option<(SwitchReasonKind, String)> {
@@ -1138,6 +1319,9 @@ fn session_switch_banner_reason(s: &UiState, asid: &str) -> Option<(SwitchReason
         return None;
     }
     let info = s.session_by_id(asid)?;
+    if is_session_running_turn(s, asid, info) {
+        return None;
+    }
     if let Some(reason) = agent_limits_exhausted(s, &info.agent_id, info.model.as_ref()) {
         return Some((SwitchReasonKind::Quota, reason));
     }
@@ -1156,12 +1340,6 @@ fn session_switch_banner_reason(s: &UiState, asid: &str) -> Option<(SwitchReason
         {
             return Some((SwitchReasonKind::Quota, concise_excerpt(&err.message, 120)));
         }
-    }
-    if matches!(
-        info.status,
-        AgentSessionStatus::Busy | AgentSessionStatus::Retry
-    ) {
-        return None;
     }
     if let Some(tl) = s.timelines.get(asid) {
         // Inspect the trailing non-empty Text / Status item of the finished turn:
@@ -1216,40 +1394,118 @@ fn desktop_fallback_rank(agent: &str) -> u8 {
     }
 }
 
-/// Ordered healthy alternative agents that can take over `current_agent`'s
-/// session right now (configured `shepherd_pool` first, then `agent_pool`,
-/// then other attached usable agents on this computer), deduplicated to one
-/// best `MaoRole` per target agent so menus stay crisp.
-pub fn available_handover_roles(s: &UiState, current_agent: &str) -> Vec<MaoRole> {
-    let mut out: Vec<MaoRole> = Vec::new();
-    let mut seen_agents: HashSet<String> = HashSet::new();
+fn role_remote_machine<'a>(s: &UiState, role: &'a MaoRole) -> Option<&'a str> {
+    let m = role.machine.as_deref()?.trim();
+    if m.is_empty() {
+        return None;
+    }
+    let cur = s.current_computer();
+    if m.eq_ignore_ascii_case(cur)
+        || (cur == "local"
+            && (m.eq_ignore_ascii_case("local")
+                || m.eq_ignore_ascii_case("self")
+                || (!s.hub_label.trim().is_empty() && m.eq_ignore_ascii_case(s.hub_label.trim()))
+                || s.local_computer_name
+                    .as_deref()
+                    .is_some_and(|local| m.eq_ignore_ascii_case(local.trim()))))
+    {
+        None
+    } else {
+        Some(m)
+    }
+}
+
+fn is_remote_machine_routable_for_session(
+    s: &UiState,
+    asid: Option<&str>,
+    role: &MaoRole,
+    remote_machine: &str,
+) -> bool {
+    if !plugin_enabled(s) || !gateway_dispatch_available(s) {
+        return false;
+    }
+    if !settings_view::agent_supports_remote_peer_session(&role.agent) {
+        return false;
+    }
+    if let Some(id) = asid {
+        let has_cwd = s
+            .session_by_id(id)
+            .and_then(|i| i.directory.as_deref())
+            .is_some_and(|d| !d.trim().is_empty());
+        if !has_cwd {
+            return false;
+        }
+    }
+    if !s.peers.is_empty() {
+        let peer_ok = s.peers.iter().any(|p| {
+            !p.current
+                && p.reachable
+                && !p.revoked
+                && (p.name.eq_ignore_ascii_case(remote_machine)
+                    || p.server_id.eq_ignore_ascii_case(remote_machine))
+        });
+        if !peer_ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_local_role_healthy(s: &UiState, agent: &str, model: Option<&ModelRef>) -> bool {
+    s.agents
+        .iter()
+        .any(|a| a.id.eq_ignore_ascii_case(agent) && Standing::of(a) == Standing::Usable)
+        && agent_limits_exhausted(s, agent, model).is_none()
+        && !agent_limits_not_authenticated(s, agent)
+}
+
+/// Ordered candidate agents for the "Continue with another agent" menu on
+/// `asid` (configured `shepherd_pool` first, then `agent_pool`, then other
+/// attached usable agents on this computer). Unroutable remote pool entries
+/// remain visible as `routable: false` so menus render them disabled rather
+/// than silently dropping or rerouting them to the local machine.
+pub fn handover_menu_candidates_for_session(
+    s: &UiState,
+    asid: Option<&str>,
+    current_agent: &str,
+) -> Vec<HandoverCandidate> {
+    let mut out: Vec<HandoverCandidate> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
     let pools = [&s.cfg.ui.mao.shepherd_pool, &s.cfg.ui.mao.agent_pool];
     for pool in pools {
         for entry in pool {
             let agent_trimmed = entry.agent.trim();
-            if agent_trimmed.is_empty() || agent_trimmed.eq_ignore_ascii_case(current_agent) {
+            if agent_trimmed.is_empty() {
                 continue;
             }
-            if entry.machine.is_none()
-                && !s.agents.iter().any(|a| {
-                    a.id.eq_ignore_ascii_case(agent_trimmed) && Standing::of(a) == Standing::Usable
-                })
-            {
+            let role = MaoRole {
+                agent: agent_trimmed.to_owned(),
+                model: entry.model.clone(),
+                machine: entry.machine.clone(),
+            };
+            let remote = role_remote_machine(s, &role);
+            if remote.is_none() && agent_trimmed.eq_ignore_ascii_case(current_agent) {
                 continue;
             }
-            if entry.machine.is_none()
-                && (agent_limits_exhausted(s, agent_trimmed, entry.model.as_ref()).is_some()
-                    || agent_limits_not_authenticated(s, agent_trimmed))
-            {
-                continue;
-            }
-            let lower = agent_trimmed.to_ascii_lowercase();
-            if seen_agents.insert(lower) {
-                out.push(MaoRole {
-                    agent: agent_trimmed.to_owned(),
-                    model: entry.model.clone(),
-                    machine: entry.machine.clone(),
-                });
+            let routable = match remote {
+                Some(remote_m) => is_remote_machine_routable_for_session(s, asid, &role, remote_m),
+                None => {
+                    if !is_local_role_healthy(s, agent_trimmed, entry.model.as_ref()) {
+                        continue;
+                    }
+                    true
+                }
+            };
+            let dedup_key = match remote {
+                Some(m) => format!(
+                    "{}@{}",
+                    agent_trimmed.to_ascii_lowercase(),
+                    m.to_ascii_lowercase()
+                ),
+                None => agent_trimmed.to_ascii_lowercase(),
+            };
+            if seen_keys.insert(dedup_key) {
+                out.push(HandoverCandidate { role, routable });
             }
         }
     }
@@ -1259,7 +1515,7 @@ pub fn available_handover_roles(s: &UiState, current_agent: &str) -> Vec<MaoRole
             continue;
         }
         let lower = agent.id.to_ascii_lowercase();
-        if seen_agents.contains(&lower) {
+        if seen_keys.contains(&lower) {
             continue;
         }
         if agent_limits_exhausted(s, &agent.id, None).is_some()
@@ -1275,20 +1531,34 @@ pub fn available_handover_roles(s: &UiState, current_agent: &str) -> Vec<MaoRole
     }
     extra.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (_, _, agent) in extra {
-        if seen_agents.insert(agent.to_ascii_lowercase()) {
-            out.push(MaoRole {
-                agent,
-                model: None,
-                machine: None,
+        if seen_keys.insert(agent.to_ascii_lowercase()) {
+            out.push(HandoverCandidate {
+                role: MaoRole {
+                    agent,
+                    model: None,
+                    machine: None,
+                },
+                routable: true,
             });
         }
     }
     out
 }
 
+/// Ordered healthy and routable alternative agents that can take over
+/// `current_agent`'s session right now.
+#[cfg(test)]
+pub fn available_handover_roles(s: &UiState, current_agent: &str) -> Vec<MaoRole> {
+    handover_menu_candidates_for_session(s, None, current_agent)
+        .into_iter()
+        .filter(|c| c.routable)
+        .map(|c| c.role)
+        .collect()
+}
+
 pub fn handover_role_menu_label(s: &UiState, role: &MaoRole) -> String {
     let name = s.agent_name(&role.agent);
-    match role
+    let base = match role
         .model
         .as_ref()
         .map(|m| format_model_name(m, "Default", None))
@@ -1296,15 +1566,23 @@ pub fn handover_role_menu_label(s: &UiState, role: &MaoRole) -> String {
     {
         Some(model) => format!("{name} · {model}"),
         None => name,
+    };
+    match role_remote_machine(s, role) {
+        Some(remote_m) => format!("{base} · @{}", s.computer_short_name(remote_m)),
+        None => base,
     }
 }
 
-pub fn next_healthy_fallback_role(s: &UiState, current_agent: &str) -> Option<MaoRole> {
-    if let Some(diff) = available_handover_roles(s, current_agent)
+pub fn next_healthy_fallback_role_for(
+    s: &UiState,
+    asid: Option<&str>,
+    current_agent: &str,
+) -> Option<MaoRole> {
+    if let Some(diff) = handover_menu_candidates_for_session(s, asid, current_agent)
         .into_iter()
-        .next()
+        .find(|c| c.routable)
     {
-        return Some(diff);
+        return Some(diff.role);
     }
     // Same-agent alternative model in configured pools (e.g. Fable -> Sonnet).
     for pool in [&s.cfg.ui.mao.shepherd_pool, &s.cfg.ui.mao.agent_pool] {
@@ -1312,32 +1590,46 @@ pub fn next_healthy_fallback_role(s: &UiState, current_agent: &str) -> Option<Ma
             if !entry.agent.eq_ignore_ascii_case(current_agent) {
                 continue;
             }
-            if entry.machine.is_none()
-                && (!s.agents.iter().any(|a| {
-                    a.id.eq_ignore_ascii_case(&entry.agent) && Standing::of(a) == Standing::Usable
-                }) || agent_limits_exhausted(s, &entry.agent, entry.model.as_ref()).is_some()
-                    || agent_limits_not_authenticated(s, &entry.agent))
-            {
-                continue;
-            }
-            return Some(MaoRole {
+            let role = MaoRole {
                 agent: entry.agent.clone(),
                 model: entry.model.clone(),
                 machine: entry.machine.clone(),
-            });
+            };
+            let ok = match role_remote_machine(s, &role) {
+                Some(remote_m) => is_remote_machine_routable_for_session(s, asid, &role, remote_m),
+                None => is_local_role_healthy(s, &entry.agent, entry.model.as_ref()),
+            };
+            if ok {
+                return Some(role);
+            }
         }
     }
     None
+}
+
+pub fn next_healthy_fallback_role(s: &UiState, current_agent: &str) -> Option<MaoRole> {
+    next_healthy_fallback_role_for(s, None, current_agent)
 }
 
 pub fn switch_session_to_fallback(s: &mut UiState, asid: &str) {
     let Some(info) = s.session_by_id(asid).cloned() else {
         return;
     };
+    if is_session_running_turn(s, asid, &info) {
+        s.notify(
+            ToastLevel::Warning,
+            tr(
+                s.cfg.general.language,
+                "Stop the current turn before handing over",
+            ),
+            None,
+        );
+        return;
+    }
     let kind = session_switch_banner_reason(s, asid)
         .map(|(k, _)| k)
         .unwrap_or(SwitchReasonKind::Quota);
-    let Some(fallback) = next_healthy_fallback_role(s, &info.agent_id) else {
+    let Some(fallback) = next_healthy_fallback_role_for(s, Some(asid), &info.agent_id) else {
         s.notify(
             ToastLevel::Warning,
             tr(s.cfg.general.language, "No backup agent available"),
@@ -1348,50 +1640,212 @@ pub fn switch_session_to_fallback(s: &mut UiState, asid: &str) {
     switch_session_to_role(s, asid, fallback, kind);
 }
 
+fn timeline_ready_for_handover(s: &UiState, asid: &str) -> bool {
+    s.timelines
+        .get(asid)
+        .is_some_and(|tl| !tl.items.is_empty() || tl.earlier_exhausted)
+}
+
+fn validate_handover_preconditions(
+    s: &mut UiState,
+    asid: &str,
+    info: &muqun_gateway::agents::AgentSessionInfo,
+    fallback: &MaoRole,
+) -> bool {
+    if is_session_running_turn(s, asid, info) {
+        s.notify(
+            ToastLevel::Warning,
+            tr(
+                s.cfg.general.language,
+                "Stop the current turn before handing over",
+            ),
+            None,
+        );
+        return false;
+    }
+    if let Some(remote_m) = role_remote_machine(s, fallback) {
+        if !is_remote_machine_routable_for_session(s, Some(asid), fallback, remote_m)
+            || info
+                .directory
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            s.notify(
+                ToastLevel::Warning,
+                tr(
+                    s.cfg.general.language,
+                    "Cannot route handover to target computer",
+                ),
+                Some(format!("@{}", s.computer_short_name(remote_m))),
+            );
+            return false;
+        }
+    } else if !s
+        .agents
+        .iter()
+        .any(|a| a.id.eq_ignore_ascii_case(&fallback.agent) && Standing::of(a) == Standing::Usable)
+    {
+        s.notify(
+            ToastLevel::Warning,
+            tr(s.cfg.general.language, "No backup agent available"),
+            Some(s.agent_name(&fallback.agent)),
+        );
+        return false;
+    }
+    true
+}
+
 pub fn switch_session_to_role(
     s: &mut UiState,
     asid: &str,
     fallback: MaoRole,
     reason_kind: SwitchReasonKind,
 ) {
+    let cur_comp = crate::config::normalize_active_computer(s.current_computer());
+    let Some(info) = s
+        .session_by_id(asid)
+        .or_else(|| s.session_on_computer(&cur_comp, asid))
+        .cloned()
+    else {
+        return;
+    };
+    if !validate_handover_preconditions(s, asid, &info, &fallback) {
+        return;
+    }
+    if !timeline_ready_for_handover(s, asid) {
+        let already_reading = s
+            .orchestration
+            .pending_handover
+            .as_ref()
+            .is_some_and(|p| p.computer == cur_comp && p.source_asid == asid);
+        s.orchestration.pending_handover = Some(PendingHandover {
+            computer: cur_comp,
+            source_asid: asid.to_owned(),
+            fallback,
+            reason_kind,
+        });
+        if !already_reading {
+            s.send(Command::ReadDetail(AgentSessionId(asid.to_owned())));
+        }
+        return;
+    }
+    if s.orchestration
+        .pending_handover
+        .as_ref()
+        .is_some_and(|p| p.source_asid == asid)
+    {
+        s.orchestration.pending_handover = None;
+    }
+    execute_session_handover(s, asid, &info, fallback, reason_kind);
+}
+
+pub fn on_pending_handover_detail(
+    s: &mut UiState,
+    computer: &str,
+    asid: &str,
+    result: &Result<Box<muqun_gateway::agents::ports::AgentSessionSnapshot>, String>,
+) {
+    let comp = crate::config::normalize_active_computer(computer);
+    let matches_pending = s
+        .orchestration
+        .pending_handover
+        .as_ref()
+        .is_some_and(|p| p.computer == comp && p.source_asid == asid);
+    if !matches_pending {
+        return;
+    }
+    let Some(pending) = s.orchestration.pending_handover.take() else {
+        return;
+    };
+    if crate::config::normalize_active_computer(s.current_computer()) != comp {
+        return;
+    }
+    match result {
+        Ok(snapshot) => {
+            s.merge_sessions_on(&comp, vec![snapshot.info.clone()]);
+            s.remember_timeline_lineage(&snapshot.info.asid.0, &snapshot.timeline);
+            let flat = s.cfg.general.flat_tool_calls;
+            let tl = s.timelines.entry(asid.to_owned()).or_default();
+            tl.flat = flat;
+            tl.earlier_exhausted = snapshot
+                .earlier_exhausted
+                .unwrap_or(snapshot.timeline.is_empty());
+            tl.replace(snapshot.timeline.clone());
+            if !validate_handover_preconditions(s, asid, &snapshot.info, &pending.fallback) {
+                return;
+            }
+            execute_session_handover(
+                s,
+                asid,
+                &snapshot.info,
+                pending.fallback,
+                pending.reason_kind,
+            );
+        }
+        Err(err) => {
+            s.notify(
+                ToastLevel::Warning,
+                tr(s.cfg.general.language, "Could not load the session"),
+                Some(crate::model::inbox::clean_error_message(err)),
+            );
+        }
+    }
+}
+
+pub fn on_pending_handover_snapshot(s: &mut UiState, computer: &str, asid: &str) {
+    let comp = crate::config::normalize_active_computer(computer);
+    let matches_pending = s
+        .orchestration
+        .pending_handover
+        .as_ref()
+        .is_some_and(|p| p.computer == comp && p.source_asid == asid);
+    if !matches_pending {
+        return;
+    }
+    let Some(pending) = s.orchestration.pending_handover.take() else {
+        return;
+    };
+    if crate::config::normalize_active_computer(s.current_computer()) != comp {
+        return;
+    }
+    if let Some(tl) = s.timelines.get_mut(asid) {
+        if tl.items.is_empty() {
+            tl.earlier_exhausted = true;
+        }
+    }
     let Some(info) = s.session_by_id(asid).cloned() else {
         return;
     };
+    if !validate_handover_preconditions(s, asid, &info, &pending.fallback) {
+        return;
+    }
+    execute_session_handover(s, asid, &info, pending.fallback, pending.reason_kind);
+}
+
+fn execute_session_handover(
+    s: &mut UiState,
+    asid: &str,
+    info: &muqun_gateway::agents::AgentSessionInfo,
+    fallback: MaoRole,
+    reason_kind: SwitchReasonKind,
+) {
     let cwd = info.directory.clone().unwrap_or_default();
+    let remote_machine = role_remote_machine(s, &fallback).map(str::to_owned);
     let prev_name = s.agent_name(&info.agent_id);
-    let next_name = s.agent_name(&fallback.agent);
-    let orig_goal = s
-        .timelines
-        .get(asid)
-        .and_then(|tl| {
-            tl.items.iter().find_map(|item| {
-                if item.role == TimelineRole::User {
-                    if let AgentPart::Text { text } = &item.part {
-                        let t = text.trim();
-                        if !t.is_empty() {
-                            return Some(concise_excerpt(t, 800));
-                        }
-                    }
-                }
-                None
-            })
-        })
-        .unwrap_or_else(|| {
-            let t = info.title.trim();
-            if t.is_empty() {
-                "Continue current development task".to_string()
-            } else {
-                t.to_string()
-            }
-        });
-    let prev_summary = latest_meaningful_assistant_progress(&s.timelines, asid)
-        .map(|t| {
-            format!(
-                "\n\nLatest progress from {prev_name}:\n{}",
-                concise_excerpt(&t, 900)
-            )
-        })
-        .unwrap_or_default();
+    let next_name = match remote_machine.as_deref() {
+        Some(m) => format!(
+            "{} (@{})",
+            s.agent_name(&fallback.agent),
+            s.computer_short_name(m)
+        ),
+        None => s.agent_name(&fallback.agent),
+    };
+    let items: &[muqun_gateway::agents::TimelineItem] =
+        s.timelines.get(asid).map_or(&[], |tl| tl.items.as_slice());
+    let (first_goal, conversation_ctx) =
+        build_handover_conversation_context(items, &info.title, &prev_name);
     let intro = match reason_kind {
         SwitchReasonKind::Quota => {
             format!("Previous agent ({prev_name}) reached its quota/usage limit.")
@@ -1404,16 +1858,42 @@ pub fn switch_session_to_role(
         }
     };
     let handoff_prompt = format!(
-        "{intro} Inspect `git status` and `git diff` in this workspace so all completed edits are preserved, avoid redoing finished work, and continue the task:\n\n{orig_goal}{prev_summary}"
+        "{intro} Inspect `git status` and `git diff` in this workspace so all completed edits are preserved, avoid redoing finished work, and continue the task:\n\n{conversation_ctx}"
     );
+
+    let token = s.token(Slot::Start);
+    let pending_asid = format!("new-{token}");
+    let wants_gateway_mao = is_session_mao_enabled(s, asid) || remote_machine.is_some();
+    let use_gateway_mao = wants_gateway_mao
+        && !cwd.trim().is_empty()
+        && dispatch_gateway_handover_start(
+            s,
+            &pending_asid,
+            token,
+            &handoff_prompt,
+            &cwd,
+            &fallback.agent,
+            fallback.model.as_ref(),
+            info.mode.as_deref(),
+            remote_machine.clone(),
+        );
+    if remote_machine.is_some() && !use_gateway_mao {
+        s.notify(
+            ToastLevel::Warning,
+            tr(
+                s.cfg.general.language,
+                "Cannot route handover to target computer",
+            ),
+            remote_machine.map(|m| format!("@{}", s.computer_short_name(&m))),
+        );
+        return;
+    }
 
     s.orchestration
         .dismissed_quota_banners
         .insert(asid.to_string());
-    let token = s.token(Slot::Start);
-    let pending_asid = format!("new-{token}");
     let title = if info.title.trim().is_empty() {
-        concise_excerpt(&orig_goal, 40)
+        concise_excerpt(&first_goal, 40)
     } else {
         info.title.clone()
     };
@@ -1428,21 +1908,6 @@ pub fn switch_session_to_role(
         s.sessions.insert(0, pending_info);
     }
     s.echo_sent(&pending_asid, token, handoff_prompt.clone(), &[], None);
-    let use_gateway_mao = (is_session_mao_enabled(s, asid) || fallback.machine.is_some())
-        && !cwd.trim().is_empty()
-        && dispatch_gateway_start_with_computers(
-            s,
-            &pending_asid,
-            token,
-            &handoff_prompt,
-            &cwd,
-            &fallback.agent,
-            fallback.model.as_ref(),
-            info.mode.as_deref(),
-            None,
-            &[],
-            &[],
-        );
     s.pending_start = Some((pending_asid.clone(), token));
     s.open_session_current(&pending_asid);
     s.timelines
@@ -1455,8 +1920,8 @@ pub fn switch_session_to_role(
             target: Target::New {
                 agent: fallback.agent,
                 cwd: PathBuf::from(cwd),
-                model: fallback.model,
-                mode: info.mode,
+                model: fallback.model.clone(),
+                mode: info.mode.clone(),
                 worktree: false,
             },
             deliver: Deliver::Prompt(handoff_prompt),
@@ -1489,10 +1954,17 @@ pub(super) fn quota_exhausted_banner_for(
     }
     let (reason_kind, reason) = session_switch_banner_reason(s, asid)?;
     let info = s.session_by_id(asid)?;
-    let fallback = next_healthy_fallback_role(s, &info.agent_id)?;
+    let fallback = next_healthy_fallback_role_for(s, Some(asid), &info.agent_id)?;
     let language = s.cfg.general.language;
     let cur_name = s.agent_name(&info.agent_id);
-    let next_name = s.agent_name(&fallback.agent);
+    let next_name = match role_remote_machine(s, &fallback) {
+        Some(m) => format!(
+            "{} (@{})",
+            s.agent_name(&fallback.agent),
+            s.computer_short_name(m)
+        ),
+        None => s.agent_name(&fallback.agent),
+    };
     let next_target = match fallback
         .model
         .as_ref()

@@ -1200,25 +1200,32 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
     }
     if s.active_session_computer() == s.current_computer() {
         if let Some(cur_agent) = s.session_by_id(asid).map(|x| x.agent_id.as_str()) {
-            let handovers = super::orchestration::available_handover_roles(s, cur_agent);
+            let handovers = super::orchestration::handover_menu_candidates_for_session(
+                s,
+                Some(asid),
+                cur_agent,
+            );
             if !handovers.is_empty() {
                 menu = menu
                     .separator()
                     .group_label(tr(language, "Continue with another agent"));
-                for role in handovers.into_iter().take(4) {
-                    let label = super::orchestration::handover_role_menu_label(s, &role);
+                for cand in handovers.into_iter().take(4) {
+                    let label = super::orchestration::handover_role_menu_label(s, &cand.role);
                     let ho_id = asid.to_string();
-                    menu = menu.item(MenuItem::new(label).disabled(busy).on_select(
-                        move |s: &mut UiState| {
-                            s.menu = None;
-                            super::orchestration::switch_session_to_role(
-                                s,
-                                &ho_id,
-                                role.clone(),
-                                super::orchestration::SwitchReasonKind::Manual,
-                            );
-                        },
-                    ));
+                    let role = cand.role;
+                    menu = menu.item(
+                        MenuItem::new(label)
+                            .disabled(busy || !cand.routable)
+                            .on_select(move |s: &mut UiState| {
+                                s.menu = None;
+                                super::orchestration::switch_session_to_role(
+                                    s,
+                                    &ho_id,
+                                    role.clone(),
+                                    super::orchestration::SwitchReasonKind::Manual,
+                                );
+                            }),
+                    );
                 }
             }
         }

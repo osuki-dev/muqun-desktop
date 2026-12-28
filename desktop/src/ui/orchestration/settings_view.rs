@@ -236,7 +236,7 @@ fn remove_tier_pool_entry(s: &mut UiState, scope: PoolScope, tier: PoolTier, idx
     }
 }
 
-fn agent_supports_remote_peer_session(agent: &str) -> bool {
+pub(super) fn agent_supports_remote_peer_session(agent: &str) -> bool {
     matches!(
         agent.trim().to_ascii_lowercase().as_str(),
         "claude" | "grok" | "cursor" | "antigravity" | "copilot" | "qoder" | "fx"

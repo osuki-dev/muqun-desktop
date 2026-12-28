@@ -1790,5 +1790,7 @@
   "MCP capability": "MCP 機能",
   "Continue with another agent": "別のエージェントで続行",
   "Handed over to another agent": "別のエージェントに引き継ぎました",
-  "Sign-in expired": "サインインの有効期限切れ"
+  "Sign-in expired": "サインインの有効期限切れ",
+  "Stop the current turn before handing over": "引き継ぐ前に実行中のターンを停止してください",
+  "Cannot route handover to target computer": "引き継ぎ先コンピュータへルーティングできません"
 }

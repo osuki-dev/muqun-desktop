@@ -718,27 +718,35 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
             }
             if tile_comp == s.current_computer() {
                 if let Some(cur_agent) = info_opt.map(|x| x.agent_id.as_str()) {
-                    let handovers = super::orchestration::available_handover_roles(s, cur_agent);
+                    let handovers = super::orchestration::handover_menu_candidates_for_session(
+                        s,
+                        Some(&a),
+                        cur_agent,
+                    );
                     if !handovers.is_empty() {
                         menu = menu
                             .separator()
                             .group_label(tr(language, "Continue with another agent"));
-                        for role in handovers.into_iter().take(4) {
-                            let label = super::orchestration::handover_role_menu_label(s, &role);
+                        for cand in handovers.into_iter().take(4) {
+                            let label =
+                                super::orchestration::handover_role_menu_label(s, &cand.role);
                             let ho_id = a.clone();
                             let ho_comp = tile_comp.clone();
-                            menu = menu.item(MenuItem::new(label).disabled(busy).on_select(
-                                move |s: &mut UiState| {
-                                    s.menu = None;
-                                    s.sync_session_computer(&ho_comp, &ho_id);
-                                    super::orchestration::switch_session_to_role(
-                                        s,
-                                        &ho_id,
-                                        role.clone(),
-                                        super::orchestration::SwitchReasonKind::Manual,
-                                    );
-                                },
-                            ));
+                            let role = cand.role;
+                            menu = menu.item(
+                                MenuItem::new(label)
+                                    .disabled(busy || !cand.routable)
+                                    .on_select(move |s: &mut UiState| {
+                                        s.menu = None;
+                                        s.sync_session_computer(&ho_comp, &ho_id);
+                                        super::orchestration::switch_session_to_role(
+                                            s,
+                                            &ho_id,
+                                            role.clone(),
+                                            super::orchestration::SwitchReasonKind::Manual,
+                                        );
+                                    }),
+                            );
                         }
                     }
                 }

@@ -1790,5 +1790,7 @@
   "MCP capability": "MCP-Fähigkeit",
   "Continue with another agent": "Mit anderem Agenten fortfahren",
   "Handed over to another agent": "An anderen Agenten übergeben",
-  "Sign-in expired": "Anmeldung abgelaufen"
+  "Sign-in expired": "Anmeldung abgelaufen",
+  "Stop the current turn before handing over": "Aktuellen Durchlauf vor der Übergabe stoppen",
+  "Cannot route handover to target computer": "Übergabe kann nicht an den Zielcomputer weitergeleitet werden"
 }

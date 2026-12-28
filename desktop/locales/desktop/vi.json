@@ -1790,5 +1790,7 @@
   "MCP capability": "Năng lực MCP",
   "Continue with another agent": "Tiếp tục với agent khác",
   "Handed over to another agent": "Đã bàn giao sang agent khác",
-  "Sign-in expired": "Phiên đăng nhập đã hết hạn"
+  "Sign-in expired": "Phiên đăng nhập đã hết hạn",
+  "Stop the current turn before handing over": "Hãy dừng lượt đang chạy trước khi bàn giao",
+  "Cannot route handover to target computer": "Không thể định tuyến bàn giao tới máy tính đích"
 }

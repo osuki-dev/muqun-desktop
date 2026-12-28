@@ -1786,5 +1786,7 @@
   "MCP capability": "MCP capability",
   "Continue with another agent": "Continue with another agent",
   "Handed over to another agent": "Handed over to another agent",
-  "Sign-in expired": "Sign-in expired"
+  "Sign-in expired": "Sign-in expired",
+  "Stop the current turn before handing over": "Stop the current turn before handing over",
+  "Cannot route handover to target computer": "Cannot route handover to target computer"
 }

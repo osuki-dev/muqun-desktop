@@ -1790,5 +1790,7 @@
   "MCP capability": "Возможность MCP",
   "Continue with another agent": "Продолжить с другим агентом",
   "Handed over to another agent": "Передано другому агенту",
-  "Sign-in expired": "Срок входа истёк"
+  "Sign-in expired": "Срок входа истёк",
+  "Stop the current turn before handing over": "Остановите текущий шаг перед передачей",
+  "Cannot route handover to target computer": "Не удалось направить передачу на целевой компьютер"
 }

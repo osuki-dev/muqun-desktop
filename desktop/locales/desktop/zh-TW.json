@@ -1790,5 +1790,7 @@
   "MCP capability": "MCP 能力",
   "Continue with another agent": "切換到其他 Agent 繼續",
   "Handed over to another agent": "已交接至其他 Agent 繼續",
-  "Sign-in expired": "登入已過期"
+  "Sign-in expired": "登入已過期",
+  "Stop the current turn before handing over": "請先停止目前執行中的輪次再交接",
+  "Cannot route handover to target computer": "無法將交接任務路由到目標電腦"
 }

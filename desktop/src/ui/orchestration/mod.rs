@@ -553,6 +553,7 @@ pub struct View {
     pub expanded_turns: HashSet<String>,
     pub dismissed_runs: HashSet<String>,
     pub dismissed_quota_banners: HashSet<String>,
+    pub pending_handover: Option<PendingHandover>,
     pub bots: bots::Bots,
     /// Commands sent for run buttons, by ticket, until their answer.
     pub control_tickets: HashMap<u64, actions::ControlPress>,
@@ -673,6 +674,7 @@ impl Default for View {
             expanded_turns: HashSet::new(),
             dismissed_runs: HashSet::new(),
             dismissed_quota_banners: HashSet::new(),
+            pending_handover: None,
             bots: Default::default(),
             control_tickets: HashMap::new(),
             intake: Intake::default(),
@@ -766,15 +768,18 @@ impl View {
     }
 
     pub fn is_tracked(&self, asid: &str) -> bool {
-        self.runs.iter().any(|run| {
-            run.coder_asid == asid
-                || run.reviewer_asid.as_deref() == Some(asid)
-                || run.advisor_asid.as_deref() == Some(asid)
-                || run
-                    .subtasks
-                    .iter()
-                    .any(|sub| sub.asid.as_deref() == Some(asid))
-        })
+        self.pending_handover
+            .as_ref()
+            .is_some_and(|p| p.source_asid == asid)
+            || self.runs.iter().any(|run| {
+                run.coder_asid == asid
+                    || run.reviewer_asid.as_deref() == Some(asid)
+                    || run.advisor_asid.as_deref() == Some(asid)
+                    || run
+                        .subtasks
+                        .iter()
+                        .any(|sub| sub.asid.as_deref() == Some(asid))
+            })
     }
 
     pub fn run_for_session(&self, asid: &str) -> Option<&MaoRun> {
