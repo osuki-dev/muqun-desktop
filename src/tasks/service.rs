@@ -219,6 +219,25 @@ struct Live {
     /// Agent sessions currently running a post-completion disposable sub-task
     /// runtime cleanup (`driver::schedule_completed_subtask_cleanup`).
     cleanup_in_flight: HashSet<String>,
+    /// Latest settled `task.seq` explicitly read/acknowledged by the parent
+    /// (`tasks.read` / `tasks.wait`); cleared whenever a task re-enters an open
+    /// working state (e.g. `tasks.send` rework).
+    result_read_by_parent: HashMap<TaskId, u64>,
+    /// Latest `task.seq` for which a peer mirror's full completion detail
+    /// (`answer`, `WorkResult`, `report`) has been hydrated and cached locally.
+    peer_hydrated_seq: HashMap<TaskId, u64>,
+}
+
+/// Compact summary of a settled child task whose latest outcome has not yet
+/// been read by its Lead session.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct UnreadCompletedTask {
+    pub task_id: String,
+    pub title: String,
+    pub state: TaskState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub completed_ms: u64,
 }
 
 /// A running sweep of the attempts ledger ([`TaskService::sweep_turn`]).
@@ -445,10 +464,12 @@ pub(crate) enum TaskError {
     DelegationScopeUnsupported,
     /// The linked computer's Gateway lacks the required capability.
     FeatureUnsupported(String),
-    /// The linked computer refused the task with its own error code.
+    /// The linked computer refused the task with its own error code (and
+    /// optional sanitized explanation).
     PeerRefused {
         machine: String,
         code: String,
+        detail: Option<String>,
     },
     AgentUnavailable(String),
     /// `agent_id` is an agent that runs only in a terminal (no session
@@ -535,7 +556,16 @@ impl std::fmt::Display for TaskError {
                 "This agent gives all its sessions one shared tool credential, so it cannot take work from another computer"
             ),
             Self::FeatureUnsupported(why) => write!(f, "{why}"),
-            Self::PeerRefused { machine, code } => write!(f, "{machine} refused the task ({code})"),
+            Self::PeerRefused {
+                machine,
+                code,
+                detail: Some(reason),
+            } => write!(f, "{machine} refused the task ({code}): {reason}"),
+            Self::PeerRefused {
+                machine,
+                code,
+                detail: None,
+            } => write!(f, "{machine} refused the task ({code})"),
             Self::AgentUnavailable(agent) => write!(f, "agent '{agent}' is not available"),
             Self::PaneAgentsUnsupported(agent) => write!(
                 f,
@@ -931,6 +961,8 @@ impl TaskService {
             .await?;
         if let Ok(mut live) = self.live.lock() {
             live.idled.remove(&task.id);
+            live.result_read_by_parent.remove(&task.id);
+            live.peer_hydrated_seq.remove(&task.id);
             if let TaskBinding::AgentSession { asid, .. } = &task.binding {
                 live.sessions.remove(asid);
             }
@@ -1471,6 +1503,93 @@ impl TaskService {
                 self.told_task(&task).await;
             }
         }
+    }
+
+    /// Record that `child`'s latest settled outcome has been explicitly read
+    /// by its parent/Lead (`tasks.read` / `tasks.wait`), both in `task_notices`
+    /// and in memory (for child tasks without a `task_notices` row).
+    pub(crate) async fn mark_result_read_by_parent(&self, child: &Task) {
+        if !REPORTED_STATES.contains(&child.state) {
+            return;
+        }
+        self.told_task(child).await;
+        if let Ok(mut live) = self.live.lock() {
+            live.result_read_by_parent
+                .insert(child.id.clone(), child.seq);
+        }
+    }
+
+    pub(crate) async fn mark_result_read_by_parent_view(&self, view: &TaskView) {
+        if !REPORTED_STATES.contains(&view.state) {
+            return;
+        }
+        if let Ok(Some(task)) = self.store.get(&TaskId(view.task_id.clone())).await {
+            if task.seq == view.seq {
+                self.mark_result_read_by_parent(&task).await;
+            }
+        }
+    }
+
+    pub(crate) fn clear_result_read_by_parent(&self, id: &TaskId) {
+        if let Ok(mut live) = self.live.lock() {
+            live.result_read_by_parent.remove(id);
+            live.peer_hydrated_seq.remove(id);
+        }
+    }
+
+    pub(crate) fn is_result_read_by_parent(&self, id: &TaskId, seq: u64) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.result_read_by_parent.get(id).copied())
+            == Some(seq)
+    }
+
+    pub(crate) fn mark_peer_hydrated(&self, id: &TaskId, seq: u64) {
+        if let Ok(mut live) = self.live.lock() {
+            live.peer_hydrated_seq.insert(id.clone(), seq);
+        }
+    }
+
+    pub(crate) async fn is_peer_result_hydrated(&self, task: &Task) -> bool {
+        if self
+            .live
+            .lock()
+            .ok()
+            .and_then(|live| live.peer_hydrated_seq.get(&task.id).copied())
+            == Some(task.seq)
+        {
+            return true;
+        }
+        self.completion_event(task).await.is_some()
+            || self.has_report(&task.id).await
+            || self.result_of(&task.id).await.ok().flatten().is_some()
+    }
+
+    /// Cache a linked peer's full completion detail (`answer`, `WorkResult`,
+    /// archived `report`) onto the local mirror so subsequent reads stay full
+    /// even if the peer later goes offline.
+    pub(crate) async fn cache_peer_detail(
+        &self,
+        mirror: &Task,
+        detail: &crate::fleet::peer_client::RemoteTaskDetail,
+    ) {
+        let full_answer = detail
+            .answer
+            .as_deref()
+            .or(detail.completion_note.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(answer) = full_answer {
+            let _ = self.update_event_note(&mirror.id, mirror.seq, answer).await;
+        }
+        if let Some(ref work_result) = detail.result {
+            let _ = self.set_result(&mirror.id, work_result).await;
+        }
+        if let Some(ref report) = detail.report {
+            let _ = self.save_report(&mirror.id, report).await;
+        }
+        self.mark_peer_hydrated(&mirror.id, mirror.seq);
     }
 
     /// The person sends session `asid` a prompt now: answers the stamp, for
@@ -2746,6 +2865,15 @@ impl TaskService {
     /// (Queued passes Dispatching, Waiting passes Working), reading the
     /// task's current state first. The steps carry `to`'s source.
     pub(crate) async fn move_to(&self, task: &TaskId, to: TaskChange) -> Result<Task, TaskError> {
+        let clears = to.reopen
+            || to.clear_round
+            || matches!(
+                to.to,
+                TaskState::Queued | TaskState::Dispatching | TaskState::Working
+            );
+        if clears {
+            self.clear_result_read_by_parent(task);
+        }
         // A verified new generation is one atomic transition, including a
         // peer that completed and reopened between two Working snapshots.
         if to.reopen {
@@ -2760,7 +2888,11 @@ impl TaskService {
             };
             self.store().transition(task, step).await?;
         }
-        Ok(self.store().transition(task, to).await?)
+        let moved = self.store().transition(task, to).await?;
+        if moved.state.is_terminal() {
+            self.take_queued_sends(&moved.id);
+        }
+        Ok(moved)
     }
 
     /// A just-dispatched task whose session already finished its turn (its
@@ -3220,6 +3352,18 @@ impl TaskService {
                     }
                 }
             }
+            let peer_unhydrated = if REPORTED_STATES.contains(&task.state)
+                && task.kind == TaskKind::Delegation
+                && matches!(task.binding, TaskBinding::Peer { .. })
+            {
+                let hydrated = crate::fleet::mirror::hydrate_peer_result(state, &task).await;
+                if let Ok(Some(fresh)) = self.store.get(&task.id).await {
+                    task = fresh;
+                }
+                !hydrated
+            } else {
+                false
+            };
             let presented = self.present(&task).await;
             let peer_diag = match &task.binding {
                 TaskBinding::Peer { peer_name, .. } => Some((
@@ -3293,6 +3437,10 @@ impl TaskService {
                     if view["summary"].as_str() != Some(report.as_str()) {
                         view["answer"] = json!(report);
                     }
+                }
+                if peer_unhydrated {
+                    view["truncated"] = json!(true);
+                    view["truncation_reason"] = json!("peer_unreachable_full_result_pending");
                 }
             }
             // Include transient progress and child counts, not only task.seq.
@@ -3844,29 +3992,37 @@ impl TaskService {
             _ => "started_new_turn",
         };
         match &task.binding {
-            TaskBinding::Peer { .. } => {
+            TaskBinding::Peer { peer_id, .. } => {
+                let peer_id = peer_id.clone();
                 crate::fleet::mirror::forward_send(state, &task, clean, Some(delivery_mode))
                     .await?;
-                let updated = if matches!(task.state, TaskState::Done | TaskState::Failed) {
+                let latest = self.store.get(&task.id).await?.unwrap_or(task);
+                let updated = if matches!(latest.state, TaskState::Done | TaskState::Failed) {
                     self.reopen_clearing_round(
-                        &task,
+                        &latest,
                         Some("message sent to peer session".into()),
                         Some(now_ms()),
                     )
                     .await
-                    .unwrap_or(task)
-                } else if matches!(task.state, TaskState::IdleUnconfirmed | TaskState::Waiting) {
+                    .unwrap_or(latest)
+                } else if matches!(
+                    latest.state,
+                    TaskState::IdleUnconfirmed | TaskState::Waiting
+                ) {
                     let mut fresh = change(TaskState::Working);
                     fresh.clear_round = true;
                     fresh.reopened_ms = Some(now_ms());
                     fresh.note = Some("resumed via tasks.send".into());
+                    self.clear_result_read_by_parent(&latest.id);
                     self.store()
-                        .transition(&task.id, fresh)
+                        .transition(&latest.id, fresh)
                         .await
-                        .unwrap_or(task)
+                        .unwrap_or(latest)
                 } else {
-                    task
+                    self.clear_result_read_by_parent(&latest.id);
+                    latest
                 };
+                crate::fleet::mirror::watch(state, &peer_id);
                 self.note_progress(state, &updated.id, "Sent update to remote session")
                     .await;
                 if delivery_state == "queued_after_turn" {
@@ -3877,12 +4033,6 @@ impl TaskService {
                 Ok((self.present(&updated).await, delivery_state))
             }
             TaskBinding::AgentSession { agent_id, asid } => {
-                if task.origin == TaskOrigin::Peer && task.state.is_terminal() {
-                    return Err(TaskError::InvalidRequest(
-                        "remote peer task has already finished; delegate a new task for follow-up"
-                            .into(),
-                    ));
-                }
                 let manager = session_manager(state, agent_id, asid).await?;
                 let session_id = AgentSessionId(asid.clone());
                 let was_detached = self.take_session_detached(asid);
@@ -4028,6 +4178,8 @@ impl TaskService {
                         fresh.note = Some("answered via tasks.send".into());
                         if let Ok(mut live) = self.live.lock() {
                             live.idled.remove(&task.id);
+                            live.result_read_by_parent.remove(&task.id);
+                            live.peer_hydrated_seq.remove(&task.id);
                         }
                         let reactivate_asid = asid.clone();
                         let updated = self
@@ -4071,6 +4223,8 @@ impl TaskService {
                         fresh.note = Some("resumed via tasks.send".into());
                         if let Ok(mut live) = self.live.lock() {
                             live.idled.remove(&task.id);
+                            live.result_read_by_parent.remove(&task.id);
+                            live.peer_hydrated_seq.remove(&task.id);
                         }
                         self.store().transition(&task.id, fresh).await?
                     };
@@ -5696,14 +5850,16 @@ impl TaskService {
     /// recorded on the task's completion/blocking event in the current round.
     pub(crate) async fn completion_event(&self, task: &Task) -> Option<(u64, String)> {
         let since = task.reopened_ms.unwrap_or(task.created_ms);
+        let is_peer_mirror = matches!(task.binding, TaskBinding::Peer { .. });
         let events = self.store.events(&task.id).await.ok()?;
         events.into_iter().rev().find_map(|event| {
-            if event.at_ms < since
-                || !matches!(
-                    event.source.as_str(),
-                    "tasks_complete" | COMPLETE_BLOCKED | marker::MARKER_BLOCKED
-                )
-            {
+            let source_ok = matches!(
+                event.source.as_str(),
+                "tasks_complete" | COMPLETE_BLOCKED | marker::MARKER_BLOCKED
+            ) || (is_peer_mirror
+                && event.source == "peer"
+                && REPORTED_STATES.contains(&event.to));
+            if event.at_ms < since || !source_ok {
                 return None;
             }
             let note = event

@@ -34,6 +34,66 @@ const WS_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAIM_AAD: &[u8] = b"POST /api/pair/claim";
 
+/// Why a call to a peer did not answer what was asked, paired with a bounded
+/// human-readable refusal explanation when the peer sent one (`error.message`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerCallError {
+    pub error: PeerError,
+    pub detail: Option<String>,
+}
+
+impl From<PeerError> for PeerCallError {
+    fn from(error: PeerError) -> Self {
+        Self {
+            error,
+            detail: None,
+        }
+    }
+}
+
+/// Sanitized single-line explanation extracted from a peer's JSON error body
+/// (`error.message`), bounded so peer refusals stay concise and safe.
+const MAX_REFUSAL_DETAIL_CHARS: usize = 240;
+
+fn sanitize_refusal_detail(body: &Value) -> Option<String> {
+    let raw = body["error"]["message"].as_str()?;
+    let cleaned = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control() && !ch.is_whitespace() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect::<String>();
+    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    let count = compact.chars().count();
+    if count <= MAX_REFUSAL_DETAIL_CHARS {
+        Some(compact)
+    } else {
+        let mut out: String = compact
+            .chars()
+            .take(MAX_REFUSAL_DETAIL_CHARS.saturating_sub(1))
+            .collect();
+        out.push('…');
+        Some(out)
+    }
+}
+
+fn refused_detailed(status: u16, body: &Value) -> PeerCallError {
+    let error = refused(status, body);
+    let detail = if matches!(error, PeerError::Refused { .. }) {
+        sanitize_refusal_detail(body)
+    } else {
+        None
+    };
+    PeerCallError { error, detail }
+}
+
 /// Why a call to a peer did not answer what was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PeerError {
@@ -414,9 +474,21 @@ impl PeerClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, PeerError> {
+        self.json_detailed(method, path, body)
+            .await
+            .map_err(|err| err.error)
+    }
+
+    /// Like [`Self::json`], retaining any sanitized peer `error.message` on refusal.
+    pub(crate) async fn json_detailed(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, PeerCallError> {
         require_protected_transport(&self.base, self.material.is_some())?;
         if let Some(material) = &self.material {
-            return self.sealed(material, method, path, body).await;
+            return self.sealed_detailed(material, method, path, body).await;
         }
         let mut request = self
             .http
@@ -433,17 +505,17 @@ impl PeerClient {
         if (200..300).contains(&status) {
             Ok(body)
         } else {
-            Err(refused(status, &body))
+            Err(refused_detailed(status, &body))
         }
     }
 
-    async fn sealed(
+    async fn sealed_detailed(
         &self,
         material: &[u8],
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<Value, PeerError> {
+    ) -> Result<Value, PeerCallError> {
         let aad = format!("{method} {path}");
         let payload = EncryptedRequestPayload {
             token: self.token.clone(),
@@ -481,14 +553,15 @@ impl PeerClient {
             // A refusal before the device was known (401/403) comes back unsealed.
             // An unsealed success cannot establish whether a mutation ran.
             if (200..300).contains(&outer_status) {
-                return Err(PeerError::NoAnswer("unsealed answer".into()));
+                return Err(PeerError::NoAnswer("unsealed answer".into()).into());
             }
-            return Err(refused(outer_status, &outer));
+            return Err(refused_detailed(outer_status, &outer));
         };
         if sealed.version != envelope.version {
             return Err(unknown(PeerError::Unreachable(
                 "answer transport version changed".into(),
-            )));
+            ))
+            .into());
         }
         let plaintext = transport::open(
             material,
@@ -505,7 +578,7 @@ impl PeerClient {
             .get("content_encoding")
             .is_some_and(|value| !value.is_null())
         {
-            return Err(unknown(PeerError::Unreachable("compressed".into())));
+            return Err(unknown(PeerError::Unreachable("compressed".into())).into());
         }
         let status = answer["status"].as_u64().unwrap_or(500) as u16;
         let bytes = URL_SAFE_NO_PAD
@@ -515,7 +588,7 @@ impl PeerClient {
         if (200..300).contains(&status) {
             Ok(body)
         } else {
-            Err(refused(status, &body))
+            Err(refused_detailed(status, &body))
         }
     }
 
@@ -736,18 +809,34 @@ impl PeerClient {
     /// request, and may have started it.
     /// `POST /api/tasks` for a command: the task, and the whole answer (its
     /// exit code and output tail when it ended within the wait).
-    pub(crate) async fn create_command(
+    pub(crate) async fn create_command_detailed(
         &self,
         body: &Value,
-    ) -> Result<(RemoteTask, Value), PeerError> {
-        let answer = self.json(Method::POST, "/api/tasks", Some(body)).await?;
+    ) -> Result<(RemoteTask, Value), PeerCallError> {
+        let answer = self
+            .json_detailed(Method::POST, "/api/tasks", Some(body))
+            .await?;
         let task = remote(answer.clone()).map_err(|_| PeerError::NoAnswer("not a task".into()))?;
         Ok((task, answer))
     }
 
+    pub(crate) async fn create_task_detailed(
+        &self,
+        body: &Value,
+    ) -> Result<RemoteTask, PeerCallError> {
+        let answer = self
+            .json_detailed(Method::POST, "/api/tasks", Some(body))
+            .await?;
+        remote(answer)
+            .map_err(|_| PeerError::NoAnswer("not a task".into()))
+            .map_err(Into::into)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn create_task(&self, body: &Value) -> Result<RemoteTask, PeerError> {
-        let answer = self.json(Method::POST, "/api/tasks", Some(body)).await?;
-        remote(answer).map_err(|_| PeerError::NoAnswer("not a task".into()))
+        self.create_task_detailed(body)
+            .await
+            .map_err(|err| err.error)
     }
 
     /// `GET /api/tasks`: the tasks this gateway opened there, newest first
@@ -767,7 +856,9 @@ impl PeerClient {
 
     /// `GET /api/tasks/{id}`.
     pub(crate) async fn read_task(&self, id: &str) -> Result<RemoteTask, PeerError> {
-        self.read_task_detail(id).await.map(|(task, _)| task)
+        self.read_task_full_detail(id)
+            .await
+            .map(|detail| detail.task)
     }
 
     /// `GET /api/tasks/{id}`, returning the task view and any live `stdout_tail`
@@ -776,11 +867,64 @@ impl PeerClient {
         &self,
         id: &str,
     ) -> Result<(RemoteTask, Option<String>), PeerError> {
+        let detail = self.read_task_full_detail(id).await?;
+        Ok((detail.task, detail.stdout_tail))
+    }
+
+    /// `GET /api/tasks/{id}`, returning the full peer task detail including
+    /// untruncated `answer`, structured `WorkResult`, archived `report`, and
+    /// completion event note (for compatibility with older peers).
+    pub(crate) async fn read_task_full_detail(
+        &self,
+        id: &str,
+    ) -> Result<RemoteTaskDetail, PeerError> {
         let path = format!("/api/tasks/{}", path_segment(id)?);
-        let answer = self.json(Method::GET, &path, None).await?;
-        let task = remote(answer["task"].clone())?;
-        let stdout_tail = answer["stdout_tail"].as_str().map(str::to_owned);
-        Ok((task, stdout_tail))
+        let body = self.json(Method::GET, &path, None).await?;
+        let task = remote(body["task"].clone())?;
+        let stdout_tail = body["stdout_tail"].as_str().map(str::to_owned);
+        let answer = body["answer"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let result = body.get("result").filter(|v| !v.is_null()).and_then(|v| {
+            serde_json::from_value::<crate::orchestration::kernel::types::WorkResult>(v.clone())
+                .ok()
+        });
+        let report = body["report"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let completion_note = body["events"].as_array().and_then(|events| {
+            let since = task.reopened_ms.unwrap_or(0);
+            events.iter().rev().find_map(|ev| {
+                let at_ms = ev["at_ms"].as_u64().unwrap_or(u64::MAX);
+                if at_ms < since {
+                    return None;
+                }
+                let src = ev["source"].as_str().unwrap_or("");
+                if !matches!(
+                    src,
+                    "tasks_complete" | "tasks_complete_blocked" | "marker_blocked" | "turn_settled"
+                ) {
+                    return None;
+                }
+                ev["note"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        });
+        Ok(RemoteTaskDetail {
+            task,
+            stdout_tail,
+            answer,
+            result,
+            report,
+            completion_note,
+        })
     }
 
     /// `GET /api/tasks/{id}/timeline`: recent timeline items of a task this
@@ -814,18 +958,18 @@ impl PeerClient {
     }
 
     /// `POST /api/tasks/{id}/send`: steer or resume a delegated peer session.
-    pub(crate) async fn send_task(
+    pub(crate) async fn send_task_detailed(
         &self,
         id: &str,
         message: &str,
         delivery: Option<&str>,
-    ) -> Result<RemoteTask, PeerError> {
+    ) -> Result<RemoteTask, PeerCallError> {
         let path = format!("/api/tasks/{}/send", path_segment(id)?);
         let mut body = json!({ "message": message });
         if let Some(d) = delivery {
             body["delivery"] = json!(d);
         }
-        remote(self.json(Method::POST, &path, Some(&body)).await?)
+        remote(self.json_detailed(Method::POST, &path, Some(&body)).await?).map_err(Into::into)
     }
 
     /// `GET /api/ws`, then `{"t":"subscribe_tasks"}`: answers once B has
@@ -1090,6 +1234,17 @@ fn remote(value: Value) -> Result<RemoteTask, PeerError> {
         .ok()
         .filter(|task| is_task_id(&task.task_id))
         .ok_or_else(|| PeerError::Unreachable("not a task".into()))
+}
+
+/// Full task detail returned by `GET /api/tasks/{id}` on a linked peer.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteTaskDetail {
+    pub task: RemoteTask,
+    pub stdout_tail: Option<String>,
+    pub answer: Option<String>,
+    pub result: Option<crate::orchestration::kernel::types::WorkResult>,
+    pub report: Option<String>,
+    pub completion_note: Option<String>,
 }
 
 /// B's task view, as much of it as a mirror copies.

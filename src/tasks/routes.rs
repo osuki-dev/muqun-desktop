@@ -732,6 +732,7 @@ async fn read(
     let by = caller_principal(&require_device_or_peer(&state, &headers)?);
     let task_id = TaskId(id);
     let (task, events) = state.tasks.history(&by, &task_id).await.map_err(failed)?;
+    let mut payload = json!({ "task": task, "events": events });
     if let Ok(Some(raw)) = state.tasks.task(&task_id).await {
         if raw.kind == crate::tasks::domain::TaskKind::Command {
             if matches!(raw.binding, TaskBinding::Pane { .. }) && !raw.state.is_terminal() {
@@ -757,9 +758,28 @@ async fn read(
                     })));
                 }
             }
+        } else {
+            let has_report = state.tasks.has_report(&task_id).await;
+            payload["has_report"] = json!(has_report);
+            if let Some((report, _)) = state.tasks.report_of(&task_id).await {
+                let (clean, _) = crate::mcp::reducer::redact_secrets(&report);
+                if !clean.trim().is_empty() {
+                    payload["report"] = json!(clean);
+                }
+            }
+            if let Ok(Some(result)) = state.tasks.result_of(&task_id).await {
+                let mut res_json = json!(result);
+                crate::mcp::tools::redact_json_strings(&mut res_json);
+                payload["result"] = res_json;
+            }
+            if crate::tasks::domain::REPORTED_STATES.contains(&raw.state) {
+                if let Some(answer) = crate::tasks::notices::task_report_body(&state, &raw).await {
+                    payload["answer"] = json!(answer);
+                }
+            }
         }
     }
-    Ok(Json(json!({ "task": task, "events": events })))
+    Ok(Json(payload))
 }
 
 async fn read_timeline(
@@ -827,17 +847,24 @@ async fn send_message(
     Path(id): Path<String>,
     body: Result<Json<SendTaskBody>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
-    let by = caller_principal(&require_device_or_peer(&state, &headers)?);
-    let Json(body) = body.map_err(|_| invalid_request())?;
-    let task = state
+    let caller = require_device_or_peer(&state, &headers)?;
+    let by = caller_principal(&caller);
+    let Json(body) = body.map_err(|_| {
+        refused(
+            "invalid_request",
+            "tasks.send body must be valid JSON with a non-empty message",
+        )
+    })?;
+    let (task, _) = state
         .tasks
-        .send_to_task(
+        .send_to_task_with_options(
             &state,
             &by,
             false,
             &TaskId(id),
             &body.message,
             body.delivery.as_deref(),
+            caller.kind == DeviceKind::Gateway,
         )
         .await
         .map_err(create_failed)?;

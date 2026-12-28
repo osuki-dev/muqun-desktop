@@ -380,6 +380,12 @@ impl TaskStore for SqliteTaskStore {
                     change.clear_round,
                 ],
             )?;
+            if change.clear_round {
+                tx.execute(
+                    "DELETE FROM task_reports WHERE task_id = ?1",
+                    params![task.id.0],
+                )?;
+            }
             append_event(
                 &tx,
                 &task.id,
