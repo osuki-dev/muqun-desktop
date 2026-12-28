@@ -838,14 +838,26 @@ fn assistant(binding: &TokenBinding) -> TaskPrincipal {
     }
 }
 
+fn has_sqlite_table(c: &Connection, name: &str) -> bool {
+    c.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        [name],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 /// Hand to `to` the tasks owned by `from` that session `asid` of
 /// `agent` asked for: the ones whose end is told to that session
-/// (`task_notices`). The owner key alone never selects a task, since every
-/// session of an agent shares its runtime key. Parent and run stay as they
-/// are: a task the session asked for before a run seated it has neither,
-/// and under the Lead's key it ends where the run's Lead task does
-/// (`Task::forwarding_ancestry`). Neither `seq` nor `updated_ms` moves, so
-/// nothing is told again.
+/// (`task_notices`) or recorded under `session_parent_links`. The owner key
+/// alone never selects a task, since every session of an agent shares its
+/// runtime key. Parent and run stay as they are: a task the session asked for
+/// before a run seated it has neither, and under the Lead's key it ends where
+/// the run's Lead task does (`Task::forwarding_ancestry`). Neither `seq` nor
+/// `updated_ms` moves, so nothing is told again.
 fn rebind_session_tasks(
     c: &Connection,
     agent: &str,
@@ -857,15 +869,37 @@ fn rebind_session_tasks(
         agent_id: agent.to_owned(),
         asid: asid.to_owned(),
     })?;
+    let from_json = serde_json::to_string(from)?;
+    let to_json = serde_json::to_string(to)?;
+    if has_sqlite_table(c, "session_parent_links") && has_sqlite_table(c, "task_notices") {
+        c.execute(
+            "INSERT OR IGNORE INTO task_notices(task_id, target) \
+             SELECT t.id, ?2 FROM tasks t \
+             WHERE t.created_by = ?1 \
+               AND NOT ( \
+                 json_extract(t.binding, '$.kind') = 'agent_session' \
+                 AND json_extract(t.binding, '$.asid') = ?3 \
+               ) \
+               AND EXISTS ( \
+                 SELECT 1 FROM session_parent_links spl \
+                 WHERE spl.parent_asid = ?3 \
+                   AND ( \
+                     spl.task_id = t.id \
+                     OR ( \
+                       spl.task_id IS NULL \
+                       AND json_extract(t.binding, '$.kind') = 'agent_session' \
+                       AND spl.child_asid = json_extract(t.binding, '$.asid') \
+                     ) \
+                   ) \
+               )",
+            params![from_json, target, asid],
+        )?;
+    }
     c.execute(
         "UPDATE tasks SET created_by = ?1 \
          WHERE created_by = ?2 AND EXISTS(SELECT 1 FROM task_notices \
            WHERE task_notices.task_id = tasks.id AND task_notices.target = ?3)",
-        params![
-            serde_json::to_string(to)?,
-            serde_json::to_string(from)?,
-            target
-        ],
+        params![to_json, from_json, target],
     )?;
     Ok(())
 }

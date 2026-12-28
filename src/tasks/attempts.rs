@@ -125,6 +125,37 @@ impl JsonColumn {
     }
 }
 
+fn has_sqlite_table(c: &rusqlite::Connection, name: &str) -> bool {
+    c.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        [name],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn extra_session_delegation_clauses(c: &rusqlite::Connection) -> &'static str {
+    if has_sqlite_table(c, "session_parent_links") {
+        " OR EXISTS ( \
+            SELECT 1 FROM session_parent_links spl \
+            WHERE spl.parent_asid = ?1 \
+              AND ( \
+                spl.task_id = t.id \
+                OR ( \
+                  spl.task_id IS NULL \
+                  AND json_extract(t.binding, '$.kind') = 'agent_session' \
+                  AND spl.child_asid = json_extract(t.binding, '$.asid') \
+                ) \
+              ) \
+          )"
+    } else {
+        ""
+    }
+}
+
 impl TaskService {
     pub(super) fn sql(&self) -> Result<Arc<SqliteStore>, TaskError> {
         self.store
@@ -241,10 +272,11 @@ impl TaskService {
         let rows: Vec<(String, Option<String>, bool)> = self
             .sql()?
             .call(move |c| {
-                let mut query = c.prepare(
+                let extra = extra_session_delegation_clauses(c);
+                let sql = format!(
                     "SELECT t.id, t.run_id, \
                             CASE \
-                              WHEN n.task_id IS NOT NULL AND (n.told_seq IS NULL OR n.told_seq != t.seq) THEN 1 \
+                              WHEN n.task_id IS NULL OR n.told_seq IS NULL OR n.told_seq != t.seq THEN 1 \
                               ELSE 0 \
                             END AS untold \
                      FROM tasks t \
@@ -274,18 +306,19 @@ impl TaskService {
                              ) \
                              AND (r.task_id IS NULL OR t.id != r.task_id) \
                            ) \
-                         ) \
+                         ){extra} \
                        ) \
                      ORDER BY \
                        CASE \
                          WHEN t.state IN ('queued', 'dispatching', 'working', 'waiting', 'idle_unconfirmed') THEN 0 \
-                         WHEN n.task_id IS NOT NULL AND (n.told_seq IS NULL OR n.told_seq != t.seq) THEN 1 \
+                         WHEN n.task_id IS NULL OR n.told_seq IS NULL OR n.told_seq != t.seq THEN 1 \
                          ELSE 2 \
                        END ASC, \
                        t.updated_ms DESC, \
                        t.rowid DESC \
-                     LIMIT ?3",
-                )?;
+                     LIMIT ?3"
+                );
+                let mut query = c.prepare(&sql)?;
                 let rows = query
                     .query_map(
                         rusqlite::params![asid, since_ms as i64, limit as i64],
@@ -383,7 +416,8 @@ impl TaskService {
         };
         let rows: Vec<(String, bool)> = sql
             .call(move |c| {
-                let mut query = c.prepare(
+                let extra = extra_session_delegation_clauses(c);
+                let sql = format!(
                     "SELECT t.id, \
                             CASE \
                               WHEN n.task_id IS NULL THEN 1 \
@@ -437,11 +471,12 @@ impl TaskService {
                                OR t.id != json_extract(r.state_json, '$.lead_task_id') \
                              ) \
                            ) \
-                         ) \
+                         ){extra} \
                        ) \
                      ORDER BY t.updated_ms DESC, t.rowid DESC \
-                     LIMIT ?4",
-                )?;
+                     LIMIT ?4"
+                );
+                let mut query = c.prepare(&sql)?;
                 let rows = query
                     .query_map(
                         params![

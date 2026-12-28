@@ -1853,18 +1853,20 @@ impl MuqunMcp {
                     super::run_tokens::caller_session(&self.state, &self.session).await?;
                 Some((Some(agent_id), asid))
             }
-            super::tokens::TokenBinding::Runtime { .. }
-            | super::tokens::TokenBinding::Agent { .. } => {
-                if let Some((agent_id, asid)) =
+            super::tokens::TokenBinding::Runtime { agent_id }
+            | super::tokens::TokenBinding::Agent { agent_id } => {
+                if let Some((recorded_agent, asid)) =
                     super::run_tokens::recorded_token_session(&self.state, &self.session).await
                 {
-                    return Some((Some(agent_id), asid));
+                    return Some((Some(recorded_agent), asid));
                 }
                 match lineage::caller_session(&self.state, &self.session, call).await {
                     Some(crate::tasks::domain::NoticeTarget::Session { agent_id, asid }) => {
                         Some((Some(agent_id), asid))
                     }
-                    _ => None,
+                    _ => lineage::caller_asid(&self.state, &self.session, call)
+                        .await
+                        .map(|asid| (Some(agent_id.clone()), asid)),
                 }
             }
             super::tokens::TokenBinding::Task { task_id } => {
@@ -1925,7 +1927,43 @@ impl MuqunMcp {
                 }
             }
         }
-        false
+        let task_id = task.id.0.clone();
+        let child_asid = match &task.binding {
+            TaskBinding::AgentSession { asid, .. } if asid != caller_asid => Some(asid.clone()),
+            TaskBinding::AgentSession { .. } => return false,
+            _ => None,
+        };
+        let parent_asid = caller_asid.to_owned();
+        self.state
+            .db
+            .call(move |c| {
+                use rusqlite::OptionalExtension;
+                let has_links = c
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_parent_links' LIMIT 1",
+                        [],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !has_links {
+                    return Ok(false);
+                }
+                let linked = c
+                    .query_row(
+                        "SELECT 1 FROM session_parent_links \
+                         WHERE parent_asid = ?1 \
+                           AND (task_id = ?2 OR (task_id IS NULL AND ?3 IS NOT NULL AND child_asid = ?3)) \
+                         LIMIT 1",
+                        rusqlite::params![parent_asid, task_id, child_asid],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                Ok(linked)
+            })
+            .await
+            .unwrap_or(false)
     }
 
     /// Resolve a task `id` that the caller owns directly or delegated from the
@@ -3207,6 +3245,26 @@ impl MuqunMcp {
             Some(crate::tasks::domain::NoticeTarget::Session { asid, .. }) => Some(asid.clone()),
             _ => lineage::caller_asid(&self.state, &self.session, &call).await,
         };
+        if caller.is_none() {
+            if let Some(ref pasid) = caller_parent_asid {
+                let caller_agent = match &self.session.binding {
+                    super::tokens::TokenBinding::Agent { agent_id }
+                    | super::tokens::TokenBinding::Runtime { agent_id }
+                    | super::tokens::TokenBinding::Run { agent_id, .. }
+                        if !agent_id.trim().is_empty() =>
+                    {
+                        Some(agent_id.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(agent_id) = caller_agent {
+                    caller = Some(crate::tasks::domain::NoticeTarget::Session {
+                        agent_id,
+                        asid: pasid.clone(),
+                    });
+                }
+            }
+        }
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let parent_task_id = by.parent.as_ref().map(|t| t.0.clone());
         let mut created_worktree: Option<crate::orchestration::kernel::types::WorktreeRef> = None;
@@ -3284,6 +3342,10 @@ impl MuqunMcp {
                 return Ok(fail("delegation_loop", why));
             }
         }
+        let auto_pool_selection = requested_agent.is_none()
+            && requested_model.is_none()
+            && named_bot.is_none()
+            && reuse_task_id.is_none();
         let (view, run_id) = if let Some(bot_query) = named_bot {
             let run_id = match admission::admit_named_bot(
                 &self.state,
@@ -3421,7 +3483,10 @@ impl MuqunMcp {
                     "reuse_task_id is only supported for sub-tasks on this computer",
                 ));
             }
-            let prev = match self.state.tasks.owned(&self.by(), &TaskId(reuse_id)).await {
+            let prev = match self
+                .authorized_task_for_caller(&TaskId(reuse_id), &call)
+                .await
+            {
                 Ok(task) => task,
                 Err(error) => return Ok(task_error(error)),
             };
@@ -3826,6 +3891,24 @@ impl MuqunMcp {
                 .is_some_and(|req| !req.eq_ignore_ascii_case(eff_model))
             {
                 body["routed_differently"] = json!(true);
+            }
+        }
+        if auto_pool_selection {
+            if let Some(fallback) = admission::pool_fallback_json(
+                &self.state,
+                run_id.as_deref(),
+                caller_parent_asid.as_deref(),
+                parent_task_id.as_deref(),
+                machine.as_deref(),
+                &spec,
+                remote,
+                eff_agent,
+                view.model.as_deref(),
+            )
+            .await
+            {
+                body["routed_differently"] = json!(true);
+                body["pool_fallback"] = fallback;
             }
         }
         let effective_task_cwd = self
@@ -6018,7 +6101,7 @@ impl ServerHandler for MuqunMcp {
                 None,
             ));
         }
-        let task = self.state.tasks.owned(&self.by(), &id).await.map_err(|_| {
+        let task = self.readable_task(&id).await.map_err(|_| {
             ErrorData::resource_not_found(format!("task not found: {}", id.0), None)
         })?;
         Ok(GetTaskResult::new(task_to_mcp_detailed(&task)))
@@ -6036,9 +6119,19 @@ impl ServerHandler for MuqunMcp {
                 None,
             ));
         }
+        let call = lineage::Call {
+            tool: "tasks.cancel",
+            args: vec![("task_id", &id.0)],
+        };
+        let task = self
+            .authorized_task_for_caller(&id, &call)
+            .await
+            .map_err(|_| {
+                ErrorData::resource_not_found(format!("task not found: {}", id.0), None)
+            })?;
         self.state
             .tasks
-            .cancel(&self.state, &self.by(), &id)
+            .cancel_authorized(&self.state, &self.by(), task)
             .await
             .map_err(|err| match err {
                 TaskError::NotFound | TaskError::NotYours => {
@@ -10616,6 +10709,433 @@ for line in sys.stdin:
         );
         assert!(empty_err, "{empty_body}");
         assert_eq!(empty_body["error"], "no_run", "{empty_body}");
+    }
+
+    #[tokio::test]
+    async fn cross_run_child_tasks_survive_lead_token_rotation_and_auto_delegate_reports_pool_fallback(
+    ) {
+        let scratch = tempfile::tempdir().unwrap();
+        let cwd = scratch.path().to_string_lossy().into_owned();
+        let state = test_state("admin", Vec::new());
+        let mut claude = FakeAgent::new("claude").with_sessions(&[
+            ("lead-restart-asid", 1),
+            ("legacy-bot-asid", 1),
+            ("unrelated-lead-asid", 1),
+        ]);
+        // Only `lead-restart-asid` is Busy, with no flushed tool-call item in
+        // `MemoryMirror`, reproducing #28 where `lineage::caller_session`
+        // returned `None` while `lineage::caller_asid` resolved the Lead.
+        claude.sessions[0].status = crate::agents::domain::AgentSessionStatus::Busy;
+        claude
+            .next_asids
+            .lock()
+            .unwrap()
+            .push_back("bot-between-runs-1".into());
+        claude
+            .next_asids
+            .lock()
+            .unwrap()
+            .push_back("bot-fallback-2".into());
+        state.agent_runtime.attach_for_test(claude.manager()).await;
+
+        // Configure global agent_pool with unavailable `opencode` #1 and healthy `claude` #2
+        // to also exercise `pool_fallback` on automatic pool selection (#29).
+        crate::orchestration::settings::write(
+            &state.db,
+            crate::orchestration::settings::Patch {
+                agent_pool: Some(vec![
+                    crate::orchestration::ReviewerSpec {
+                        agent: "opencode".into(),
+                        model: Some("nexus-fireworks/auto".into()),
+                        variant: Some("high".into()),
+                        machine: None,
+                    },
+                    crate::orchestration::ReviewerSpec {
+                        agent: "claude".into(),
+                        model: None,
+                        variant: None,
+                        machine: None,
+                    },
+                ]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+
+        // 1. Between Shepherd runs, Lead delegates using the shared `Runtime` token
+        //    (not in `run_token_sessions`) and omits `agent_id` / `model`.
+        let shared_runtime = state
+            .mcp_tokens
+            .issue(
+                TokenBinding::Runtime {
+                    agent_id: "claude".into(),
+                },
+                "claude (shared runtime)".into(),
+                crate::mcp::tokens::NO_EXPIRY,
+            )
+            .await
+            .unwrap();
+        let runtime_mcp = MuqunMcp::new(state.clone(), shared_runtime.session.clone());
+        let (del_err, _, delegated) = answer(
+            runtime_mcp
+                .tasks_delegate(Parameters(DelegateArgs {
+                    goal: "Refactor merchant settlement screen".into(),
+                    cwd: Some(cwd.clone()),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(!del_err, "{delegated}");
+        let between_runs_tid = TaskId(delegated["task_id"].as_str().unwrap().to_owned());
+
+        // #29: Automatic pool selection skipped #1 (`opencode`) and routed to #2 (`claude`),
+        // returning `routed_differently: true` and structured `pool_fallback`.
+        assert_eq!(delegated["effective_agent"], "claude", "{delegated}");
+        assert_eq!(delegated["routed_differently"], true, "{delegated}");
+        assert_eq!(
+            delegated["pool_fallback"]["preferred_agent"], "opencode",
+            "{delegated}"
+        );
+        assert_eq!(
+            delegated["pool_fallback"]["preferred_model"], "nexus-fireworks/auto",
+            "{delegated}"
+        );
+        assert_eq!(
+            delegated["pool_fallback"]["selected_agent"], "claude",
+            "{delegated}"
+        );
+
+        // #28: `task_notices` MUST be registered even when only `caller_asid` resolved!
+        assert_eq!(
+            state.tasks.notice_of(&between_runs_tid).await,
+            Some(crate::tasks::domain::NoticeTarget::Session {
+                agent_id: "claude".into(),
+                asid: "lead-restart-asid".into(),
+            })
+        );
+
+        // Also insert a pre-patch orphan delegation linked ONLY via `session_parent_links`
+        // (no `task_notices`, no `parent_task_id`, no `run_id`, owned by an earlier closed run key
+        // so direct `owned(&self.by(), id)` returns `NotYours` for both the new run and `Runtime`).
+        let now = crate::tasks::domain::now_ms();
+        let legacy_orphan_tid = state
+            .tasks
+            .insert_for_test(&crate::tasks::domain::Task {
+                id: TaskId::new(),
+                kind: crate::tasks::domain::TaskKind::Delegation,
+                goal: "Legacy pre-restart worktree task".into(),
+                cwd: Some(cwd.clone()),
+                binding: TaskBinding::AgentSession {
+                    agent_id: "claude".into(),
+                    asid: "legacy-bot-asid".into(),
+                },
+                state: crate::tasks::domain::TaskState::Working,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: crate::tasks::domain::PrincipalKind::Assistant,
+                    id: "run:prior_closed_run".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 1,
+                parent: None,
+                origin: crate::tasks::domain::TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: Vec::new(),
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+        crate::orchestration::record_session_parent(
+            &state.db,
+            "legacy-bot-asid".into(),
+            "lead-restart-asid".into(),
+            Some(legacy_orphan_tid.0.clone()),
+            now,
+        )
+        .await
+        .unwrap();
+
+        // 2. Now the Lead session restarts into a brand-new live Shepherd run (`run_after_restart`)
+        //    with a newly minted `TokenBinding::Run` credential (`owner_key = "run:run_after_restart"`).
+        let run_id = "run_after_restart";
+        let lead_task_id = state
+            .tasks
+            .insert_for_test(&crate::tasks::domain::Task {
+                id: TaskId::new(),
+                kind: crate::tasks::domain::TaskKind::Delegation,
+                goal: "Continue merchant delivery".into(),
+                cwd: Some(cwd.clone()),
+                binding: TaskBinding::AgentSession {
+                    agent_id: "claude".into(),
+                    asid: "lead-restart-asid".into(),
+                },
+                state: crate::tasks::domain::TaskState::Working,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: crate::tasks::domain::PrincipalKind::Device,
+                    id: "d1".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 1,
+                parent: None,
+                origin: crate::tasks::domain::TaskOrigin::Device,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: Vec::new(),
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+        let lead_tid_str = lead_task_id.0.clone();
+        let cwd_for_run = cwd.clone();
+        state
+            .db
+            .call(move |c| {
+                let req = json!({
+                    "client_ref": "c-restart",
+                    "goal": "Continue merchant delivery",
+                    "cwd": cwd_for_run,
+                    "coordinator": "claude",
+                    "asid": "lead-restart-asid",
+                })
+                .to_string();
+                let st = json!({
+                    "mao_phase": "coding",
+                    "coder_asid": "lead-restart-asid",
+                    "lead_task_id": lead_tid_str,
+                })
+                .to_string();
+                c.execute(
+                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, task_id, state_json) \
+                     VALUES(?1, 'device:d1', 'c-restart', ?2, ?3, ?4, ?5)",
+                    rusqlite::params![run_id, req, now as i64, lead_tid_str, st],
+                )?;
+                c.execute(
+                    "UPDATE tasks SET run_id = ?2 WHERE id = ?1",
+                    rusqlite::params![lead_tid_str, run_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let rotated_run_tok = state
+            .mcp_tokens
+            .issue(
+                TokenBinding::Run {
+                    run_id: run_id.into(),
+                    task_id: lead_task_id.0.clone(),
+                    attempt: 1,
+                    role: "lead".into(),
+                    agent_id: "claude".into(),
+                },
+                "claude (run session)".into(),
+                crate::mcp::tokens::NO_EXPIRY,
+            )
+            .await
+            .unwrap();
+        let rotated_tok_id = rotated_run_tok.session.token_id.clone();
+        state
+            .db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+                     VALUES(?1, 'claude', 'lead-restart-asid', ?2)",
+                    rusqlite::params![rotated_tok_id, now as i64],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let rotated_lead_mcp = MuqunMcp::new(state.clone(), rotated_run_tok.session.clone());
+
+        // Both pre-run child tasks MUST be readable from the rotated `Run` Lead token!
+        for tid in [&between_runs_tid, &legacy_orphan_tid] {
+            let (read_err, _, read_body) = answer(
+                rotated_lead_mcp
+                    .tasks_read(Parameters(ReadArgs {
+                        task_id: Some(tid.0.clone()),
+                        what: What::Status,
+                        ..Default::default()
+                    }))
+                    .await,
+            );
+            assert!(
+                !read_err,
+                "Lead after token rotation must read prior child task {}: {read_body}",
+                tid.0
+            );
+            assert_eq!(read_body["task_id"], tid.0);
+        }
+
+        // `tasks.read(what: "run")` in the new Shepherd run MUST surface both in `prior_run_tasks`!
+        let (ov_err, _, overview) = answer(
+            rotated_lead_mcp
+                .tasks_read(Parameters(ReadArgs {
+                    what: What::Run,
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(!ov_err, "{overview}");
+        let prior_ids: Vec<&str> = overview["prior_run_tasks"]
+            .as_array()
+            .expect("prior_run_tasks array")
+            .iter()
+            .filter_map(|t| t["task_id"].as_str())
+            .collect();
+        assert!(
+            prior_ids.contains(&between_runs_tid.0.as_str())
+                && prior_ids.contains(&legacy_orphan_tid.0.as_str()),
+            "expected both pre-restart tasks in prior_run_tasks, got {prior_ids:?}: {overview}"
+        );
+
+        // When `legacy_orphan_tid` completes, it surfaces in `unread_completed_tasks` too!
+        state
+            .tasks
+            .complete_with(
+                &legacy_orphan_tid,
+                "Finished legacy worktree edits",
+                Outcome::Done,
+                None,
+            )
+            .await
+            .unwrap();
+        let unread = rotated_lead_mcp.unread_completed_tasks_json(None).await;
+        assert!(
+            unread
+                .iter()
+                .any(|item| item["task_id"] == legacy_orphan_tid.0),
+            "expected legacy_orphan_tid in unread_completed_tasks: {unread:?}"
+        );
+
+        // `tasks.cancel` on `between_runs_tid` from the rotated Lead token ALSO succeeds!
+        let (cancel_err, _, cancel_body) = answer(
+            rotated_lead_mcp
+                .tasks_cancel(Parameters(CancelArgs {
+                    task_id: between_runs_tid.0.clone(),
+                    name: None,
+                }))
+                .await,
+        );
+        assert!(
+            !cancel_err,
+            "Lead must be able to cancel prior task: {cancel_body}"
+        );
+
+        // Meanwhile, a DIFFERENT Lead session (`unrelated-lead-asid`) in its own run is strictly denied (`task_not_found`)!
+        let other_lead_tid = state
+            .tasks
+            .insert_for_test(&crate::tasks::domain::Task {
+                id: TaskId::new(),
+                kind: crate::tasks::domain::TaskKind::Delegation,
+                goal: "Unrelated project run".into(),
+                cwd: Some(cwd.clone()),
+                binding: TaskBinding::AgentSession {
+                    agent_id: "claude".into(),
+                    asid: "unrelated-lead-asid".into(),
+                },
+                state: crate::tasks::domain::TaskState::Working,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: crate::tasks::domain::PrincipalKind::Device,
+                    id: "d1".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 1,
+                parent: None,
+                origin: crate::tasks::domain::TaskOrigin::Device,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: Vec::new(),
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+        let other_lead_str = other_lead_tid.0.clone();
+        state
+            .db
+            .call(move |c| {
+                let st = json!({
+                    "mao_phase": "coding",
+                    "coder_asid": "unrelated-lead-asid",
+                    "lead_task_id": other_lead_str,
+                })
+                .to_string();
+                c.execute(
+                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, task_id, state_json) \
+                     VALUES('other_run', 'device:d1', 'c-other', '{}', ?1, ?2, ?3)",
+                    rusqlite::params![now as i64, other_lead_str, st],
+                )?;
+                c.execute(
+                    "UPDATE tasks SET run_id = 'other_run' WHERE id = ?1",
+                    [other_lead_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let other_tok = state
+            .mcp_tokens
+            .issue(
+                TokenBinding::Run {
+                    run_id: "other_run".into(),
+                    task_id: other_lead_tid.0.clone(),
+                    attempt: 1,
+                    role: "lead".into(),
+                    agent_id: "claude".into(),
+                },
+                "claude (other lead)".into(),
+                crate::mcp::tokens::NO_EXPIRY,
+            )
+            .await
+            .unwrap();
+        let other_tok_id = other_tok.session.token_id.clone();
+        state
+            .db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+                     VALUES(?1, 'claude', 'unrelated-lead-asid', ?2)",
+                    rusqlite::params![other_tok_id, now as i64],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let other_mcp = MuqunMcp::new(state.clone(), other_tok.session);
+        let (other_err, _, other_body) = answer(
+            other_mcp
+                .tasks_read(Parameters(ReadArgs {
+                    task_id: Some(legacy_orphan_tid.0.clone()),
+                    what: What::Status,
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(
+            other_err,
+            "unrelated Lead session must not read another Lead's child task: {other_body}"
+        );
+        assert_eq!(other_body["error"], "task_not_found", "{other_body}");
     }
 }
 

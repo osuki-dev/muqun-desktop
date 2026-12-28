@@ -523,20 +523,20 @@ pub(crate) async fn admit(
                 )));
             }
             review_run.request.shepherd_pool.retain(|spec| {
-                !run.state
-                    .exhausted_candidates
-                    .contains(&candidate_key(spec))
-                    && run
+                let live_status = run.state.route_decision.as_ref().and_then(|decision| {
+                    decision
+                        .candidates
+                        .iter()
+                        .find(|status| candidate_key(&status.spec) == candidate_key(spec))
+                });
+                let recovered = live_status
+                    .is_some_and(|s| s.is_usable() && s.remaining_pct.is_some_and(|pct| pct > 0));
+                (recovered
+                    || !run
                         .state
-                        .route_decision
-                        .as_ref()
-                        .and_then(|decision| {
-                            decision
-                                .candidates
-                                .iter()
-                                .find(|status| candidate_key(&status.spec) == candidate_key(spec))
-                        })
-                        .is_none_or(|status| status.is_usable())
+                        .exhausted_candidates
+                        .contains(&candidate_key(spec)))
+                    && live_status.is_none_or(|status| status.is_usable())
             });
             if review_run.request.shepherd_pool.is_empty() {
                 return Err(Refusal::Pool(PoolRefusal::new(
@@ -666,6 +666,124 @@ pub(crate) async fn fallback_pool_entries(
         }
     }
     ordered
+}
+
+/// When an automatic pool-selected delegation (`agent_id` and `model` omitted)
+/// skips the #1 configured pool entry for `(spec.purpose, machine, remote)` and
+/// falls back to another candidate, return a structured explanation so the Lead
+/// immediately sees why its preferred pool entry was bypassed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pool_fallback_json(
+    state: &AppState,
+    run_id: Option<&str>,
+    caller_asid: Option<&str>,
+    parent_task_id: Option<&str>,
+    machine: Option<&str>,
+    spec: &WorkSpec,
+    remote: bool,
+    effective_agent: Option<&str>,
+    effective_model: Option<&str>,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let eff_agent = normalized_opt(effective_agent)?;
+    let here = Here::of(state);
+    let req_machine = normalized_machine(machine);
+    let (primary_pool, run_exhausted): (Vec<ReviewerSpec>, Vec<String>) = if let Some(rid) = run_id
+    {
+        let (shepherd, agent) = current_pools_of_run(state, rid).await.unwrap_or_default();
+        let exhausted = store::read(&state.db, rid.to_owned())
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.state.exhausted_candidates)
+            .unwrap_or_default();
+        let pool = if spec.purpose == WorkPurpose::Review || agent.is_empty() {
+            shepherd
+        } else {
+            agent
+        };
+        (pool, exhausted)
+    } else {
+        let saved = super::pools::for_caller(&state.db, caller_asid, parent_task_id)
+            .await
+            .ok()?;
+        let pool = if spec.purpose == WorkPurpose::Review || saved.agent_pool.is_empty() {
+            saved.shepherd_pool
+        } else {
+            saved.agent_pool
+        };
+        (pool, Vec::new())
+    };
+    let allows_machine = |entry: &ReviewerSpec| -> bool {
+        match here.bound(entry) {
+            Bound::Anywhere => !remote,
+            bound => bound.allows(remote, req_machine),
+        }
+    };
+    let preferred = primary_pool.into_iter().find(allows_machine)?;
+    let agent_matches = preferred.agent.eq_ignore_ascii_case(eff_agent);
+    let model_matches = match (
+        normalized_opt(preferred.model.as_deref()),
+        normalized_opt(effective_model),
+    ) {
+        (Some(pm), Some(em)) => model_id_matches(pm, em),
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    if agent_matches && model_matches {
+        return None;
+    }
+    let probed = super::candidates::probe_specs(
+        state,
+        vec![preferred.clone()],
+        spec.purpose == WorkPurpose::Review,
+    )
+    .await;
+    let status = probed.first();
+    let reason = if let Some(st) = status {
+        if !st.is_usable() {
+            st.reason.clone().unwrap_or_else(|| st.health.clone())
+        } else if run_exhausted.contains(&candidate_key(&preferred))
+            && !st.remaining_pct.is_some_and(|pct| pct > 0)
+        {
+            "exhausted_in_run".to_owned()
+        } else if st.standing() == super::candidates::Health::Low {
+            format!("low_remaining_quota ({}%)", st.remaining_pct.unwrap_or(0))
+        } else {
+            st.reason
+                .clone()
+                .unwrap_or_else(|| "model_or_variant_unavailable".to_owned())
+        }
+    } else if run_exhausted.contains(&candidate_key(&preferred)) {
+        "exhausted_in_run".to_owned()
+    } else {
+        "unavailable".to_owned()
+    };
+    let pref_desc = match normalized_opt(preferred.model.as_deref()) {
+        Some(m) => format!("{} ({m})", preferred.agent),
+        None => preferred.agent.clone(),
+    };
+    let sel_desc = match normalized_opt(effective_model) {
+        Some(m) => format!("{eff_agent} ({m})"),
+        None => eff_agent.to_owned(),
+    };
+    let mut out = json!({
+        "preferred_agent": preferred.agent,
+        "preferred_model": preferred.model,
+        "selected_agent": eff_agent,
+        "selected_model": effective_model,
+        "reason": reason,
+        "message": format!(
+            "Preferred pool entry {pref_desc} was unavailable ({reason}); routed to {sel_desc}."
+        ),
+    });
+    if let Some(st) = status {
+        out["preferred_health"] = json!(st.health);
+        if let Some(pct) = st.remaining_pct {
+            out["preferred_remaining_pct"] = json!(pct);
+        }
+    }
+    Some(out)
 }
 
 fn compact_overview_preview(raw: &str, max_lines: usize, max_chars: usize) -> String {
@@ -1339,10 +1457,19 @@ fn apply_pool_defaults_for_tier(
         }
     };
 
-    let is_exhausted = |spec: &ReviewerSpec| {
+    let live_recovered = |spec: &ReviewerSpec| {
         run.state
-            .exhausted_candidates
-            .contains(&candidate_key(spec))
+            .worker_statuses
+            .iter()
+            .find(|s| candidate_key(&s.spec) == candidate_key(spec))
+            .is_some_and(|s| s.is_usable() && s.remaining_pct.is_some_and(|pct| pct > 0))
+    };
+    let is_exhausted = |spec: &ReviewerSpec| {
+        (!live_recovered(spec)
+            && run
+                .state
+                .exhausted_candidates
+                .contains(&candidate_key(spec)))
             || run
                 .state
                 .worker_statuses
@@ -1353,10 +1480,11 @@ fn apply_pool_defaults_for_tier(
     let mut worker_specs: Vec<&ReviewerSpec> = Vec::new();
     for status in &run.state.worker_statuses {
         if status.is_usable()
-            && !run
-                .state
-                .exhausted_candidates
-                .contains(&candidate_key(&status.spec))
+            && (status.remaining_pct.is_some_and(|pct| pct > 0)
+                || !run
+                    .state
+                    .exhausted_candidates
+                    .contains(&candidate_key(&status.spec)))
             && machine_matches(&status.spec)
         {
             worker_specs.push(&status.spec);
@@ -1990,6 +2118,39 @@ mod worker_pool_defaults_tests {
         apply_worker_pool_defaults_from_run(&run, &mut req, false);
         assert_eq!(req.agent_id.as_deref(), Some("claude"));
         assert_eq!(req.model.as_deref(), Some("claude/default"));
+
+        // Once the live quota window resets (`remaining_pct > 0` and healthy),
+        // the stale `exhausted_candidates` entry is ignored and `opencode` is
+        // chosen again as the #1 preferred pool entry.
+        run.state.worker_statuses = vec![
+            crate::orchestration::candidates::CandidateStatus {
+                spec: first_opencode,
+                health: "healthy".into(),
+                reason: None,
+                remaining_pct: Some(61),
+                resets_at_ms: None,
+            },
+            crate::orchestration::candidates::CandidateStatus {
+                spec: ReviewerSpec {
+                    agent: "claude".into(),
+                    model: Some("claude/default".into()),
+                    variant: None,
+                    machine: None,
+                },
+                health: "healthy".into(),
+                reason: None,
+                remaining_pct: Some(28),
+                resets_at_ms: None,
+            },
+        ];
+        let mut recovered_req = crate::tasks::service::DelegateRequest {
+            goal: "implement order filters".into(),
+            ..Default::default()
+        };
+        apply_worker_pool_defaults_from_run(&run, &mut recovered_req, false);
+        assert_eq!(recovered_req.agent_id.as_deref(), Some("opencode"));
+        assert_eq!(recovered_req.model.as_deref(), Some("nexus-fireworks/auto"));
+        assert_eq!(recovered_req.variant.as_deref(), Some("high"));
     }
 }
 
@@ -2189,5 +2350,81 @@ mod admission_tests {
         assert_eq!(request.agent_id.as_deref(), Some("claude"));
         assert_eq!(request.model.as_deref(), Some("claude/fable"));
         assert_eq!(request.variant.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn pool_fallback_json_explains_when_preferred_pool_entry_is_skipped() {
+        let state = crate::test_state("admin", Vec::new());
+        let claude = crate::test_support::FakeAgent::new("claude");
+        state.agent_runtime.attach_for_test(claude.manager()).await;
+        super::super::settings::write(
+            &state.db,
+            super::super::settings::Patch {
+                agent_pool: Some(vec![
+                    ReviewerSpec {
+                        agent: "opencode".into(),
+                        model: Some("nexus-fireworks/auto".into()),
+                        variant: Some("high".into()),
+                        machine: None,
+                    },
+                    ReviewerSpec {
+                        agent: "claude".into(),
+                        model: None,
+                        variant: None,
+                        machine: None,
+                    },
+                ]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+
+        // Preferred #1 entry selected -> no fallback notice.
+        let no_fallback = super::pool_fallback_json(
+            &state,
+            None,
+            Some("lead-asid"),
+            None,
+            None,
+            &WorkSpec::default(),
+            false,
+            Some("opencode"),
+            Some("nexus-fireworks/auto"),
+        )
+        .await;
+        assert!(no_fallback.is_none(), "{no_fallback:?}");
+
+        // Preferred #1 entry skipped -> structured fallback reason returned.
+        let fallback = super::pool_fallback_json(
+            &state,
+            None,
+            Some("lead-asid"),
+            None,
+            None,
+            &WorkSpec::default(),
+            false,
+            Some("claude"),
+            Some("claude/default"),
+        )
+        .await
+        .expect("fallback metadata when #1 pool entry was skipped");
+        assert_eq!(fallback["preferred_agent"], "opencode");
+        assert_eq!(fallback["preferred_model"], "nexus-fireworks/auto");
+        assert_eq!(fallback["selected_agent"], "claude");
+        assert_eq!(fallback["selected_model"], "claude/default");
+        assert!(
+            fallback["reason"]
+                .as_str()
+                .is_some_and(|r| !r.trim().is_empty()),
+            "{fallback}"
+        );
+        assert!(
+            fallback["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("opencode") && m.contains("claude")),
+            "{fallback}"
+        );
     }
 }
