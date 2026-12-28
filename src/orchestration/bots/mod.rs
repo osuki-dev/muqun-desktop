@@ -8,6 +8,7 @@
 //! Role text is the person's data: it is stored and sent to agents, never
 //! logged.
 
+pub(crate) mod cwd_tracker;
 pub(crate) mod runtime;
 pub(crate) mod store;
 #[cfg(test)]

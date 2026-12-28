@@ -269,7 +269,7 @@ pub(super) fn candidate_health_strip(
                 .gap(5.0)
                 .center_y()
                 .radius(k.radius.md)
-                .fill(k.c.layer_02.alpha(0.65))
+                .fill(k.c.layer_02)
                 .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
                 .child(agents::mark(&c.agent, 11.0, s.dark))
                 .child(
@@ -595,21 +595,131 @@ fn antigravity_model_chat_group(bare: &str) -> Option<&'static str> {
     }
 }
 
-fn provider_scoped_bucket(id: &str) -> Option<&'static str> {
-    if id == "opencode-go" {
+fn provider_scoped_bucket(id: &str) -> Option<&str> {
+    let id = id.trim();
+    if matches!(
+        id,
+        "nexus-fireworks" | "pi-fireworks" | "fireworks" | "fireworks-ai"
+    ) {
+        Some("fireworks")
+    } else if matches!(id, "opencode-go" | "opencode") {
         Some("opencode-go")
-    } else if id == "pi-deepseek" || id.starts_with("pi-deepseek-") {
-        Some("deepseek")
-    } else if id == "pi-openrouter" {
-        Some("openrouter")
-    } else if id == "pi-github-copilot" {
+    } else if matches!(id, "github-copilot" | "pi-github-copilot") {
         Some("github-copilot")
-    } else if id == "pi-openai-codex" {
+    } else if matches!(id, "openai-codex" | "pi-openai-codex") {
         Some("openai-codex")
-    } else if id == "pi-openai-chatgpt" {
-        Some("openai-chatgpt")
+    } else if id == "deepseek"
+        || id.starts_with("deepseek-")
+        || id == "pi-deepseek"
+        || id.starts_with("pi-deepseek")
+    {
+        Some("deepseek")
+    } else if let Some(rest) = id.strip_prefix("pi-") {
+        (!rest.is_empty()).then_some(rest)
     } else {
         None
+    }
+}
+
+fn model_provider_family(provider_id: &str) -> &str {
+    let provider = provider_id.trim();
+    if provider.eq_ignore_ascii_case("nexus-fireworks")
+        || provider.eq_ignore_ascii_case("fireworks")
+        || provider.eq_ignore_ascii_case("fireworks-ai")
+        || provider.eq_ignore_ascii_case("fireworks-azure")
+    {
+        "fireworks"
+    } else if provider.eq_ignore_ascii_case("opencode-go")
+        || provider.eq_ignore_ascii_case("opencode")
+    {
+        "opencode-go"
+    } else if provider.eq_ignore_ascii_case("copilot")
+        || provider.eq_ignore_ascii_case("github-copilot")
+    {
+        "github-copilot"
+    } else if provider.eq_ignore_ascii_case("openai-codex")
+        || provider.eq_ignore_ascii_case("codex")
+        || provider.eq_ignore_ascii_case("openai")
+    {
+        "openai-codex"
+    } else if provider.eq_ignore_ascii_case("deepseek") {
+        "deepseek"
+    } else {
+        provider
+    }
+}
+
+fn bucket_json_provider_ids(bucket: &serde_json::Value) -> Vec<&str> {
+    bucket
+        .get("provider_ids")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_provider_scoped_bucket_json(bucket: &serde_json::Value) -> bool {
+    !bucket_json_provider_ids(bucket).is_empty()
+        || bucket
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| provider_scoped_bucket(id).is_some())
+}
+
+fn bucket_json_matches_provider(bucket: &serde_json::Value, provider_id: &str) -> bool {
+    let provider = provider_id.trim();
+    if provider.is_empty() {
+        return false;
+    }
+    let declared = bucket_json_provider_ids(bucket);
+    if !declared.is_empty() {
+        let family = model_provider_family(provider);
+        return declared
+            .iter()
+            .any(|pid| pid.eq_ignore_ascii_case(provider) || pid.eq_ignore_ascii_case(family));
+    }
+    bucket
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(provider_scoped_bucket)
+        .is_some_and(|family| provider_family_matches(family, provider))
+}
+
+fn model_target_provider(model: &ModelRef) -> Option<&str> {
+    let provider = model.provider_id.trim();
+    if !provider.is_empty() {
+        return Some(provider);
+    }
+    model
+        .model_id
+        .split_once('/')
+        .map(|(prefix, _)| prefix.trim())
+        .filter(|prefix| !prefix.is_empty())
+}
+
+fn provider_family_matches(family: &str, provider_id: &str) -> bool {
+    let provider = provider_id.trim();
+    if provider.is_empty() {
+        return false;
+    }
+    let eq = |expected: &str| provider.eq_ignore_ascii_case(expected);
+    if family.eq_ignore_ascii_case("fireworks") {
+        eq("nexus-fireworks") || eq("fireworks") || eq("fireworks-ai") || eq("fireworks-azure")
+    } else if family.eq_ignore_ascii_case("opencode-go") {
+        eq("opencode-go") || eq("opencode")
+    } else if family.eq_ignore_ascii_case("github-copilot") {
+        eq("copilot") || eq("github-copilot")
+    } else if family.eq_ignore_ascii_case("openai-codex") {
+        eq("openai-codex") || eq("codex") || eq("openai")
+    } else if family.eq_ignore_ascii_case("deepseek") {
+        eq("deepseek")
+    } else {
+        provider.eq_ignore_ascii_case(family)
     }
 }
 
@@ -624,12 +734,8 @@ pub(crate) fn agent_min_remaining_pct(
     }
     let ordinary_allowed = raw.get("ordinary_usage_allowed").and_then(|v| v.as_bool());
     let buckets = raw.get("limits").and_then(|v| v.as_array())?;
-    let all_provider_scoped = !buckets.is_empty()
-        && buckets.iter().all(|b| {
-            b.get("id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| provider_scoped_bucket(id).is_some())
-        });
+    let all_provider_scoped =
+        !buckets.is_empty() && buckets.iter().all(is_provider_scoped_bucket_json);
     if !all_provider_scoped && ordinary_allowed == Some(false) {
         return Some(0.0);
     }
@@ -646,9 +752,7 @@ pub(crate) fn agent_min_remaining_pct(
                 .to_ascii_lowercase()
         })
         .filter(|m| !m.is_empty());
-    let target_provider = model
-        .map(|m| m.provider_id.trim())
-        .filter(|p| !p.is_empty());
+    let target_provider = model.and_then(model_target_provider);
     let all_agy = buckets.iter().all(|b| {
         b.get("id")
             .and_then(|v| v.as_str())
@@ -671,9 +775,7 @@ pub(crate) fn agent_min_remaining_pct(
             }
         } else if all_provider_scoped {
             if let Some(provider) = target_provider {
-                if !provider_scoped_bucket(bucket_id)
-                    .is_some_and(|p| p.eq_ignore_ascii_case(provider))
-                {
+                if !bucket_json_matches_provider(bucket, provider) {
                     continue;
                 }
             }
@@ -770,12 +872,8 @@ pub(crate) fn agent_limits_exhausted(
     }
     let ordinary_allowed = raw.get("ordinary_usage_allowed").and_then(|v| v.as_bool());
     let buckets = raw.get("limits").and_then(|v| v.as_array())?;
-    let all_provider_scoped = !buckets.is_empty()
-        && buckets.iter().all(|b| {
-            b.get("id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| provider_scoped_bucket(id).is_some())
-        });
+    let all_provider_scoped =
+        !buckets.is_empty() && buckets.iter().all(is_provider_scoped_bucket_json);
     if !all_provider_scoped && ordinary_allowed == Some(false) {
         return Some("account usage limit reached".into());
     }
@@ -792,9 +890,7 @@ pub(crate) fn agent_limits_exhausted(
                 .to_ascii_lowercase()
         })
         .filter(|m| !m.is_empty());
-    let target_provider = model
-        .map(|m| m.provider_id.trim())
-        .filter(|p| !p.is_empty());
+    let target_provider = model.and_then(model_target_provider);
     let all_agy = buckets.iter().all(|b| {
         b.get("id")
             .and_then(|v| v.as_str())
@@ -849,12 +945,7 @@ pub(crate) fn agent_limits_exhausted(
         if let Some(provider) = target_provider {
             let matching: Vec<_> = buckets
                 .iter()
-                .filter(|b| {
-                    b.get("id")
-                        .and_then(|v| v.as_str())
-                        .and_then(provider_scoped_bucket)
-                        .is_some_and(|p| p.eq_ignore_ascii_case(provider))
-                })
+                .filter(|b| bucket_json_matches_provider(b, provider))
                 .collect();
             if matching.is_empty() {
                 return None;
@@ -1184,7 +1275,10 @@ pub(super) fn quota_exhausted_banner_for(
             .px(if compact { 10.0 } else { 14.0 })
             .gap(8.0)
             .center_y()
-            .fill(k.c.layer_01.mix(k.c.warning.icon, 0.08).alpha(0.80))
+            .fill(
+                s.look()
+                    .tint(k.c.layer_01.mix(k.c.warning.icon, 0.08), 0.76),
+            )
             .child(pill)
             .child(
                 text(detail)

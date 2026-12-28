@@ -29,6 +29,10 @@ pub struct AgentSessionSnapshot {
     #[serde(default)]
     pub inbox: Vec<serde_json::Value>,
     pub seq: u64,
+    /// Whether the Gateway has confirmed that no older history exists beyond
+    /// the returned window (`None` when unknown, e.g. cold preview or legacy wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_exhausted: Option<bool>,
 }
 
 pub trait SessionMirrorPort: Send + Sync {

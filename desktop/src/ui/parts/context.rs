@@ -8,7 +8,8 @@
 use std::collections::HashSet;
 
 use muqun_gateway::agents::{
-    AgentPart, AgentSessionId, AgentSessionInfo, AgentSessionStatus, CompactionStatus, TokensUsage,
+    AgentPart, AgentSessionId, AgentSessionInfo, AgentSessionStatus, CompactionStatus, ModelRef,
+    TokensUsage,
 };
 use rune::{col, el, row, text, Color, Cursor, El};
 use rune_kit::{Button, ButtonVariant, Kit};
@@ -694,8 +695,7 @@ fn plan_badge(k: &Kit, plan: &str) -> El {
         .px(8.0)
         .py(3.0)
         .radius(k.radius.sm)
-        .fill(k.c.layer_02.alpha(0.7))
-        .border(1.0, k.c.border_weak.alpha(0.5))
+        .fill(k.c.layer_02)
         .center_y()
         .child(
             text(plan.to_string())
@@ -934,7 +934,139 @@ pub fn collapsed_quota_summary(s: &UiState, k: &Kit, agent: &str) -> Option<El> 
     }
     Some(strip)
 }
+fn bucket_provider_family(id: &str) -> Option<&str> {
+    let id = id.trim();
+    if matches!(
+        id,
+        "nexus-fireworks" | "pi-fireworks" | "fireworks" | "fireworks-ai"
+    ) {
+        Some("fireworks")
+    } else if matches!(id, "opencode-go" | "opencode") {
+        Some("opencode-go")
+    } else if matches!(id, "github-copilot" | "pi-github-copilot") {
+        Some("github-copilot")
+    } else if matches!(id, "openai-codex" | "pi-openai-codex") {
+        Some("openai-codex")
+    } else if id == "deepseek"
+        || id.starts_with("deepseek-")
+        || id == "pi-deepseek"
+        || id.starts_with("pi-deepseek")
+    {
+        Some("deepseek")
+    } else if let Some(rest) = id.strip_prefix("pi-") {
+        (!rest.is_empty()).then_some(rest)
+    } else {
+        None
+    }
+}
+
+fn model_provider_family(provider_id: &str) -> Option<&str> {
+    let provider = provider_id.trim();
+    if provider.is_empty() {
+        return None;
+    }
+    let lower = provider.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "nexus-fireworks" | "fireworks" | "fireworks-ai" | "fireworks-azure"
+    ) {
+        Some("fireworks")
+    } else if matches!(lower.as_str(), "opencode-go" | "opencode") {
+        Some("opencode-go")
+    } else if matches!(lower.as_str(), "copilot" | "github-copilot") {
+        Some("github-copilot")
+    } else if matches!(lower.as_str(), "openai-codex" | "codex" | "openai") {
+        Some("openai-codex")
+    } else if lower == "deepseek" {
+        Some("deepseek")
+    } else {
+        Some(provider)
+    }
+}
+
+fn model_usage_provider(model: &ModelRef) -> Option<&str> {
+    let provider = model.provider_id.trim();
+    if !provider.is_empty() {
+        return Some(provider);
+    }
+    model
+        .model_id
+        .split_once('/')
+        .map(|(prefix, _)| prefix.trim())
+        .filter(|prefix| !prefix.is_empty())
+}
+
+fn bucket_provider_ids(bucket: &Value) -> Vec<&str> {
+    bucket
+        .get("provider_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn filtered_limit_buckets<'a>(
+    available: Option<&'a Value>,
+    model: Option<&ModelRef>,
+) -> Option<Vec<&'a Value>> {
+    let raw: Vec<&Value> = available
+        .and_then(|l| l.get("limits").and_then(Value::as_array))
+        .map(|arr| arr.iter().collect())
+        .unwrap_or_default();
+    let Some(provider) = model.and_then(model_usage_provider) else {
+        return Some(
+            raw.into_iter()
+                .filter(|b| has_account_limit_values(b))
+                .collect(),
+        );
+    };
+    let model_family = model_provider_family(provider);
+    let filtered: Vec<&Value> = raw
+        .iter()
+        .copied()
+        .filter(|bucket| {
+            let declared = bucket_provider_ids(bucket);
+            if !declared.is_empty() {
+                return declared.iter().any(|pid| {
+                    pid.eq_ignore_ascii_case(provider)
+                        || model_family.is_some_and(|wanted| pid.eq_ignore_ascii_case(wanted))
+                });
+            }
+            let id = bucket.get("id").and_then(Value::as_str).unwrap_or("");
+            match bucket_provider_family(id) {
+                None => true,
+                Some(family) => {
+                    model_family.is_some_and(|wanted| family.eq_ignore_ascii_case(wanted))
+                }
+            }
+        })
+        .collect();
+    if !raw.is_empty() && filtered.is_empty() {
+        return None;
+    }
+    Some(
+        filtered
+            .into_iter()
+            .filter(|b| has_account_limit_values(b))
+            .collect(),
+    )
+}
+
 pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
+    limits_section_for_model(s, k, agent, None)
+}
+
+pub fn limits_section_for_model(
+    s: &UiState,
+    k: &Kit,
+    agent: &str,
+    model: Option<&ModelRef>,
+) -> Option<El> {
     if !supports_limits(s, agent) {
         return None;
     }
@@ -946,10 +1078,7 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
     let limits_opt = loaded.and_then(|v| v.as_ref());
     let available = limits_opt
         .and_then(|l| (l.get("status").and_then(Value::as_str) == Some("available")).then_some(l));
-    let buckets: Vec<&Value> = available
-        .and_then(|l| l.get("limits").and_then(Value::as_array))
-        .map(|arr| arr.iter().filter(|b| has_account_limit_values(b)).collect())
-        .unwrap_or_default();
+    let buckets = filtered_limit_buckets(available, model)?;
     let single_plan = single_plan_badge(available, &buckets);
 
     let refresh_agent = agent.to_string();
@@ -1118,8 +1247,7 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
                 .px(14.0)
                 .py(12.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_02.alpha(if k.dark { 0.45 } else { 0.55 }))
-                .border(1.0, k.c.border_weak.alpha(0.4))
+                .fill(k.c.layer_02)
                 .child(
                     row()
                         .w_full()
@@ -1155,8 +1283,7 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
                 .px(14.0)
                 .py(12.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_02.alpha(if k.dark { 0.35 } else { 0.45 }))
-                .border(1.0, k.c.border_weak.alpha(0.35));
+                .fill(k.c.layer_01);
             if let Some(c) = credits {
                 summary = summary.child(fact(
                     k,
@@ -1220,8 +1347,7 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
                 .px(14.0)
                 .py(12.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_02.alpha(if k.dark { 0.45 } else { 0.55 }))
-                .border(1.0, k.c.border_weak.alpha(0.4))
+                .fill(k.c.layer_02)
                 .child(fact(
                     k,
                     t("Monthly credit limit"),
@@ -1367,8 +1493,7 @@ fn token_tile(k: &Kit, key: String, label: &str, value: String) -> El {
         .px(10.0)
         .py(8.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_02.alpha(if k.dark { 0.45 } else { 0.55 }))
-        .border(1.0, k.c.border_weak.alpha(0.4))
+        .fill(k.c.layer_02)
         .child(
             text(label.to_string())
                 .font(k.ty.caption())
@@ -1495,8 +1620,7 @@ fn content(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
                     .px(8.0)
                     .py(3.0)
                     .radius(k.radius.sm)
-                    .fill(k.c.layer_02.alpha(if k.dark { 0.5 } else { 0.6 }))
-                    .border(1.0, k.c.border_weak.alpha(0.4))
+                    .fill(k.c.layer_02)
                     .child(
                         text(match language {
                             Language::En if messages == 1 => "1 message in context".to_string(),
@@ -1513,7 +1637,7 @@ fn content(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
     body = body.child(occupancy);
 
     // Account limits section (matches App order: right under context occupancy).
-    if let Some(limits) = limits_section(s, k, &info.agent_id) {
+    if let Some(limits) = limits_section_for_model(s, k, &info.agent_id, info.model.as_ref()) {
         body = body.child(limits);
     }
 
@@ -1915,5 +2039,144 @@ mod tests {
         s.account_limits.insert("antigravity".into(), Some(limits));
         let k = Kit::neutral(true);
         assert!(limits_section(&s, &k, "antigravity").is_some());
+    }
+    #[test]
+    fn limits_section_filters_provider_scoped_buckets_by_model() {
+        let limits = json!({
+            "status": "available",
+            "reason": null,
+            "observed_at_ms": now_ms(),
+            "ordinary_usage_allowed": true,
+            "limits": [
+                {
+                    "id": "opencode-go",
+                    "name": "OpenCode Go",
+                    "windows": [{
+                        "id": "rolling", "label": null, "unit": "percent",
+                        "used": 10.0, "limit": 100.0, "remaining": 90.0,
+                        "window_duration_minutes": 300, "resets_at_ms": now_ms() + 60_000
+                    }]
+                },
+                {
+                    "id": "nexus-fireworks",
+                    "name": "Fireworks Nexus",
+                    "windows": [{
+                        "id": "five_hour", "label": null, "unit": "percent",
+                        "used": 20.0, "limit": 100.0, "remaining": 80.0,
+                        "window_duration_minutes": 300, "resets_at_ms": now_ms() + 60_000
+                    }]
+                },
+                {
+                    "id": "default",
+                    "name": "Unscoped",
+                    "windows": [{
+                        "id": "primary", "label": null, "unit": "percent",
+                        "used": 5.0, "limit": 100.0, "remaining": 95.0,
+                        "window_duration_minutes": 300, "resets_at_ms": now_ms() + 60_000
+                    }]
+                }
+            ]
+        });
+        let ids = |model: Option<&ModelRef>| -> Option<Vec<String>> {
+            filtered_limit_buckets(Some(&limits), model).map(|buckets| {
+                buckets
+                    .iter()
+                    .filter_map(|b| b.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+        };
+        let model = |provider_id: &str, model_id: &str| ModelRef {
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+            variant: None,
+        };
+
+        assert_eq!(
+            ids(None),
+            Some(vec![
+                "opencode-go".to_string(),
+                "nexus-fireworks".to_string(),
+                "default".to_string()
+            ])
+        );
+        assert_eq!(
+            ids(Some(&model("nexus-fireworks", "auto"))),
+            Some(vec!["nexus-fireworks".to_string(), "default".to_string()])
+        );
+        assert_eq!(
+            ids(Some(&model("fireworks-azure", "auto"))),
+            Some(vec!["nexus-fireworks".to_string(), "default".to_string()])
+        );
+        assert_eq!(
+            ids(Some(&model("opencode", "go"))),
+            Some(vec!["opencode-go".to_string(), "default".to_string()])
+        );
+        assert_eq!(
+            ids(Some(&model("", "nexus-fireworks/auto"))),
+            Some(vec!["nexus-fireworks".to_string(), "default".to_string()])
+        );
+
+        // A provider with only scoped buckets of its own is hidden entirely.
+        let only_scoped = json!({
+            "status": "available",
+            "reason": null,
+            "observed_at_ms": now_ms(),
+            "limits": [
+                {"id": "opencode-go", "windows": [{"id": "rolling", "unit": "percent", "used": 1.0, "limit": 100.0, "remaining": 99.0}]},
+                {"id": "nexus-fireworks", "windows": [{"id": "five_hour", "unit": "percent", "used": 1.0, "limit": 100.0, "remaining": 99.0}]}
+            ]
+        });
+        assert!(
+            filtered_limit_buckets(Some(&only_scoped), Some(&model("anthropic", "claude")))
+                .is_none()
+        );
+
+        let (tx, _) = commands::channel();
+        let mut s = UiState::new(tx);
+        let mut agy = mk_codex_agent(false, true);
+        agy.id = "opencode".into();
+        agy.kind = "opencode".into();
+        agy.name = "OpenCode".into();
+        s.agents.push(agy);
+        s.account_limits
+            .insert("opencode".into(), Some(only_scoped));
+        let k = Kit::neutral(true);
+        // Settings -> Agents keeps the unfiltered section.
+        assert!(limits_section(&s, &k, "opencode").is_some());
+        // A session on an unmonitored provider hides unrelated provider quotas.
+        assert!(
+            limits_section_for_model(&s, &k, "opencode", Some(&model("anthropic", "claude")))
+                .is_none()
+        );
+        assert!(limits_section_for_model(
+            &s,
+            &k,
+            "opencode",
+            Some(&model("nexus-fireworks", "auto"))
+        )
+        .is_some());
+
+        // Data-driven `provider_ids` matches custom user-named providers automatically.
+        let custom_scoped = json!({
+            "status": "available",
+            "reason": null,
+            "observed_at_ms": now_ms(),
+            "limits": [
+                {
+                    "id": "nexus-fireworks",
+                    "provider_ids": ["nexus-fireworks", "fireworks", "my-fw-nexus"],
+                    "windows": [{"id": "five_hour", "unit": "percent", "used": 10.0, "limit": 100.0, "remaining": 90.0}]
+                }
+            ]
+        });
+        assert_eq!(
+            filtered_limit_buckets(Some(&custom_scoped), Some(&model("my-fw-nexus", "auto")))
+                .map(|b| b.len()),
+            Some(1)
+        );
+        assert!(
+            filtered_limit_buckets(Some(&custom_scoped), Some(&model("anthropic", "claude")))
+                .is_none()
+        );
     }
 }

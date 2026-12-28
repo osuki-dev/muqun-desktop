@@ -1557,6 +1557,7 @@
   "Pause": "หยุดชั่วคราว",
   "Freeze": "ระงับทั้งหมด",
   "Skip": "ข้าม",
+  "Skip all": "ข้ามทั้งหมด",
   "Retry with": "ลองอีกครั้งด้วย",
   "Optional note for the agents when they resume…": "บันทึกถึงเอเจนต์เมื่อทำต่อ (ไม่บังคับ)…",
   "Shepherd action failed": "การทำงานของ Shepherd ล้มเหลว",
@@ -1779,5 +1780,12 @@
   "Interactive": "Interactive",
   "Rendering…": "Rendering…",
   "Loaded plugin": "Loaded plugin",
-  "Reloaded plugin": "Reloaded plugin"
+  "Reloaded plugin": "Reloaded plugin",
+  "Text contrast": "Text contrast",
+  "Keep text crisp over wallpapers at low window opacity.": "Keep text crisp over wallpapers at low window opacity.",
+  "Crisp": "Crisp",
+  "Halo": "แสงฟุ้ง",
+  "Outline": "เส้นขอบ",
+  "Config sync": "ซิงค์การตั้งค่า",
+  "MCP capability": "ความสามารถ MCP"
 }

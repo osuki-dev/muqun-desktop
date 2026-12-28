@@ -8,6 +8,7 @@ pub mod fx;
 pub mod grok;
 pub(crate) mod inbox;
 pub mod memory_mirror;
+pub(crate) mod nexus_limits;
 pub mod opencode;
 pub mod pi;
 pub mod qoder;

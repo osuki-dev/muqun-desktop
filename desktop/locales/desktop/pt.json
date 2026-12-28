@@ -1557,6 +1557,7 @@
   "Pause": "Pausar",
   "Freeze": "Congelar",
   "Skip": "Ignorar",
+  "Skip all": "Ignorar tudo",
   "Retry with": "Repetir com",
   "Optional note for the agents when they resume…": "Nota opcional para os agentes ao retomar…",
   "Shepherd action failed": "A ação do Shepherd falhou",
@@ -1779,5 +1780,12 @@
   "Interactive": "Interactive",
   "Rendering…": "Rendering…",
   "Loaded plugin": "Loaded plugin",
-  "Reloaded plugin": "Reloaded plugin"
+  "Reloaded plugin": "Reloaded plugin",
+  "Text contrast": "Text contrast",
+  "Keep text crisp over wallpapers at low window opacity.": "Keep text crisp over wallpapers at low window opacity.",
+  "Crisp": "Crisp",
+  "Halo": "Halo",
+  "Outline": "Contorno",
+  "Config sync": "Sincronizar config",
+  "MCP capability": "Capacidade MCP"
 }

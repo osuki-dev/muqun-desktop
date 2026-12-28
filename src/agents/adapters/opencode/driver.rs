@@ -346,6 +346,7 @@ impl OpencodeDriver {
             limits: vec![AccountLimit {
                 id: "opencode-rate-limit".into(),
                 name: None,
+                provider_ids: Vec::new(),
                 plan_type: None,
                 model_id: None,
                 credits: None,
@@ -723,6 +724,10 @@ impl AgentPort for OpencodeDriver {
         })
     }
 
+    fn invalidate_account_limits(&self) {
+        crate::agents::adapters::nexus_limits::invalidate_cache();
+    }
+
     fn account_limits_cache_key(&self) -> Option<u64> {
         Some(self.limits_epoch.load(Ordering::Acquire))
     }
@@ -1003,6 +1008,67 @@ impl AgentPort for OpencodeDriver {
     fn interrupt<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             self.client.interrupt(session_id).await?;
+            Ok(())
+        })
+    }
+
+    fn release_session_runtime<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            match self.client.interrupt(session_id).await {
+                Ok(_)
+                | Err(AgentError::SessionNotFound(_))
+                | Err(AgentError::NothingToInterrupt(_)) => {}
+                Err(AgentError::RequestFailed(msg))
+                    if msg.starts_with("HTTP 404") || msg.starts_with("HTTP 409") => {}
+                Err(error) => {
+                    tracing::debug!(session_id, %error, "opencode release interrupt ignored");
+                }
+            }
+            let dir = self
+                .session_dirs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_id)
+                .cloned();
+            if let Ok(shells) = self.client.list_shells(dir.as_deref()).await {
+                for shell in shells {
+                    if !super::shell_kill::is_running(&shell) {
+                        continue;
+                    }
+                    let shell_session = shell
+                        .get("sessionID")
+                        .or_else(|| shell.get("sessionId"))
+                        .or_else(|| shell.get("session_id"))
+                        .and_then(Value::as_str);
+                    if shell_session != Some(session_id) {
+                        continue;
+                    }
+                    if let Some(shell_id) = shell.get("id").and_then(Value::as_str) {
+                        if let Err(error) = self.client.kill_shell(shell_id).await {
+                            tracing::debug!(
+                                session_id,
+                                shell_id,
+                                %error,
+                                "opencode release shell kill failed"
+                            );
+                        }
+                    }
+                }
+            }
+            let sid = session_id.to_owned();
+            let server_pid = self.client.endpoint.pid;
+            let reaped = tokio::task::spawn_blocking(move || {
+                reap_session_tagged_processes(&sid, server_pid)
+            })
+            .await
+            .unwrap_or(0);
+            if reaped > 0 {
+                tracing::info!(
+                    session_id,
+                    reaped,
+                    "reaped orphaned child process(es) for completed opencode sub-task session"
+                );
+            }
             Ok(())
         })
     }
@@ -1591,6 +1657,92 @@ impl AgentPort for OpencodeDriver {
             Ok(())
         })
     }
+}
+
+/// On Linux, terminate orphaned same-UID processes whose `/proc/<pid>/environ`
+/// explicitly carries `OPENCODE_SESSION_ID=<session_id>` or
+/// `MUQUN_SESSION_ASID=<session_id>`. Never signals the gateway itself, the
+/// OpenCode server process/group, or any process lacking that exact tag.
+#[cfg(target_os = "linux")]
+fn reap_session_tagged_processes(session_id: &str, server_pid: Option<u32>) -> usize {
+    use std::io::Read as _;
+
+    if session_id.is_empty() || session_id.contains('\0') || session_id.contains('=') {
+        return 0;
+    }
+    let own_pid = std::process::id();
+    // SAFETY: geteuid and getpgid take scalar arguments and touch no shared memory.
+    let (own_uid, own_pgid, server_pgid) = unsafe {
+        let uid = libc::geteuid();
+        let own_pgid = libc::getpgid(0);
+        let server_pgid = server_pid
+            .and_then(|p| i32::try_from(p).ok())
+            .map(|p| libc::getpgid(p))
+            .filter(|g| *g > 1);
+        (uid, own_pgid, server_pgid)
+    };
+    let needle_opencode = format!("OPENCODE_SESSION_ID={session_id}");
+    let needle_muqun = format!("MUQUN_SESSION_ASID={session_id}");
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut killed = 0;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid <= 1 || pid == own_pid || server_pid == Some(pid) {
+            continue;
+        }
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            continue;
+        };
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            continue;
+        };
+        let euid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .and_then(|uid| uid.parse::<u32>().ok());
+        if euid != Some(own_uid) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(format!("/proc/{pid}/environ")) else {
+            continue;
+        };
+        let mut raw = Vec::new();
+        if file.take(256 * 1024).read_to_end(&mut raw).is_err() {
+            continue;
+        }
+        let matches = raw
+            .split(|b| *b == 0)
+            .any(|kv| kv == needle_opencode.as_bytes() || kv == needle_muqun.as_bytes());
+        if !matches {
+            continue;
+        }
+        // SAFETY: getpgid/killpg/kill take plain integer ids.
+        let pgid = unsafe { libc::getpgid(pid_i32) };
+        let signalled =
+            if pgid == pid_i32 && pgid > 1 && pgid != own_pgid && server_pgid != Some(pgid) {
+                unsafe { libc::killpg(pgid, libc::SIGKILL) == 0 }
+            } else {
+                unsafe { libc::kill(pid_i32, libc::SIGKILL) == 0 }
+            };
+        if signalled {
+            killed += 1;
+        }
+    }
+    killed
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reap_session_tagged_processes(_session_id: &str, _server_pid: Option<u32>) -> usize {
+    0
 }
 
 #[cfg(test)]
@@ -2416,6 +2568,107 @@ mod tests {
         let single = driver.get_session("ses_running_bot").await.unwrap();
         assert_eq!(single.status, AgentSessionStatus::Busy);
         assert!(driver.reports_live_status());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn release_session_runtime_interrupts_kills_session_shells_and_reaps_tagged_orphans() {
+        use axum::{
+            extract::Path,
+            routing::{delete, get, post},
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let interrupted: Arc<Mutex<Vec<String>>> = Arc::default();
+        let killed_shells: Arc<Mutex<Vec<String>>> = Arc::default();
+        let interrupted_route = interrupted.clone();
+        let killed_route = killed_shells.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/session/{id}/interrupt",
+                post(move |Path(id): Path<String>| {
+                    let interrupted_route = interrupted_route.clone();
+                    async move {
+                        interrupted_route.lock().unwrap().push(id);
+                        Json(json!({ "ok": true }))
+                    }
+                }),
+            )
+            .route(
+                "/api/shell",
+                get(|| async {
+                    Json(json!({
+                        "data": [
+                            { "id": "shl_bot", "sessionID": "ses_bot", "status": "running", "command": "grep -R foo" },
+                            { "id": "shl_lead", "sessionID": "ses_lead", "status": "running", "command": "serve start" },
+                            { "id": "shl_exited", "sessionID": "ses_bot", "status": "exited", "command": "echo ok" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/shell/{id}",
+                delete(move |Path(id): Path<String>| {
+                    let killed_route = killed_route.clone();
+                    async move {
+                        killed_route.lock().unwrap().push(id);
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                })
+                .get(|Path(id): Path<String>| async move {
+                    Json(json!({ "data": { "id": id, "status": "exited" } }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = OpencodeDriver::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.5.1".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        #[cfg(target_os = "linux")]
+        let (mut tagged_child, mut unrelated_child) = {
+            use std::os::unix::process::CommandExt as _;
+            let tag = format!("ses_bot_{}", uuid::Uuid::new_v4().simple());
+            let tagged = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .env("OPENCODE_SESSION_ID", &tag)
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let unrelated = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .env_remove("OPENCODE_SESSION_ID")
+                .env_remove("MUQUN_SESSION_ASID")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let reaped = reap_session_tagged_processes(&tag, None);
+            assert_eq!(reaped, 1, "tagged orphan child should be reaped");
+            (tagged, unrelated)
+        };
+
+        driver.release_session_runtime("ses_bot").await.unwrap();
+        assert_eq!(*interrupted.lock().unwrap(), vec!["ses_bot"]);
+        assert_eq!(*killed_shells.lock().unwrap(), vec!["shl_bot"]);
+
+        #[cfg(target_os = "linux")]
+        {
+            let status = tagged_child.wait().unwrap();
+            assert!(!status.success(), "tagged child should have been killed");
+            assert!(
+                unrelated_child.try_wait().unwrap().is_none(),
+                "unrelated process must never be killed"
+            );
+            let _ = unrelated_child.kill();
+            let _ = unrelated_child.wait();
+        }
+
         server.abort();
     }
 }

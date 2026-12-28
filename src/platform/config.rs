@@ -95,7 +95,9 @@ pub(crate) struct Config {
     /// Expo's servers and Apple's or Google's to get there. It is worth having
     /// because "Claude is asking something" is not worth unlocking a phone for
     /// and "Run `rm -rf build/`?" is -- but that is the owner's trade to make,
-    /// on their own machine, deliberately.
+    /// on their own machine, deliberately. Completion reply previews are a
+    /// separate, strictly opt-in per-device registration (`rich_pushes: true`);
+    /// devices without that toggle never receive agent reply text.
     ///
     /// Omitted from a written config when false, so an existing `config.json`
     /// round-trips untouched.

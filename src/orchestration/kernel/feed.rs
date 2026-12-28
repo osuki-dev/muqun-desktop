@@ -402,6 +402,7 @@ const MAX_REVIEW_READS: usize = 1024;
 
 /// Where run `run`'s Lead works: the computer (`None` for this one) and
 /// the directory there.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Workspace {
     pub machine: Option<String>,
     pub cwd: String,
@@ -440,21 +441,315 @@ pub(crate) async fn workspace(state: &AppState, run: &Run) -> Workspace {
     Workspace { machine, cwd }
 }
 
-/// The version of run `run`'s workspace now, read where it is; `None`
-/// when it cannot be read within
-/// [`FINGERPRINT_BOUND`](crate::orchestration::FINGERPRINT_BOUND). A
-/// version read on another computer never equals one read here.
+/// The workspace where `item` (`None` = the final Lead gate, `Some(task_id)` =
+/// a specific Bot item's own `verify` / `reverify` / `recheck`) executes.
+pub(crate) async fn item_workspace(state: &AppState, run: &Run, item: Option<&str>) -> Workspace {
+    let lead_place = workspace(state, run).await;
+    let Some(item_id) = item.map(str::trim).filter(|s| !s.is_empty()) else {
+        return lead_place;
+    };
+    let Some(task) = state
+        .tasks
+        .task(&TaskId(item_id.to_owned()))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return lead_place;
+    };
+    let attempts = state.tasks.attempts(&task.id).await.unwrap_or_default();
+    let latest_attempt = attempts.iter().max_by_key(|row| row.n);
+    let machine = latest_attempt
+        .and_then(|row| row.machine.clone())
+        .or_else(|| match &task.binding {
+            TaskBinding::Peer { peer_name, .. } => Some(peer_name.clone()),
+            _ => None,
+        })
+        .filter(|m| !crate::orchestration::candidates::is_self_machine(state, Some(m)));
+    let mut cwd = task
+        .cwd
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| {
+            latest_attempt
+                .and_then(|row| row.cwd.clone())
+                .filter(|c| !c.trim().is_empty())
+        });
+    if cwd.is_none() {
+        if let TaskBinding::AgentSession { agent_id, asid } = &task.binding {
+            if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
+                cwd = manager
+                    .sessions()
+                    .get_session(asid)
+                    .await
+                    .ok()
+                    .and_then(|info| info.directory)
+                    .filter(|c| !c.trim().is_empty());
+            }
+        }
+    }
+    if cwd.is_none() {
+        cwd = run
+            .state
+            .items
+            .iter()
+            .find(|it| it.task_id == item_id)
+            .and_then(|it| it.worktree.as_ref())
+            .map(|wt| wt.dir.clone())
+            .filter(|c| !c.trim().is_empty());
+    }
+    Workspace {
+        machine,
+        cwd: cwd.unwrap_or(lead_place.cwd),
+    }
+}
+
+/// One workspace where a `verify` command runs, together with the `(task_id, title)`
+/// items that declared that command in this workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifyTarget {
+    pub place: Workspace,
+    pub owners: Vec<(String, String)>,
+}
+
+/// Resolve the ordered workspaces to check for a `"recheck"` of a `Role::Bot`
+/// item after the Lead's turn:
+/// - If the Bot's local workspace directory is missing on disk and the Lead's
+///   workspace exists, run directly in the Lead's workspace.
+/// - If the Bot's workspace exists and differs from the Lead's workspace (e.g.
+///   an isolated child worktree), check the Bot's workspace first and include
+///   the Lead's workspace as a fallback so fixing the issue in the main
+///   workspace passes the recheck.
+/// - Otherwise check only the item's own workspace.
+pub(crate) async fn recheck_targets(
+    state: &AppState,
+    run: &Run,
+    item_id: &str,
+) -> Vec<VerifyTarget> {
+    let bot_place = item_workspace(state, run, Some(item_id)).await;
+    let lead_place = workspace(state, run).await;
+    let item = run.state.items.iter().find(|it| it.task_id == item_id);
+    let title = item
+        .map(|it| it.title.trim().to_owned())
+        .unwrap_or_default();
+    let owners = vec![(item_id.to_owned(), title)];
+    let is_bot = item.is_some_and(|it| it.role == super::types::Role::Bot);
+    if !is_bot || bot_place == lead_place {
+        return vec![VerifyTarget {
+            place: bot_place,
+            owners,
+        }];
+    }
+    let bot_missing_locally =
+        bot_place.machine.is_none() && !std::path::Path::new(&bot_place.cwd).is_dir();
+    let lead_exists =
+        lead_place.machine.is_some() || std::path::Path::new(&lead_place.cwd).is_dir();
+    if bot_missing_locally && lead_exists {
+        return vec![VerifyTarget {
+            place: lead_place,
+            owners,
+        }];
+    }
+    let mut targets = vec![VerifyTarget {
+        place: bot_place,
+        owners: owners.clone(),
+    }];
+    if lead_exists {
+        targets.push(VerifyTarget {
+            place: lead_place,
+            owners,
+        });
+    }
+    targets
+}
+
+/// Resolve every workspace where a verification `command` must execute:
+/// - for a specific Bot item (`Some(task_id)`), that item's own `effective_cwd`
+///   workspace;
+/// - for the final gate (`None`), every distinct workspace among active items
+///   declaring `command` in `spec.verify` (so parallel worktree Bots sharing
+///   e.g. `bun run typecheck` each run in their own worktree instead of falling
+///   back to an unrelated dirty main checkout); falls back to the Lead's
+///   workspace only when no active item declares `command`.
+pub(crate) async fn verify_targets(
+    state: &AppState,
+    run: &Run,
+    item: Option<&str>,
+    raw_command: &str,
+) -> Vec<VerifyTarget> {
+    if let Some(item_id) = item.map(str::trim).filter(|s| !s.is_empty()) {
+        let place = item_workspace(state, run, Some(item_id)).await;
+        let title = run
+            .state
+            .items
+            .iter()
+            .find(|it| it.task_id == item_id)
+            .map(|it| it.title.trim().to_owned())
+            .unwrap_or_default();
+        return vec![VerifyTarget {
+            place,
+            owners: vec![(item_id.to_owned(), title)],
+        }];
+    }
+    let lead_place = workspace(state, run).await;
+    let lead_exists =
+        lead_place.machine.is_some() || std::path::Path::new(&lead_place.cwd).is_dir();
+    let needle = raw_command.trim();
+    if needle.is_empty() {
+        return vec![VerifyTarget {
+            place: lead_place,
+            owners: Vec::new(),
+        }];
+    }
+    let mut targets: Vec<VerifyTarget> = Vec::new();
+    for it in &run.state.items {
+        if matches!(
+            it.status,
+            super::types::ItemStatus::Skipped | super::types::ItemStatus::Failed { .. }
+        ) || matches!(
+            &it.status,
+            super::types::ItemStatus::Settled { state } if state == "escalated_failed"
+        ) {
+            continue;
+        }
+        if it.spec.verify.iter().any(|c| c.trim() == needle) {
+            let mut place = if it.role == super::types::Role::Lead {
+                lead_place.clone()
+            } else {
+                item_workspace(state, run, Some(&it.task_id)).await
+            };
+            if place.machine.is_none() && !std::path::Path::new(&place.cwd).is_dir() && lead_exists
+            {
+                place = lead_place.clone();
+            }
+            let owner = (it.task_id.clone(), it.title.trim().to_owned());
+            if let Some(existing) = targets.iter_mut().find(|t| t.place == place) {
+                if !existing.owners.contains(&owner) {
+                    existing.owners.push(owner);
+                }
+            } else {
+                targets.push(VerifyTarget {
+                    place,
+                    owners: vec![owner],
+                });
+            }
+        }
+    }
+    if targets.is_empty() {
+        vec![VerifyTarget {
+            place: lead_place,
+            owners: Vec::new(),
+        }]
+    } else {
+        targets
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_workspace(
+    state: &AppState,
+    run: &Run,
+    item: Option<&str>,
+    raw_command: &str,
+) -> Workspace {
+    verify_targets(state, run, item, raw_command)
+        .await
+        .into_iter()
+        .next()
+        .map(|t| t.place)
+        .unwrap_or_else(|| Workspace {
+            machine: None,
+            cwd: run.request.cwd.clone(),
+        })
+}
+
+/// The version of run `run`'s workspace(s) now, read where they are; `None`
+/// when any cannot be read within
+/// [`FINGERPRINT_BOUND`](crate::orchestration::FINGERPRINT_BOUND). Single-repo
+/// runs return that workspace's exact fingerprint; multi-repo runs combine
+/// distinct verified workspaces deterministically so every final-gate command
+/// shares one consistent run fingerprint.
+fn local_git_root(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    path.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(std::path::Path::to_path_buf)
+}
+
 pub(crate) async fn fingerprint_of(state: &AppState, run: &Run) -> Option<String> {
-    let place = workspace(state, run).await;
+    let lead_place = workspace(state, run).await;
+    let lead_fp = fingerprint_at(state, run, &lead_place).await?;
+    let lead_root = lead_place
+        .machine
+        .is_none()
+        .then(|| local_git_root(std::path::Path::new(&lead_place.cwd)))
+        .flatten();
+    let mut extra_places = Vec::new();
+    for it in &run.state.items {
+        if it.role == super::types::Role::Lead
+            || it.spec.verify.is_empty()
+            || matches!(
+                it.status,
+                super::types::ItemStatus::Skipped | super::types::ItemStatus::Failed { .. }
+            )
+        {
+            continue;
+        }
+        let place = item_workspace(state, run, Some(&it.task_id)).await;
+        if place == lead_place {
+            continue;
+        }
+        if place.machine.is_none() {
+            let Some(root) = local_git_root(std::path::Path::new(&place.cwd)) else {
+                continue;
+            };
+            if lead_root.as_ref() == Some(&root) {
+                continue;
+            }
+        }
+        if !extra_places.contains(&place) {
+            extra_places.push(place);
+        }
+    }
+    if extra_places.is_empty() {
+        return Some(lead_fp);
+    }
+    let mut extra_fps = Vec::new();
+    for place in extra_places {
+        if let Some(fp) = fingerprint_at(state, run, &place).await {
+            extra_fps.push((place, fp));
+        }
+    }
+    if extra_fps.is_empty() {
+        return Some(lead_fp);
+    }
+    let mut entries = Vec::with_capacity(1 + extra_fps.len());
+    entries.push((lead_place, lead_fp));
+    entries.extend(extra_fps);
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(
+        entries
+            .into_iter()
+            .map(|(place, fp)| format!("{}:{fp}", place.cwd))
+            .collect::<Vec<_>>()
+            .join("+"),
+    )
+}
+
+/// The version of `place` (`(machine, cwd)`) right now.
+pub(crate) async fn fingerprint_at(
+    state: &AppState,
+    run: &Run,
+    place: &Workspace,
+) -> Option<String> {
     let bound = crate::orchestration::FINGERPRINT_BOUND;
-    let Some(machine) = place.machine else {
+    let Some(ref machine) = place.machine else {
         return fingerprint_within(&place.cwd, bound).await;
     };
     let turn = workspace_turn(&format!("{machine}|{}", place.cwd), bound).await?;
     let host = PeerShell {
         state,
         run,
-        machine: &machine,
+        machine,
         turn: std::sync::Mutex::new(Some(turn)),
     };
     let read = tokio::time::timeout(
@@ -564,6 +859,7 @@ pub(crate) async fn workspace_turn(
 /// time: a second waits for the first to end, then reads afresh (a reading
 /// started earlier is not the version now).
 pub(crate) async fn fingerprint_within(cwd: &str, bound: Duration) -> Option<String> {
+    local_git_root(std::path::Path::new(cwd))?;
     let turn = workspace_turn(cwd, bound).await?;
     let cwd = cwd.to_owned();
     let deadline = std::time::Instant::now() + bound;
@@ -876,6 +1172,38 @@ pub(crate) async fn waited(state: &AppState, by: &TaskPrincipal, view: &TaskView
     );
 }
 
+/// Mark Bot task `view` as heard in its run when the run's Lead explicitly
+/// reads its result/status/report/changes via `tasks.read` (including after
+/// the Lead's run token was healed or downgraded to runtime while the Lead
+/// session still leads `run`).
+pub(crate) async fn heard_by_lead_read(state: &AppState, view: &TaskView) {
+    if !is_turn_end(view.state) {
+        return;
+    }
+    let id = TaskId(view.task_id.clone());
+    let Some((run, task)) = run_and_task(state, &id).await else {
+        return;
+    };
+    let lead = run.task_id.as_deref();
+    if lead.is_none() || task.parent.as_ref().map(|p| p.0.as_str()) != lead {
+        return;
+    }
+    if role_of(&run, &task) != Some(Role::Bot) {
+        return;
+    }
+    feed(state, &id).await;
+    let seen = as_seen(state, task, view).await;
+    super::submit_later(
+        state,
+        &run.id,
+        Input::Heard {
+            task_id: id.0,
+            turn: turn_of(state, &seen).await,
+            state: state_name(seen.state).into(),
+        },
+    );
+}
+
 /// `task` as `view` showed it: when it moved since, its state, binding and
 /// reopen count of then, and the change that brought it there.
 async fn as_seen(state: &AppState, mut task: Task, view: &TaskView) -> Task {
@@ -890,6 +1218,44 @@ async fn as_seen(state: &AppState, mut task: Task, view: &TaskView) -> Task {
         .map_or(task.seq, |then| then.seq);
     as_of(&mut task, view, seq);
     task
+}
+
+/// Whether `run.state.items` already holds `task`'s current status and
+/// (for Lead/Bot authors) a known model, so a periodic fallback tick need not
+/// re-read attempts/sessions and re-enqueue identical inputs.
+fn item_matches_task(run: &Run, task: &Task) -> bool {
+    let Some(role) = role_of(run, task) else {
+        return true;
+    };
+    if role == Role::Verify {
+        return true;
+    }
+    let Some(item) = run
+        .state
+        .items
+        .iter()
+        .find(|item| item.task_id == task.id.0)
+    else {
+        return false;
+    };
+    let status_matches = if is_turn_end(task.state) {
+        matches!(&item.status, ItemStatus::Settled { state } if state == state_name(task.state))
+    } else {
+        matches!(item.status, ItemStatus::Running)
+    };
+    if !status_matches {
+        return false;
+    }
+    if matches!(role, Role::Lead | Role::Bot)
+        && item
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.model.as_ref())
+            .is_none()
+    {
+        return false;
+    }
+    true
 }
 
 /// Tell run `run` where every one of its tasks stands: what a lost input
@@ -917,6 +1283,13 @@ async fn derive(state: &AppState, run: &Run, everything: bool) {
         // and reading it is a git walk here, or a command on the computer
         // the Lead works on.
         if told && !owed && reads_workspace(run, &task) {
+            continue;
+        }
+        // When the periodic fallback runs (`!everything`) and this exact task
+        // revision was already fed into `run.state.items` with matching status
+        // (and known model for authors), skip re-reading attempts/sessions and
+        // re-enqueueing no-op inputs on every 30 s tick.
+        if !everything && !owed && told && item_matches_task(run, &task) {
             continue;
         }
         if everything || owed || told || task.updated_ms < settled_before {
@@ -1060,4 +1433,317 @@ pub(crate) fn spawn(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::domain::{
+        PrincipalKind, Task, TaskBinding, TaskId, TaskKind, TaskOrigin, TaskPrincipal, TaskState,
+    };
+
+    #[tokio::test]
+    async fn verify_workspace_and_fingerprint_follow_cross_repo_subtasks() {
+        let repo_a = tempfile::tempdir().unwrap();
+        let repo_b = tempfile::tempdir().unwrap();
+        let repo_c = tempfile::tempdir().unwrap();
+        for dir in [repo_a.path(), repo_b.path(), repo_c.path()] {
+            for args in [
+                &["init"][..],
+                &["config", "user.email", "test@example.com"][..],
+                &["config", "user.name", "Test"][..],
+            ] {
+                assert!(std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            }
+            std::fs::write(dir.join("README.md"), "ok\n").unwrap();
+            assert!(std::process::Command::new("git")
+                .args(["add", "."])
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+            assert!(std::process::Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+
+        let state = crate::test_state("token", vec![]);
+        let now = crate::tasks::domain::now_ms();
+        let cwd_a = repo_a.path().to_string_lossy().into_owned();
+        let cwd_b = repo_b.path().to_string_lossy().into_owned();
+        let cwd_c = repo_c.path().to_string_lossy().into_owned();
+        let bot_id = state
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_cross_bot".into()),
+                kind: TaskKind::Delegation,
+                goal: "app fix".into(),
+                cwd: Some(cwd_b.clone()),
+                binding: TaskBinding::None,
+                state: TaskState::Done,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "dev".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+        let bot2_id = state
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_cross_bot_2".into()),
+                kind: TaskKind::Delegation,
+                goal: "worktree 2 fix".into(),
+                cwd: Some(cwd_c.clone()),
+                binding: TaskBinding::None,
+                state: TaskState::Done,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "dev".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+
+        let run: crate::orchestration::Run = serde_json::from_value(serde_json::json!({
+            "id": "o_cross",
+            "owner": "dev",
+            "request": {
+                "client_ref": "test-cross",
+                "goal": "fix both",
+                "cwd": cwd_a,
+                "coordinator": "claude",
+                "model": null,
+                "variant": null,
+            },
+            "created_ms": now,
+            "task_id": null,
+            "state": {
+                "items": [
+                    {
+                        "task_id": bot_id.0,
+                        "role": "bot",
+                        "title": "App Bot",
+                        "status": { "kind": "settled", "state": "done" },
+                        "attempt": 1,
+                        "spec": {
+                            "verify": ["npx tsc --noEmit", "bun run typecheck"]
+                        }
+                    },
+                    {
+                        "task_id": bot2_id.0,
+                        "role": "bot",
+                        "title": "Card Worktree Bot",
+                        "status": { "kind": "settled", "state": "done" },
+                        "attempt": 1,
+                        "spec": {
+                            "verify": ["bun run typecheck"]
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let tsc_place = verify_workspace(&state, &run, None, "npx tsc --noEmit").await;
+        assert_eq!(tsc_place.cwd, cwd_b);
+
+        // Two worktree Bots declaring the same `bun run typecheck` run in each
+        // Bot's own worktree (`cwd_b` and `cwd_c`), never falling back to the
+        // main checkout (`cwd_a`).
+        let shared_targets = verify_targets(&state, &run, None, "bun run typecheck").await;
+        assert_eq!(
+            shared_targets
+                .iter()
+                .map(|t| (t.place.cwd.as_str(), t.owners[0].1.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (cwd_b.as_str(), "App Bot"),
+                (cwd_c.as_str(), "Card Worktree Bot"),
+            ]
+        );
+
+        let cargo_place = verify_workspace(&state, &run, None, "cargo test").await;
+        assert_eq!(cargo_place.cwd, cwd_a);
+
+        let fp_initial = fingerprint_of(&state, &run).await.unwrap();
+        assert!(fp_initial.contains('+'), "{fp_initial}");
+
+        std::fs::write(repo_b.path().join("README.md"), "modified\n").unwrap();
+        let fp_dirty = fingerprint_of(&state, &run).await.unwrap();
+        assert_ne!(fp_initial, fp_dirty);
+    }
+
+    #[tokio::test]
+    async fn recheck_targets_and_verify_item_fall_back_to_lead_workspace() {
+        let state = crate::orchestration::tests::state();
+        let lead_dir = tempfile::tempdir().unwrap();
+        let bot_dir = tempfile::tempdir().unwrap();
+        let missing_dir = lead_dir.path().join("deleted-worktree");
+
+        let lead_cwd = lead_dir.path().to_string_lossy().into_owned();
+        let bot_cwd = bot_dir.path().to_string_lossy().into_owned();
+        let missing_cwd = missing_dir.to_string_lossy().into_owned();
+
+        // Create a marker only in lead_dir so `test -f fixed.ok` fails in
+        // `bot_dir` and passes in `lead_dir`.
+        std::fs::write(lead_dir.path().join("fixed.ok"), "ok\n").unwrap();
+
+        let now = crate::tasks::domain::now_ms();
+        let isolated_bot = state
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_recheck_isolated".into()),
+                kind: TaskKind::Delegation,
+                goal: "isolated bot".into(),
+                cwd: Some(bot_cwd.clone()),
+                binding: TaskBinding::None,
+                state: TaskState::Done,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "dev".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+        let missing_bot = state
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_recheck_missing".into()),
+                kind: TaskKind::Delegation,
+                goal: "deleted worktree bot".into(),
+                cwd: Some(missing_cwd),
+                binding: TaskBinding::None,
+                state: TaskState::Done,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "dev".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+
+        let run: crate::orchestration::Run = serde_json::from_value(serde_json::json!({
+            "id": "o_recheck",
+            "owner": "dev",
+            "request": {
+                "client_ref": "test-recheck",
+                "goal": "fix in lead workspace",
+                "cwd": lead_cwd,
+                "coordinator": "claude",
+                "model": null,
+                "variant": null,
+            },
+            "created_ms": now,
+            "task_id": null,
+            "state": {
+                "items": [
+                    {
+                        "task_id": isolated_bot.0,
+                        "role": "bot",
+                        "title": "Isolated Bot",
+                        "status": { "kind": "settled", "state": "verify_failed" },
+                        "attempt": 1,
+                        "spec": { "verify": ["test -f fixed.ok"] }
+                    },
+                    {
+                        "task_id": missing_bot.0,
+                        "role": "bot",
+                        "title": "Deleted Worktree Bot",
+                        "status": { "kind": "settled", "state": "verify_failed" },
+                        "attempt": 1,
+                        "spec": { "verify": ["test -f fixed.ok"] }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        // Missing worktree falls back directly to Lead workspace.
+        let missing_targets = recheck_targets(&state, &run, &missing_bot.0).await;
+        assert_eq!(
+            missing_targets
+                .iter()
+                .map(|t| t.place.cwd.as_str())
+                .collect::<Vec<_>>(),
+            vec![lead_cwd.as_str()]
+        );
+
+        // Existing isolated worktree checks Bot worktree first, then Lead workspace.
+        let isolated_targets = recheck_targets(&state, &run, &isolated_bot.0).await;
+        assert_eq!(
+            isolated_targets
+                .iter()
+                .map(|t| t.place.cwd.as_str())
+                .collect::<Vec<_>>(),
+            vec![bot_cwd.as_str(), lead_cwd.as_str()]
+        );
+    }
 }

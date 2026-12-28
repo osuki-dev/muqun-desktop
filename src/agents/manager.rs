@@ -1656,6 +1656,11 @@ impl AgentManager {
                     "skill": data.get("id").cloned().unwrap_or(Value::Null),
                     "name": data.get("name").cloned().unwrap_or(Value::Null),
                     "text": data.get("text").cloned().unwrap_or(Value::Null),
+                    "location": data
+                        .get("location")
+                        .or_else(|| data.get("path"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
                     "time": { "created": created },
                 });
                 for item in mapper::map_message(&message, &asid) {

@@ -402,20 +402,24 @@ pub(super) fn restore_content(
     let mut staged = Vec::new();
     for file in files {
         let image = file.mime.starts_with("image/");
-        let draft_token = image.then(|| {
+        // The shared draft's text is authoritative: Mobile keeps `[Image #N]`
+        // out of `text` and renders attachments in a tray. Only turn an
+        // existing inline placeholder into a pill; never append one, because
+        // that would diverge from the clean remote baseline and echo a
+        // write-back to Gateway.
+        let draft_token = if image {
             number += 1;
-            let token = *next_token;
-            *next_token += 1;
             let label = format!("[Image #{number}]");
-            if let Some(at) = draft.text.find(&label) {
+            draft.text.find(&label).map(|at| {
+                let token = *next_token;
+                *next_token += 1;
                 draft.set_selection(at, at + label.len());
-            } else {
-                draft.set_caret(draft.text.len());
-                draft.insert(" ");
-            }
-            draft.insert_pill(format!("image:{token}"), &label);
-            token
-        });
+                draft.insert_pill(format!("image:{token}"), &label);
+                token
+            })
+        } else {
+            None
+        };
         staged.push(crate::model::compose::StagedFile {
             draft_token,
             path: file.path.clone(),
@@ -486,5 +490,86 @@ mod tests {
         s.finish_shared_submission(91, true);
         assert!(s.cfg.general.shared_drafts[&key].text().is_empty());
         assert!(s.staged.is_empty());
+    }
+
+    #[test]
+    fn incoming_mobile_draft_with_image_never_echoes_an_image_placeholder_write() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "asid": "draft-mobile", "agent_id": "codex", "title": "Mobile draft",
+                "directory": "/tmp", "status": "idle", "updated_ms": 1
+            }))
+            .unwrap(),
+        );
+        s.open_session_current("draft-mobile");
+        let key = s.session_draft_key("draft-mobile");
+        {
+            let job = s
+                .draft_sync
+                .jobs
+                .get_mut(&key)
+                .expect("tracked shared draft job");
+            job.reading = false;
+            job.supported = Some(true);
+            job.next = Instant::now() + Duration::from_secs(15);
+        }
+        while rx.try_recv().is_ok() {}
+
+        let remote = muqun_gateway::agents::drafts::SessionDraft {
+            rev: 1,
+            text: "Optimize this scanner sheet".into(),
+            updated_ms: 10,
+            attachments: vec![DraftAttachment {
+                path: "/uploads/screenshot.webp".into(),
+                name: "screenshot.webp".into(),
+                mime: "image/webp".into(),
+                size: 512,
+            }],
+        };
+        s.on_shared_draft(
+            key.clone(),
+            None,
+            Ok(Some(crate::hub::DraftReply {
+                draft: remote,
+                conflict: false,
+            })),
+        );
+
+        // Mobile keeps `[Image #1]` out of `text`; Desktop must not synthesize
+        // it into the composer or treat that as a local edit.
+        assert_eq!(s.draft.text, "Optimize this scanner sheet");
+        assert_eq!(s.staged.len(), 1);
+        assert_eq!(s.staged[0].path, "/uploads/screenshot.webp");
+        assert!(s.staged[0].image);
+        assert_eq!(s.staged[0].draft_token, None);
+        assert_eq!(
+            s.cfg.general.shared_drafts[&key].text(),
+            "Optimize this scanner sheet"
+        );
+        assert_eq!(s.cfg.general.shared_drafts[&key].attachments().len(), 1);
+        assert!(s.cfg.general.shared_drafts[&key].write().is_none());
+
+        for _ in 0..2 {
+            {
+                let job = s.draft_sync.jobs.get_mut(&key).unwrap();
+                job.in_flight = false;
+                job.next = Instant::now();
+            }
+            s.poll_shared_drafts(&mut Tx::default());
+            assert_eq!(s.draft.text, "Optimize this scanner sheet");
+            assert!(s.cfg.general.shared_drafts[&key].write().is_none());
+            let mut draft_writes = Vec::new();
+            while let Ok(command) = rx.try_recv() {
+                if let Command::SessionDraft { write, .. } = command {
+                    draft_writes.push(write);
+                }
+            }
+            assert!(
+                draft_writes.iter().all(Option::is_none),
+                "applying a remote draft must not queue an outbound save or [Image #1] write-back: {draft_writes:?}"
+            );
+        }
     }
 }

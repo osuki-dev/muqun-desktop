@@ -28,6 +28,8 @@ impl AccountLimits {
 pub struct AccountLimit {
     pub id: String,
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_ids: Vec<String>,
     pub plan_type: Option<String>,
     pub model_id: Option<String>,
     pub credits: Option<Credits>,

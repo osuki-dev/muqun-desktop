@@ -197,7 +197,7 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
                     .fill(if w_working {
                         k.c.bg_accent.alpha(if s.dark { 0.18 } else { 0.10 })
                     } else {
-                        k.c.layer_02.alpha(0.65)
+                        k.c.layer_02
                     })
                     .cursor(rune::Cursor::Pointer)
                     .help(clean_one_line(&sub.goal))
@@ -247,7 +247,7 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
                 .gap(4.0)
                 .center_y()
                 .radius(k.radius.md)
-                .fill(k.c.layer_02.alpha(0.65))
+                .fill(k.c.layer_02)
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut UiState| open_run_diff(s, &diff_target))
                 .child(
@@ -411,6 +411,7 @@ pub(super) fn banner_summary(
 
 /// What the banner and the inspector headline word: the situation the
 /// gateway names in `attention.code`, or the run's phase when it sends none.
+#[derive(Debug)]
 pub(super) enum Shown {
     /// Worded as the desktop words this phase.
     Phase(MaoPhase),
@@ -545,9 +546,13 @@ fn worded(
             let sub_failed = run
                 .subtasks
                 .iter()
-                .filter(|sub| sub.state == "failed")
+                .filter(|sub| sub.state == "failed" && !sub.superseded && sub.kind != "command")
                 .count();
-            let failed_count = v2_failed.max(sub_failed);
+            let failed_count = if !run.v2.items.is_empty() {
+                v2_failed
+            } else {
+                sub_failed
+            };
             let mut base = match title.as_deref() {
                 Some(t) if failed_count > 1 => format!(
                     "{} (1/{failed_count})",

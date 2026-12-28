@@ -649,6 +649,7 @@ pub(crate) fn account_limits_at(
             limits: vec![AccountLimit {
                 id: "antigravity".into(),
                 name: None,
+                provider_ids: Vec::new(),
                 plan_type: tier,
                 model_id: None,
                 credits: None,

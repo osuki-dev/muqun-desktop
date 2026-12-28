@@ -122,6 +122,9 @@ pub(crate) struct AppState {
     pub(crate) mcp_tokens: Arc<dyn mcp::tokens::AssistantTokenStore>,
     /// Unified upstream MCP Hub (Tool Search + scoped proxy + upstream management).
     pub(crate) mcp_hub: Arc<mcp::hub::McpHub>,
+    /// In-memory loop prevention, deduplication, and one-shot idle watchers for
+    /// cross-session agent messaging (`sessions.send`).
+    pub(crate) agent_messaging: Arc<mcp::sessions::AgentMessagingGuard>,
     /// This machine's manifest and its cached toolchain probes. See `fleet`.
     pub(crate) fleet: Arc<fleet::FleetService>,
     /// The owner's other gateways and the accept switch. See `fleet::peers`.

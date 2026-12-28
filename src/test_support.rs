@@ -221,6 +221,7 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
             Vec::new(),
             Some(db.clone()),
         )),
+        agent_messaging: Arc::default(),
         fleet: Arc::default(),
         peers,
         tasks,
@@ -1327,10 +1328,15 @@ pub(crate) struct FakeAgent {
     pub reported_models: Arc<Mutex<HashMap<String, String>>>,
     /// How many times a session was asked about (`get_session`).
     pub sessions_asked: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many times a session timeline was read (`get_timeline`).
+    pub timelines_asked: Arc<std::sync::atomic::AtomicUsize>,
     /// Every `interrupt` hangs for good.
     pub interrupts_hang: Arc<std::sync::atomic::AtomicBool>,
     /// Takes MCP servers but keeps no per-session instruction.
     pub no_session_instructions: bool,
+    /// Specific session ids for which `session_mcp_connected` reports `true`
+    /// even when the shared runtime `mcp` is `None`.
+    pub session_mcp_asids: Vec<String>,
 }
 
 /// How a [`FakeAgent`] refuses a prompt.
@@ -1455,8 +1461,10 @@ impl FakeAgent {
             hung_sessions: Arc::default(),
             reported_models: Arc::default(),
             sessions_asked: Arc::default(),
+            timelines_asked: Arc::default(),
             interrupts_hang: Arc::default(),
             no_session_instructions: false,
+            session_mcp_asids: Vec::new(),
         }
     }
 
@@ -1614,6 +1622,17 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         })
     }
 
+    fn session_mcp_connected<'a>(
+        &'a self,
+        asid: &'a str,
+        directory: Option<&'a str>,
+    ) -> agents::ports::agent::AgentFuture<'a, bool> {
+        if self.session_mcp_asids.iter().any(|known| known == asid) {
+            return Box::pin(async { Ok(true) });
+        }
+        self.mcp_server_connected("muqun", directory)
+    }
+
     fn mcp_server_connected<'a>(
         &'a self,
         _name: &'a str,
@@ -1632,6 +1651,14 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         key: &'a str,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
         self.record(&format!("remove_instruction {session_id} {key}"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn release_session_runtime<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, ()> {
+        self.record(&format!("release_session_runtime {session_id}"));
         Box::pin(async { Ok(()) })
     }
 
@@ -2005,6 +2032,8 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         _limit: usize,
     ) -> agents::ports::agent::AgentFuture<'a, Vec<agents::domain::TimelineItem>> {
         Box::pin(async move {
+            self.timelines_asked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self
                 .session_timelines
                 .get(session_id)

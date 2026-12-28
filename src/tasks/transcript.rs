@@ -53,7 +53,8 @@ use crate::AppState;
 pub(crate) async fn for_session(state: &AppState, asid: &str) -> Plumbing {
     Plumbing {
         streaming: Streaming(state.tasks.is_busy(asid)),
-        task: state.tasks.is_task_session(asid).await,
+        task: state.tasks.is_task_session(asid).await
+            || crate::orchestration::bots::store::is_bot_session(&state.db, asid).await,
     }
 }
 
@@ -66,15 +67,33 @@ pub(crate) struct Plumbing {
     pub(crate) task: bool,
 }
 
+/// Whether `text` is a gateway-written silent cross-session agent message or
+/// idle-completion notice (`<muqun-agent-message ...>` or `<muqun-agent-notice ...>`),
+/// optionally followed by `<muqun-tools>` discovery briefing.
+pub(crate) fn is_agent_message_envelope(text: &str) -> bool {
+    let body = crate::mcp::inject::without_discovery_briefing(text).trim_start();
+    body.starts_with("<muqun-agent-message ")
+        || body.starts_with("<muqun-agent-message>")
+        || body.starts_with("<muqun-agent-notice ")
+        || body.starts_with("<muqun-agent-notice>")
+}
+
 /// Whether `item` is internal plumbing that should never appear in or split a
 /// [`crate::agents::domain::ToolGroup`].
 pub(crate) fn is_always_hidden_row(item: &TimelineItem) -> bool {
-    match &item.part {
-        AgentPart::Tool(call) => call.name.eq_ignore_ascii_case("skill"),
-        AgentPart::System { text, description } | AgentPart::Synthetic { text, description } => {
+    match (item.role, &item.part) {
+        (_, AgentPart::Tool(call)) => call.name.eq_ignore_ascii_case("skill"),
+        (TimelineRole::User | TimelineRole::System, AgentPart::Text { text }) => {
+            is_agent_message_envelope(text)
+        }
+        (
+            _,
+            AgentPart::System { text, description } | AgentPart::Synthetic { text, description },
+        ) => {
             is_catalog_notice(text)
                 || is_task_instruction_notice(text, description.as_deref())
                 || is_discovery_instruction_notice(text, description.as_deref())
+                || is_agent_message_envelope(text)
         }
         _ => false,
     }
@@ -210,15 +229,21 @@ fn hide_in_item(item: &mut TimelineItem, plumbing: Plumbing) -> Served {
     match (item.role, &mut item.part) {
         (_, AgentPart::System { text, description })
         | (_, AgentPart::Synthetic { text, description })
-            if is_discovery_instruction_notice(text, description.as_deref()) =>
+            if is_discovery_instruction_notice(text, description.as_deref())
+                || is_agent_message_envelope(text) =>
         {
-            return Served::Emptied
+            return Served::Emptied;
+        }
+        (TimelineRole::User | TimelineRole::System, AgentPart::Text { text })
+            if is_agent_message_envelope(text) =>
+        {
+            return Served::Emptied;
         }
         (TimelineRole::User, AgentPart::Text { text }) | (_, AgentPart::Synthetic { text, .. }) => {
             let body = crate::mcp::inject::without_discovery_briefing(text);
             if body.len() != text.len() {
                 *text = body.to_owned();
-                if text.trim().is_empty() {
+                if text.trim().is_empty() || is_agent_message_envelope(text) {
                     return Served::Emptied;
                 }
             }
@@ -308,25 +333,63 @@ pub(crate) fn hide_in_event(event: &mut AgentDomainEvent, plumbing: impl Into<Pl
                 };
             }
         }
-        AgentDomainEvent::InboxChanged { items, .. } => hide_in_inbox(items),
+        AgentDomainEvent::InboxChanged { items, .. } => {
+            hide_in_inbox_with_plumbing(items, plumbing)
+        }
         _ => {}
     }
 }
 
 /// A session's inbox (OpenCode's `{type, payload: {text}, ...}` items, the
 /// input admitted but not yet run) as the reader sees it: the instruction
-/// waits there beside the goal for a moment.
+/// waits there beside the goal for a moment, and silent cross-session agent
+/// envelopes never appear as human drafts.
 pub(crate) fn hide_in_inbox(items: &mut Vec<serde_json::Value>) {
     items.retain_mut(|item| {
         let Some(text) = item.pointer_mut("/payload/text") else {
             return true;
         };
-        let Some(served) = text.as_str().and_then(without_request) else {
+        let Some(raw) = text.as_str() else {
             return true;
         };
-        let keep = !served.trim().is_empty();
+        if is_agent_message_envelope(raw) {
+            return false;
+        }
+        let Some(served) = without_request(raw) else {
+            return true;
+        };
+        let keep = !served.trim().is_empty() && !is_agent_message_envelope(&served);
         *text = served.into();
         keep
+    });
+}
+
+/// Filter a served inbox according to `plumbing`: silent cross-session agent
+/// envelopes and discovery briefings are stripped on all sessions, while task
+/// completion instructions are stripped on task-bound sessions.
+pub(crate) fn hide_in_inbox_with_plumbing(items: &mut Vec<serde_json::Value>, plumbing: Plumbing) {
+    if plumbing.task {
+        hide_in_inbox(items);
+        return;
+    }
+    items.retain_mut(|item| {
+        let Some(text) = item.pointer_mut("/payload/text") else {
+            return true;
+        };
+        let Some(raw) = text.as_str() else {
+            return true;
+        };
+        if is_agent_message_envelope(raw) {
+            return false;
+        }
+        let body = crate::mcp::inject::without_discovery_briefing(raw);
+        if body.len() != raw.len() {
+            if body.trim().is_empty() || is_agent_message_envelope(body) {
+                return false;
+            }
+            *text = body.into();
+        }
+        true
     });
 }
 
@@ -389,15 +452,28 @@ fn strip_trailing_orchestration_appendix(text: &str) -> Option<&str> {
     None
 }
 
+/// Strip a trailing `<handoff_context>…</handoff_context>` block appended by
+/// the Gateway for cross-agent Bot migration or `@Bot` dispatches so native
+/// echoes never leak internal context into the user's visible chat bubble.
+fn strip_trailing_handoff_context(text: &str) -> Option<&str> {
+    if !text.ends_with("</handoff_context>") {
+        return None;
+    }
+    let at = text.rfind("\n\n<handoff_context>")?;
+    Some(text[..at].trim_end())
+}
+
 /// `text` without the completion instruction it ends with, if it ends with
 /// one: a wording this gateway once sent, or the task sentence that goes
 /// at the end of the goal for an agent without a per-session instruction
 /// (`mcp::inject::with_task_sentence`), the fleet line and any injected
-/// orchestration appendix after it included.
+/// orchestration appendix or handoff context after it included.
 fn without_request_core(body: &str, stripped_discovery: bool) -> Option<String> {
     let mut trimmed = body.trim_end();
     let mut stripped_appendix = stripped_discovery;
-    while let Some(before) = strip_trailing_orchestration_appendix(trimmed) {
+    while let Some(before) = strip_trailing_orchestration_appendix(trimmed)
+        .or_else(|| strip_trailing_handoff_context(trimmed))
+    {
         trimmed = before;
         stripped_appendix = true;
     }
@@ -405,7 +481,13 @@ fn without_request_core(body: &str, stripped_discovery: bool) -> Option<String> 
         let (before, sentence) = trimmed.split_at(at);
         if (before.is_empty() || before.ends_with(char::is_whitespace)) && !sentence.contains('\n')
         {
-            return Some(before.trim_end().to_owned());
+            trimmed = before.trim_end();
+            while let Some(prev) = strip_trailing_orchestration_appendix(trimmed)
+                .or_else(|| strip_trailing_handoff_context(trimmed))
+            {
+                trimmed = prev;
+            }
+            return Some(trimmed.to_owned());
         }
     }
     let closes = [
@@ -1085,5 +1167,114 @@ mod tests {
                     .as_str()
             )
         );
+    }
+
+    #[test]
+    fn silent_agent_message_and_notice_envelopes_are_hidden_everywhere() {
+        let msg_envelope = "<muqun-agent-message msg_id=\"msg_1\" from_machine=\"box\" from_server_id=\"srv-1\" from_agent=\"claude\" from_asid=\"s-lead\" hop=\"1/8\" verified=\"true\">\nPlease check port 3000.\n</muqun-agent-message>\n[System note: Cross-session message from another Muqun agent, not typed by the human owner.]";
+        let msg_with_tools = format!(
+            "{msg_envelope}\n\n<muqun-tools>\n{}\n</muqun-tools>",
+            crate::mcp::inject::DISCOVERY_BRIEFING
+        );
+        let notice_envelope = "<muqun-agent-notice kind=\"session_idle\" msg_id=\"msg_2\" from_machine=\"box\" from_server_id=\"srv-1\" from_agent=\"codex\" from_asid=\"s-worker\">\nAll tests green.\n</muqun-agent-notice>";
+
+        let hidden_rows = vec![
+            item(TimelineRole::User, text(msg_envelope)),
+            item(TimelineRole::User, text(&msg_with_tools)),
+            item(TimelineRole::System, text(notice_envelope)),
+            item(
+                TimelineRole::System,
+                AgentPart::System {
+                    text: msg_envelope.into(),
+                    description: None,
+                },
+            ),
+            item(
+                TimelineRole::System,
+                AgentPart::Synthetic {
+                    text: notice_envelope.into(),
+                    description: None,
+                },
+            ),
+        ];
+        for row in &hidden_rows {
+            assert!(
+                is_always_hidden_row(row),
+                "should be always hidden: {row:?}"
+            );
+        }
+
+        let visible_user = item(
+            TimelineRole::User,
+            text("How does <muqun-agent-message work internally?"),
+        );
+        let visible_assistant = item(TimelineRole::Assistant, text(msg_envelope));
+        assert!(!is_always_hidden_row(&visible_user));
+        assert!(!is_always_hidden_row(&visible_assistant));
+
+        for task in [false, true] {
+            let plumbing = Plumbing {
+                streaming: Streaming(false),
+                task,
+            };
+            let mut items = hidden_rows.clone();
+            items.push(visible_user.clone());
+            items.push(visible_assistant.clone());
+            hide_in_items(&mut items, plumbing);
+            assert_eq!(items.len(), 2, "task={task}");
+            assert_eq!(items[0], visible_user);
+            assert_eq!(items[1], visible_assistant);
+
+            let mut upsert = AgentDomainEvent::TimelineUpsert {
+                asid: crate::agents::domain::AgentSessionId("s".into()),
+                items: vec![item(TimelineRole::User, text(msg_envelope))],
+                groups: Vec::new(),
+                seq: 11,
+            };
+            hide_in_event(&mut upsert, plumbing);
+            assert!(
+                matches!(upsert, AgentDomainEvent::TimelineRemoved { ref ids, seq: 11, .. } if ids == &["i"]),
+                "task={task}: {upsert:?}"
+            );
+
+            let mut notice_upsert = AgentDomainEvent::TimelineUpsert {
+                asid: crate::agents::domain::AgentSessionId("s".into()),
+                items: vec![item(TimelineRole::User, text(notice_envelope))],
+                groups: Vec::new(),
+                seq: 12,
+            };
+            hide_in_event(&mut notice_upsert, plumbing);
+            assert!(
+                matches!(notice_upsert, AgentDomainEvent::TimelineRemoved { ref ids, seq: 12, .. } if ids == &["i"]),
+                "task={task}: {notice_upsert:?}"
+            );
+
+            let mut inbox_event = AgentDomainEvent::InboxChanged {
+                asid: crate::agents::domain::AgentSessionId("s".into()),
+                items: vec![
+                    serde_json::json!({"id": "a1", "payload": {"text": msg_envelope}}),
+                    serde_json::json!({"id": "a2", "payload": {"text": notice_envelope}}),
+                    serde_json::json!({"id": "u1", "payload": {"text": "real human queued draft"}}),
+                ],
+                seq: 13,
+            };
+            hide_in_event(&mut inbox_event, plumbing);
+            match inbox_event {
+                AgentDomainEvent::InboxChanged { items, .. } => {
+                    assert_eq!(items.len(), 1, "task={task}: {items:?}");
+                    assert_eq!(items[0]["payload"]["text"], "real human queued draft");
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        let mut inbox = vec![
+            serde_json::json!({"payload": {"text": msg_with_tools}}),
+            serde_json::json!({"payload": {"text": notice_envelope}}),
+            serde_json::json!({"payload": {"text": "keep me"}}),
+        ];
+        hide_in_inbox(&mut inbox);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["payload"]["text"], "keep me");
     }
 }

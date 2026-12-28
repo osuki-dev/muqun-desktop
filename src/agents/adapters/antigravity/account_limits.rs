@@ -702,6 +702,7 @@ pub(crate) fn project_cli_usage(
         limits.push(AccountLimit {
             id,
             name,
+            provider_ids: Vec::new(),
             plan_type: if is_first { plan_type.clone() } else { None },
             model_id: None,
             credits: None,

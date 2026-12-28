@@ -15,7 +15,7 @@
 //! A skill the CLI bundles without a file on disk (`claude-api`, `dataviz`,
 //! …) cannot be told from a built-in command this way and stays a command
 //! only.
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::agents::domain::{CommandInfo, SkillInfo};
@@ -72,22 +72,29 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Plugins read from `installed_plugins.json`.
 const MAX_PLUGINS: usize = 256;
 
-/// The names of every skill `layout` finds for a session in `cwd`, spelled
-/// as the agent lists them (`name`, `plugin:name`). Blocking filesystem
-/// work: call it off the async runtime.
+/// Join a `/`-separated relative path using the host's native path separator.
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|part| !part.is_empty())
+        .fold(base.to_path_buf(), |path, part| path.join(part))
+}
+
+/// Every skill `layout` finds for a session in `cwd`, mapped from the name
+/// the agent lists (`name`, `plugin:name`) to its `SKILL.md` manifest path.
+/// Blocking filesystem work: call it off the async runtime.
 pub(crate) fn skill_names(
     layout: &SkillLayout,
     cwd: &Path,
     home: Option<&Path>,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> HashSet<String> {
+) -> HashMap<String, PathBuf> {
     let mut bases = crate::composer::workspace_levels(cwd, home);
     bases.extend(home.map(Path::to_path_buf));
     let mut budget = MAX_MANIFEST_READS;
-    let mut names = HashSet::new();
+    let mut names = HashMap::new();
     for base in &bases {
         for container in layout.containers {
-            collect(&base.join(container), "", &mut budget, &mut names);
+            collect(&join_rel(base, container), "", &mut budget, &mut names);
         }
     }
     if !layout.claude_config {
@@ -101,7 +108,8 @@ pub(crate) fn skill_names(
         },
     };
     collect(&config.join("skills"), "", &mut budget, &mut names);
-    for (plugin, install) in installed_plugins(&config.join("plugins/installed_plugins.json")) {
+    for (plugin, install) in installed_plugins(&join_rel(&config, "plugins/installed_plugins.json"))
+    {
         collect(
             &install.join("skills"),
             &format!("{plugin}:"),
@@ -113,7 +121,7 @@ pub(crate) fn skill_names(
     // directory elsewhere declares under its name.
     for dir in bases
         .iter()
-        .map(|base| base.join(".claude/commands"))
+        .map(|base| join_rel(base, ".claude/commands"))
         .chain([config.join("commands")])
     {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -134,7 +142,7 @@ pub(crate) fn skill_names(
 /// Every `<dir>/<entry>/SKILL.md`, by the name its front matter declares,
 /// else its directory's. Claude Code advertises a skill by the declared
 /// name, which can differ from the directory holding it.
-fn collect(dir: &Path, prefix: &str, budget: &mut usize, out: &mut HashSet<String>) {
+fn collect(dir: &Path, prefix: &str, budget: &mut usize, out: &mut HashMap<String, PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -160,7 +168,7 @@ fn collect(dir: &Path, prefix: &str, budget: &mut usize, out: &mut HashSet<Strin
         let name = crate::composer::field(&text, "name")
             .filter(|name| skill_name(name))
             .unwrap_or_else(|| fallback.to_owned());
-        out.insert(format!("{prefix}{name}"));
+        out.entry(format!("{prefix}{name}")).or_insert(manifest);
     }
 }
 
@@ -211,16 +219,19 @@ fn installed_plugins(manifest: &Path) -> Vec<(String, PathBuf)> {
 /// The commands that are skills, as the App's `$` picker lists them: the
 /// command's name is the skill's id, its description the skill's. `slash`
 /// because `/name` is exactly how the agent runs one.
-pub(crate) fn split(commands: &[CommandInfo], names: &HashSet<String>) -> Vec<SkillInfo> {
+pub(crate) fn split(commands: &[CommandInfo], names: &HashMap<String, PathBuf>) -> Vec<SkillInfo> {
     commands
         .iter()
-        .filter(|command| names.contains(&command.name))
-        .map(|command| SkillInfo {
-            id: command.name.clone(),
-            name: command.name.clone(),
-            description: command.description.clone().unwrap_or_default(),
-            slash: true,
-            autoinvoke: false,
+        .filter_map(|command| {
+            let path = names.get(&command.name)?;
+            Some(SkillInfo {
+                id: command.name.clone(),
+                name: command.name.clone(),
+                description: command.description.clone().unwrap_or_default(),
+                slash: true,
+                autoinvoke: false,
+                location: Some(path.to_string_lossy().into_owned()),
+            })
         })
         .collect()
 }
@@ -236,7 +247,7 @@ mod tests {
 
     fn skill(root: &Path, dir: &str, name: &str, front: &str) {
         write(
-            &root.join(dir).join(name).join("SKILL.md"),
+            &join_rel(root, dir).join(name).join("SKILL.md"),
             &format!("---\n{front}description: d\n---\nbody\n"),
         );
     }
@@ -255,7 +266,7 @@ mod tests {
             std::env::temp_dir().join(format!("muqun-acp-skills-{}", uuid::Uuid::new_v4())),
         );
         let home = temp.0.join("home");
-        let repo = home.join("src/repo");
+        let repo = join_rel(&home, "src/repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         // User skills: one named by its directory, one by its front matter.
         skill(&home, ".claude/skills", "alpha", "");
@@ -263,7 +274,7 @@ mod tests {
         // A skill whose name a prompt command also carries: the command wins.
         skill(&home, ".claude/skills", "gamma", "");
         write(
-            &home.join(".claude/commands/gamma.md"),
+            &join_rel(&home, ".claude/commands/gamma.md"),
             "---\ndescription: x\n---\n",
         );
         // Cross-agent and other agents' directories.
@@ -271,10 +282,10 @@ mod tests {
         skill(&home, ".cursor/skills", "cur", "");
         skill(&home, ".qoder/skills", "qod", "");
         // An installed plugin, found through the manifest, not by probing.
-        let install = home.join(".claude/plugins/cache/mp/power/1.0.0");
+        let install = join_rel(&home, ".claude/plugins/cache/mp/power/1.0.0");
         skill(&install, "skills", "brainstorm", "");
         write(
-            &home.join(".claude/plugins/installed_plugins.json"),
+            &join_rel(&home, ".claude/plugins/installed_plugins.json"),
             &serde_json::json!({"version": 2, "plugins": {
                 "power@mp": [{"installPath": install, "scope": "user"}]
             }})
@@ -285,8 +296,8 @@ mod tests {
         skill(&repo, ".agents/skills", "proj-shared", "");
         // Not skills: a directory without a manifest, a manifest that is not
         // a file, and a directory the scan never looks in.
-        std::fs::create_dir_all(home.join(".claude/skills/empty")).unwrap();
-        std::fs::create_dir_all(home.join(".claude/skills/odd/SKILL.md")).unwrap();
+        std::fs::create_dir_all(join_rel(&home, ".claude/skills/empty")).unwrap();
+        std::fs::create_dir_all(join_rel(&home, ".claude/skills/odd/SKILL.md")).unwrap();
         skill(&home, "elsewhere", "hidden", "");
         let cwd = repo.join("deep");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -325,7 +336,7 @@ mod tests {
             ("qoder", &QODER, &["shared", "qod", "proj-shared"][..]),
         ] {
             let found = skill_names(layout, &cwd, Some(&home), |_| None);
-            let mut found: Vec<_> = found.into_iter().collect();
+            let mut found: Vec<_> = found.into_keys().collect();
             found.sort();
             let mut want: Vec<_> = want.iter().map(|name| name.to_string()).collect();
             want.sort();
@@ -341,10 +352,10 @@ mod tests {
         let found = skill_names(&CLAUDE, &cwd, Some(&home), |key| {
             (key == "CLAUDE_CONFIG_DIR").then(|| config.clone().into_os_string())
         });
-        assert!(found.contains("cfg-skill"));
+        assert!(found.contains_key("cfg-skill"));
         // `~/.claude/skills` is still a container of its own; the config
         // directory's plugins are the ones read, so `power:` is gone.
-        assert!(found.contains("alpha") && !found.contains("power:brainstorm"));
+        assert!(found.contains_key("alpha") && !found.contains_key("power:brainstorm"));
 
         let command = |name: &str, description: Option<&str>| CommandInfo {
             name: name.into(),
@@ -364,6 +375,17 @@ mod tests {
                 .map(|skill| (skill.id.as_str(), skill.description.as_str(), skill.slash))
                 .collect::<Vec<_>>(),
             vec![("alpha", "Alpha skill", true)]
+        );
+        assert_eq!(
+            skills[0].location.as_deref(),
+            Some(
+                home.join(".claude")
+                    .join("skills")
+                    .join("alpha")
+                    .join("SKILL.md")
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
         assert_eq!(commands.len(), 3, "the commands list is left whole");
     }

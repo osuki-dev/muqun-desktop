@@ -42,6 +42,9 @@ impl AcpProvider for CopilotProvider {
     > {
         Box::pin(store::recovery_snapshot(id, stop))
     }
+    fn invalidate_account_limits() {
+        account_limits::invalidate_cache();
+    }
     fn account_limits<'a>(
         _binary: &'a str,
         _directory: &'a str,

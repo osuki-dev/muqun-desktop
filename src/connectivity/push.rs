@@ -31,6 +31,12 @@ pub(crate) struct PushTokenRecord {
     /// both simply get English.
     #[serde(default)]
     pub(crate) locale: Option<String>,
+    /// Whether this device asked for reply previews in completion notifications.
+    /// Strictly opt-in: absent on registrations from older clients, which never
+    /// receive agent reply text through Expo/FCM/APNs until they register with
+    /// `rich_pushes: true` (the App's Reply previews setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rich_pushes: Option<bool>,
     pub(crate) updated_unix_ms: u128,
 }
 
@@ -133,6 +139,13 @@ impl PushTokenRecord {
             .and_then(Locale::from_code)
             .unwrap_or_default()
     }
+
+    /// Whether completion notifications sent to this device include the
+    /// assistant's cleaned outcome summary instead of a generic status line.
+    /// Reply previews are strictly opt-in per registered device.
+    pub(crate) fn allows_completion_summary(&self) -> bool {
+        self.rich_pushes == Some(true)
+    }
 }
 
 /// A push after it has been put into words: exactly what one Expo message
@@ -183,6 +196,8 @@ pub(crate) struct AgentPushNotice {
     /// `rich_agent_pushes` on. The single exception to the rule above, and the
     /// reason the flag exists rather than the behaviour.
     pub(crate) detail: Option<PushDetail>,
+    /// Cleaned plain-text summary of a completed turn's final outcome.
+    pub(crate) completion_summary: Option<String>,
 }
 
 /// What an approval or question push says when the operator has opted into it: the question
@@ -266,7 +281,16 @@ pub(crate) fn push_session_title(raw: &str, asid: &str, agent_id: &str) -> Optio
 }
 
 impl AgentPushNotice {
+    #[cfg(test)]
     pub(crate) fn render(&self, locale: Locale) -> AgentPushNotification {
+        self.render_for(locale, true)
+    }
+
+    pub(crate) fn render_for(
+        &self,
+        locale: Locale,
+        include_completion_summary: bool,
+    ) -> AgentPushNotification {
         let (heading, body) = match self.notice {
             AgentNotice::ApprovalPending => {
                 ("Approval needed", "{name} is waiting for your approval.")
@@ -301,18 +325,472 @@ impl AgentPushNotice {
         // a quotation. When they are here at all, they are also the body -- the
         // question is the whole reason the owner turned this on, and "{name}
         // needs your input." above it would be a line saying nothing.
-        let body = match &self.detail {
-            Some(detail) => {
-                data.insert("question".into(), json!(detail.question));
-                if !detail.option_labels.is_empty() {
-                    data.insert("option_labels".into(), json!(detail.option_labels));
-                }
-                detail.question.clone()
+        let body = if let Some(detail) = &self.detail {
+            data.insert("question".into(), json!(detail.question));
+            if !detail.option_labels.is_empty() {
+                data.insert("option_labels".into(), json!(detail.option_labels));
             }
-            None => i18n::t_slots(locale, body, &[("name", &agent)]),
+            detail.question.clone()
+        } else if self.notice == AgentNotice::AgentCompleted && include_completion_summary {
+            if let Some(summary) = self
+                .completion_summary
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+            {
+                summary.to_owned()
+            } else {
+                i18n::t_slots(locale, body, &[("name", &agent)])
+            }
+        } else {
+            i18n::t_slots(locale, body, &[("name", &agent)])
         };
         AgentPushNotification { title, body, data }
     }
+}
+
+/// Grapheme budget for expanded completion notifications across iOS, Android,
+/// in-app banners, and desktop system notifications.
+pub const MAX_PUSH_COMPLETION_CHARS: usize = 200;
+const MAX_COMPLETION_LEAD_CHARS: usize = 96;
+const MAX_COMPLETION_LINE_CHARS: usize = 68;
+const MAX_COMPLETION_LINES: usize = 4;
+const MIN_REMAINING_LINE_CHARS: usize = 16;
+
+/// Extract a compact, plain-text outcome summary from the newest turn in `items`.
+pub fn summarize_completion_turn(items: &[crate::agents::TimelineItem]) -> Option<String> {
+    use crate::agents::{AgentPart, TimelineRole};
+
+    let start = items
+        .iter()
+        .rposition(|item| item.role == TimelineRole::User)
+        .map_or(0, |idx| idx + 1);
+    let turn = items.get(start..)?;
+
+    if let Some(last_idx) = turn.iter().rposition(|item| {
+        item.role == TimelineRole::Assistant
+            && matches!(&item.part, AgentPart::Text { text } if !text.trim().is_empty())
+    }) {
+        let message_id = &turn[last_idx].message_id;
+        let mut segments = Vec::new();
+        for item in turn {
+            if item.role == TimelineRole::Assistant && &item.message_id == message_id {
+                if let AgentPart::Text { text } = &item.part {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        segments.push(trimmed);
+                    }
+                }
+            }
+        }
+        let joined = segments.join("\n");
+        if let Some(summary) = summarize_completion_text(&joined) {
+            return Some(summary);
+        }
+    }
+
+    for item in turn.iter().rev() {
+        if let AgentPart::Tool(call) = &item.part {
+            if call.name == "tasks.complete" || call.name.ends_with("tasks_complete") {
+                if let Some(summary) = call.input.get("summary").and_then(Value::as_str) {
+                    if let Some(cleaned) = summarize_completion_text(summary) {
+                        return Some(cleaned);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct SummaryLine {
+    text: String,
+    is_bullet: bool,
+}
+
+/// Convert Markdown assistant output into a concise, notification-ready summary
+/// with the primary outcome first and up to three bullet points below it.
+pub fn summarize_completion_text(raw: &str) -> Option<String> {
+    let mut outside_code = Vec::new();
+    let mut inside_code = Vec::new();
+    let mut fence: Option<&str> = None;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(active) = fence {
+            if trimmed.starts_with(active) {
+                fence = None;
+            } else if !trimmed.is_empty() {
+                inside_code.push(raw_line);
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence = Some("~~~");
+            continue;
+        }
+        outside_code.push(raw_line);
+    }
+
+    let source = if outside_code.iter().any(|line| !line.trim().is_empty()) {
+        &outside_code
+    } else {
+        &inside_code
+    };
+
+    let mut parsed = Vec::new();
+    let mut in_xml_tag_block = false;
+    for line in source {
+        let mut s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.starts_with("<muqun-") {
+            if !s.contains("</muqun-") {
+                in_xml_tag_block = true;
+            }
+            continue;
+        }
+        if in_xml_tag_block {
+            if s.contains("</muqun-") {
+                in_xml_tag_block = false;
+            }
+            continue;
+        }
+        if (s.starts_with("<!--") && s.ends_with("-->")) || is_horizontal_rule_or_table_sep(s) {
+            continue;
+        }
+
+        while let Some(rest) = s.strip_prefix('>') {
+            s = rest.trim_start();
+        }
+        for alert in [
+            "[!NOTE]",
+            "[!TIP]",
+            "[!IMPORTANT]",
+            "[!WARNING]",
+            "[!CAUTION]",
+        ] {
+            if let Some(rest) = s.strip_prefix(alert) {
+                s = rest.trim_start();
+            }
+        }
+
+        let (s, is_heading) = strip_markdown_heading(s);
+        if is_heading {
+            continue;
+        }
+        let (s, is_bullet) = strip_list_marker(s);
+        let cleaned = clean_inline_markdown(s);
+        if !cleaned.is_empty() {
+            parsed.push(SummaryLine {
+                text: cleaned,
+                is_bullet,
+            });
+        }
+    }
+
+    if parsed.is_empty() {
+        return None;
+    }
+    if parsed.len() == 1 {
+        let line = &parsed[0];
+        let text = if line.is_bullet {
+            format!("• {}", line.text)
+        } else {
+            line.text.clone()
+        };
+        return Some(truncate_graphemes(&text, MAX_PUSH_COMPLETION_CHARS));
+    }
+
+    let mut out = String::new();
+    let mut used = 0usize;
+    for (idx, line) in parsed.iter().take(MAX_COMPLETION_LINES).enumerate() {
+        let remaining = MAX_PUSH_COMPLETION_CHARS.saturating_sub(used);
+        if idx > 0 && remaining < MIN_REMAINING_LINE_CHARS + 1 {
+            break;
+        }
+        let sep = usize::from(idx > 0);
+        let line_cap = if idx == 0 && !line.is_bullet {
+            MAX_COMPLETION_LEAD_CHARS
+        } else {
+            MAX_COMPLETION_LINE_CHARS
+        };
+        let budget = line_cap.min(remaining.saturating_sub(sep));
+        if budget == 0 {
+            break;
+        }
+        let candidate = if line.is_bullet {
+            format!("• {}", line.text)
+        } else {
+            line.text.clone()
+        };
+        let fitted = truncate_graphemes(&candidate, budget);
+        if idx > 0 {
+            out.push('\n');
+            used += 1;
+        }
+        used += grapheme_count(&fitted);
+        out.push_str(&fitted);
+    }
+
+    (!out.is_empty()).then_some(out)
+}
+
+fn is_horizontal_rule_or_table_sep(s: &str) -> bool {
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() >= 3
+        && (compact.chars().all(|c| c == '-')
+            || compact.chars().all(|c| c == '*')
+            || compact.chars().all(|c| c == '_'))
+    {
+        return true;
+    }
+    compact.starts_with('|')
+        && compact.ends_with('|')
+        && compact.chars().all(|c| matches!(c, '|' | '-' | ':'))
+}
+
+fn strip_markdown_heading(s: &str) -> (&str, bool) {
+    let hashes = s.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        if let Some(rest) = s.get(hashes..) {
+            if rest.starts_with(char::is_whitespace) {
+                return (rest.trim_start(), true);
+            }
+        }
+    }
+    (s, false)
+}
+
+fn strip_list_marker(s: &str) -> (&str, bool) {
+    for prefix in ["- [x] ", "- [X] ", "- [ ] ", "* [x] ", "* [ ] "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return (rest.trim_start(), true);
+        }
+    }
+    for marker in ["- ", "* ", "+ ", "• "] {
+        if let Some(rest) = s.strip_prefix(marker) {
+            return (rest.trim_start(), true);
+        }
+    }
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digits) {
+        if let Some(rest) = s.get(digits..) {
+            for sep in [". ", ") "] {
+                if let Some(after) = rest.strip_prefix(sep) {
+                    return (after.trim_start(), true);
+                }
+            }
+        }
+    }
+    (s, false)
+}
+
+fn clean_inline_markdown(input: &str) -> String {
+    let unlinked = strip_markdown_links(input);
+    let mut plain = String::with_capacity(unlinked.len());
+    let chars: Vec<char> = unlinked.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '`' {
+            i += 1;
+            continue;
+        }
+        if (ch == '*' || ch == '_' || ch == '~') && i + 1 < chars.len() && chars[i + 1] == ch {
+            i += 2;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !plain.is_empty() && !plain.ends_with(' ') {
+                plain.push(' ');
+            }
+        } else if !ch.is_control() {
+            plain.push(ch);
+        }
+        i += 1;
+    }
+    compact_noisy_tokens(plain.trim())
+}
+
+fn strip_markdown_links(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_image = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+        if is_image || bytes[i] == b'[' {
+            let open = if is_image { i + 1 } else { i };
+            if let Some(close_rel) = input[open + 1..].find(']') {
+                let close = open + 1 + close_rel;
+                if bytes.get(close + 1) == Some(&b'(') {
+                    if let Some(end_rel) = input[close + 2..].find(')') {
+                        let end = close + 2 + end_rel;
+                        let label = input[open + 1..close].trim();
+                        if !label.is_empty() {
+                            out.push_str(label);
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn compact_noisy_tokens(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if let Some((short, consumed)) = match_inline_uuid(&chars, i) {
+            out.push_str(&short);
+            i += consumed;
+            continue;
+        }
+        if let Some((short, consumed)) = match_inline_hex_hash(&chars, i) {
+            out.push_str(&short);
+            i += consumed;
+            continue;
+        }
+        if let Some((short, consumed)) = match_inline_path(&chars, i) {
+            out.push_str(&short);
+            i += consumed;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.trim().to_owned()
+}
+
+fn uuid_boundary(ch: char) -> bool {
+    !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
+fn match_inline_uuid(chars: &[char], i: usize) -> Option<(String, usize)> {
+    if i + 36 > chars.len() {
+        return None;
+    }
+    if i > 0 && !uuid_boundary(chars[i - 1]) {
+        return None;
+    }
+    if i + 36 < chars.len() && !uuid_boundary(chars[i + 36]) {
+        return None;
+    }
+    for (offset, ch) in chars[i..i + 36].iter().enumerate() {
+        if matches!(offset, 8 | 13 | 18 | 23) {
+            if *ch != '-' {
+                return None;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return None;
+        }
+    }
+    let short = format!("{}…", chars[i..i + 8].iter().collect::<String>());
+    Some((short, 36))
+}
+
+fn match_inline_hex_hash(chars: &[char], i: usize) -> Option<(String, usize)> {
+    if !chars[i].is_ascii_hexdigit() {
+        return None;
+    }
+    if i > 0 {
+        let prev = chars[i - 1];
+        if prev.is_ascii_alphanumeric() || prev == '_' || prev == '-' {
+            return None;
+        }
+    }
+    let mut j = i;
+    while j < chars.len() && chars[j].is_ascii_hexdigit() {
+        j += 1;
+    }
+    let len = j - i;
+    if !(32..=64).contains(&len) {
+        return None;
+    }
+    if j < chars.len() {
+        let next = chars[j];
+        if next.is_ascii_alphanumeric() || next == '_' || next == '-' {
+            return None;
+        }
+    }
+    let short = format!("{}…", chars[i..i + 8].iter().collect::<String>());
+    Some((short, len))
+}
+
+fn path_char(ch: char) -> bool {
+    ch.is_ascii_graphic()
+        && !matches!(
+            ch,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>' | '\\' | '`'
+        )
+}
+
+fn match_inline_path(chars: &[char], i: usize) -> Option<(String, usize)> {
+    let file_prefix: String = chars[i..(i + 7).min(chars.len())].iter().collect();
+    let starts_file = file_prefix.eq_ignore_ascii_case("file://");
+    let starts_tilde = chars[i] == '~' && chars.get(i + 1) == Some(&'/');
+    let starts_slash = chars[i] == '/';
+    if !(starts_file || starts_tilde || starts_slash) {
+        return None;
+    }
+    if starts_slash && !starts_file && i > 0 {
+        let prev = chars[i - 1];
+        if prev.is_ascii_alphanumeric() || matches!(prev, ':' | '/' | '\\' | '.' | '_' | '-') {
+            return None;
+        }
+    }
+    let mut j = i;
+    while j < chars.len() && path_char(chars[j]) {
+        j += 1;
+    }
+    let mut end = j;
+    while end > i && matches!(chars[end - 1], '.' | ',' | ';' | ':' | '!' | '?') {
+        end -= 1;
+    }
+    let raw: String = chars[i..end].iter().collect();
+    let path = raw.strip_prefix("file://").unwrap_or(&raw);
+    if !(path.starts_with('/') || path.starts_with("~/")) || path.chars().count() <= 28 {
+        return None;
+    }
+    let clean = path.split('#').next().unwrap_or(path);
+    let segments: Vec<&str> = clean.split('/').filter(|seg| !seg.is_empty()).collect();
+    if segments.len() < 3 {
+        return None;
+    }
+    let tail = &segments[segments.len() - 2..];
+    Some((format!("…/{}/{}", tail[0], tail[1]), end - i))
+}
+
+fn grapheme_count(s: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    s.graphemes(true).count()
+}
+
+fn truncate_graphemes(s: &str, max: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if max == 0 {
+        return String::new();
+    }
+    let mut graphemes = s.graphemes(true);
+    let mut out: String = graphemes.by_ref().take(max).collect();
+    if graphemes.next().is_some() {
+        let mut trimmed = s.graphemes(true);
+        out = trimmed.by_ref().take(max.saturating_sub(1)).collect();
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -366,6 +844,7 @@ mod tests {
             data: Default::default(),
             choices: vec![],
             detail: None,
+            completion_summary: None,
         };
         let titled = notice(Some("Fix the login bug".into())).render(Locale::En);
         assert_eq!(titled.title, "Fix the login bug");
@@ -383,6 +862,7 @@ mod tests {
             platform: "ios".into(),
             device_name: None,
             locale: Some("zh-TW".into()),
+            rich_pushes: None,
             updated_unix_ms: 1,
         }
     }
@@ -531,9 +1011,118 @@ mod tests {
                 data: Default::default(),
                 choices: vec![],
                 detail: None,
+                completion_summary: None,
             },
         )
         .await;
+    }
+
+    #[test]
+    fn completion_summary_cleans_markdown_shortens_ids_and_respects_device_opt_out() {
+        let raw = "### Summary\n\n\
+            Preview OTA release is live (ID: `01a2b5ec-8254-7ea0-b013-bc144d4db1b9`):\n\
+            - **Mobile update ready**: [agent-protocol.ts](file:///workspace/app/src/lib/agent-protocol.ts#L2482) enables `promptSteering` without restarting Gateway.\n\
+            - Updated `/home/someone/very/deep/install/bin/muqun-gateway` binary (`3da6715f2549a8d3919798d617b44f521072ecfa`).\n\
+            ```bash\n\
+            cargo test --locked\n\
+            ```";
+        let summary = summarize_completion_text(raw).expect("non-empty summary");
+        assert!(summary.starts_with("Preview OTA release is live (ID: 01a2b5ec…):"));
+        assert!(summary.contains("• Mobile update ready: agent-protocol.ts"));
+        assert!(summary.contains("…/bin/muqun-gateway"));
+        assert!(summary.contains("3da6715f…"));
+        assert!(!summary.contains("01a2b5ec-8254"));
+        assert!(!summary.contains("```"));
+        assert!(!summary.contains("file://"));
+        assert!(grapheme_count(&summary) <= MAX_PUSH_COMPLETION_CHARS);
+
+        let notice = AgentPushNotice {
+            notice: AgentNotice::AgentCompleted,
+            server_label: "box".into(),
+            agent_name: Some("Antigravity".into()),
+            session_title: Some("Gateway fixes".into()),
+            data: Default::default(),
+            choices: vec![],
+            detail: None,
+            completion_summary: Some(summary.clone()),
+        };
+        let rich = notice.render_for(Locale::En, true);
+        assert_eq!(rich.title, "Gateway fixes");
+        assert_eq!(rich.body, summary);
+
+        let plain = notice.render_for(Locale::En, false);
+        assert_eq!(plain.body, "Antigravity finished running.");
+    }
+
+    #[test]
+    fn summarize_completion_turn_picks_latest_turn_final_message_not_earlier_chatter() {
+        use crate::agents::{AgentPart, TimelineItem, TimelineRole};
+        let item = |id: &str, msg: &str, role: TimelineRole, part: AgentPart| TimelineItem {
+            id: id.into(),
+            message_id: msg.into(),
+            role,
+            part,
+            seq: 1,
+            updated_ms: 1,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        };
+        let timeline = vec![
+            item(
+                "u1",
+                "m1",
+                TimelineRole::User,
+                AgentPart::Text {
+                    text: "Old question".into(),
+                },
+            ),
+            item(
+                "a1",
+                "m2",
+                TimelineRole::Assistant,
+                AgentPart::Text {
+                    text: "Old answer that must be ignored".into(),
+                },
+            ),
+            item(
+                "u2",
+                "m3",
+                TimelineRole::User,
+                AgentPart::Text {
+                    text: "Check the build".into(),
+                },
+            ),
+            item(
+                "a2",
+                "m4",
+                TimelineRole::Assistant,
+                AgentPart::Text {
+                    text: "Let me inspect the logs first.".into(),
+                },
+            ),
+            item(
+                "a3",
+                "m5",
+                TimelineRole::Assistant,
+                AgentPart::Reasoning {
+                    text: "Internal reasoning must never appear".into(),
+                    duration_ms: None,
+                },
+            ),
+            item(
+                "a4",
+                "m5",
+                TimelineRole::Assistant,
+                AgentPart::Text {
+                    text: "**All 2,961 tests passed** and the binary is staged.".into(),
+                },
+            ),
+        ];
+        let summary = summarize_completion_turn(&timeline).expect("turn summary");
+        assert_eq!(summary, "All 2,961 tests passed and the binary is staged.");
     }
 
     #[test]
@@ -548,5 +1137,32 @@ mod tests {
             1,
             "every terminal and agent push goes through deliver_agent_notification"
         );
+    }
+    #[test]
+    fn completion_summaries_are_opt_in_per_registered_device() {
+        let mut record = registration("ExpoPushToken[opt-in]", Some("app"));
+        assert!(!record.allows_completion_summary());
+        record.rich_pushes = Some(false);
+        assert!(!record.allows_completion_summary());
+        record.rich_pushes = Some(true);
+        assert!(record.allows_completion_summary());
+    }
+
+    #[test]
+    fn chinese_multi_section_reply_skips_headings_and_shortens_inline_ids() {
+        let raw = "## 已完成\n\n\
+            ### 1. 做了什么\n\
+            - 修复了构建脚本并补了测试。\n\n\
+            ### 2. 验证\n\
+            （版本 ID：01a2b5ec-8254-7ea0-b013-bc144d4db1b9）\n\
+            提交 3da6715f2549a8d3919798d617b44f521072ecfa 已推送。\n\
+            路径 /home/someone/very/deep/install/bin/muqun-gateway 已更新。";
+        let summary = summarize_completion_text(raw).expect("summary");
+        assert!(!summary.contains("做了什么"));
+        assert!(!summary.contains("###"));
+        assert!(summary.contains("01a2b5ec…"), "{summary}");
+        assert!(summary.contains("3da6715f…"), "{summary}");
+        assert!(summary.contains("…/bin/muqun-gateway"), "{summary}");
+        assert!(summary.contains("（版本 ID：01a2b5ec…）"), "{summary}");
     }
 }

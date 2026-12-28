@@ -159,7 +159,11 @@ const MAX_STOPPED_THERE: usize = 4096;
 /// How many sessions' last prompt by the person are kept.
 const MAX_PERSON_PROMPTS: usize = 4096;
 
-type SendReceiptEntry = ((TaskPrincipal, String, String), (TaskView, &'static str));
+type SendReceiptEntry = (
+    (TaskPrincipal, String, String),
+    u64,
+    (TaskView, &'static str),
+);
 
 #[derive(Default)]
 struct Live {
@@ -203,6 +207,37 @@ struct Live {
     /// was actively running that have not yet started a follow-up turn, paired
     /// with the timestamp (`ms`) when the earliest pending queued send arrived.
     queued_sends: HashMap<TaskId, (u32, u64)>,
+    /// Agent sessions detached from prior delegated/Bot sub-tasks by a direct
+    /// interactive user chat prompt (`detach_idle_callback_tasks`), cleared
+    /// only when a task explicitly binds or sends to the session again.
+    detached_sessions: HashSet<String>,
+    /// Last `(task.seq, session.time_idle, session.updated_ms)` checked by the
+    /// background task driver for an already-idle `IdleUnconfirmed` or blocked
+    /// `Waiting` delegation, so unchanged sessions do not re-parse transcripts
+    /// on every 60 s pass.
+    reconcile_checked: HashMap<TaskId, (u64, Option<u64>, u64)>,
+    /// Agent sessions currently running a post-completion disposable sub-task
+    /// runtime cleanup (`driver::schedule_completed_subtask_cleanup`).
+    cleanup_in_flight: HashSet<String>,
+    /// Latest settled `task.seq` explicitly read/acknowledged by the parent
+    /// (`tasks.read` / `tasks.wait`); cleared whenever a task re-enters an open
+    /// working state (e.g. `tasks.send` rework).
+    result_read_by_parent: HashMap<TaskId, u64>,
+    /// Latest `task.seq` for which a peer mirror's full completion detail
+    /// (`answer`, `WorkResult`, `report`) has been hydrated and cached locally.
+    peer_hydrated_seq: HashMap<TaskId, u64>,
+}
+
+/// Compact summary of a settled child task whose latest outcome has not yet
+/// been read by its Lead session.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct UnreadCompletedTask {
+    pub task_id: String,
+    pub title: String,
+    pub state: TaskState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub completed_ms: u64,
 }
 
 /// A running sweep of the attempts ledger ([`TaskService::sweep_turn`]).
@@ -241,7 +276,7 @@ struct LiveLine {
 /// How long a session found bound to no open task is not asked again.
 const UNBOUND_RECHECK: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct DelegateRequest {
     pub computer_ids: Vec<String>,
     pub goal: String,
@@ -429,10 +464,12 @@ pub(crate) enum TaskError {
     DelegationScopeUnsupported,
     /// The linked computer's Gateway lacks the required capability.
     FeatureUnsupported(String),
-    /// The linked computer refused the task with its own error code.
+    /// The linked computer refused the task with its own error code (and
+    /// optional sanitized explanation).
     PeerRefused {
         machine: String,
         code: String,
+        detail: Option<String>,
     },
     AgentUnavailable(String),
     /// `agent_id` is an agent that runs only in a terminal (no session
@@ -519,7 +556,16 @@ impl std::fmt::Display for TaskError {
                 "This agent gives all its sessions one shared tool credential, so it cannot take work from another computer"
             ),
             Self::FeatureUnsupported(why) => write!(f, "{why}"),
-            Self::PeerRefused { machine, code } => write!(f, "{machine} refused the task ({code})"),
+            Self::PeerRefused {
+                machine,
+                code,
+                detail: Some(reason),
+            } => write!(f, "{machine} refused the task ({code}): {reason}"),
+            Self::PeerRefused {
+                machine,
+                code,
+                detail: None,
+            } => write!(f, "{machine} refused the task ({code})"),
             Self::AgentUnavailable(agent) => write!(f, "agent '{agent}' is not available"),
             Self::PaneAgentsUnsupported(agent) => write!(
                 f,
@@ -702,11 +748,14 @@ impl TaskStore for Publishing<'_> {
                 if let Ok(mut live) = self.0.live.lock() {
                     live.titles.remove(id);
                     live.idled.remove(id);
+                    live.reconcile_checked.remove(id);
                     // Asked about again, it is read from the store again.
                     if let TaskBinding::AgentSession { asid, .. } = &task.binding {
                         live.task_sessions.remove(asid);
                     }
                 }
+            } else if let Ok(mut live) = self.0.live.lock() {
+                live.reconcile_checked.remove(id);
             }
             self.publish(&task).await;
             Ok(task)
@@ -767,6 +816,12 @@ enum Step {
     Idle,
     /// The session failed, with the agent's error if it gave one.
     Failed(Option<AgentErrorInfo>),
+    /// A tool permission request is pending.
+    Permission {
+        action: String,
+        tool: Option<String>,
+        prompt: String,
+    },
     /// A question form is pending, with its title ([`form_waiting`]).
     Form(String),
     /// The session was interrupted: the task is cancelled, unless the
@@ -795,11 +850,15 @@ fn step(event: &AgentDomainEvent, asid: &str) -> Step {
             AgentSessionStatus::Interrupted => Step::Interrupted,
             AgentSessionStatus::Unknown => Step::Stay,
         },
-        // A permission request's line is its own prompt; a form's, the
-        // agent's question when it asked one ([`form_waiting`]).
+        // A permission request prefers the Bot's assistant text in this turn
+        // and never dumps raw shell scripts into `summary` ([`permission_waiting`]).
         AgentDomainEvent::PermissionPending {
             asid: id, request, ..
-        } if ours(id) => Step::Move(Box::new(asking(&request.prompt))),
+        } if ours(id) => Step::Permission {
+            action: request.action.clone(),
+            tool: request.tool.clone(),
+            prompt: request.prompt.clone(),
+        },
         AgentDomainEvent::FormPending {
             asid: id, request, ..
         } if ours(id) => Step::Form(request.title.clone()),
@@ -902,6 +961,8 @@ impl TaskService {
             .await?;
         if let Ok(mut live) = self.live.lock() {
             live.idled.remove(&task.id);
+            live.result_read_by_parent.remove(&task.id);
+            live.peer_hydrated_seq.remove(&task.id);
             if let TaskBinding::AgentSession { asid, .. } = &task.binding {
                 live.sessions.remove(asid);
             }
@@ -964,6 +1025,8 @@ impl TaskService {
                         &item.part,
                         AgentPart::Text { text }
                             if crate::agents::ports::agent::task_notice_body(text).is_some()
+                                || crate::agents::ports::agent::orchestration_notice_body(text)
+                                    .is_some()
                     )
             })
             .map(|item| item.updated_ms)
@@ -977,10 +1040,12 @@ impl TaskService {
         if self.latest_task_id_for_session(asid).await.as_ref() != Some(&task.id) {
             return false;
         }
-        // A finished callback-bound task (a Named Bot turn or delegated sub-task
-        // reporting to another session) only reopens through `tasks.send`, never
-        // from an unattributed direct chat message or one-way session handoff.
-        if self.pending_queued_sends(&task.id) == 0 && self.notice_of(&task.id).await.is_some() {
+        // A finished delegated sub-task (Named Bot, Shepherd Bot, or callback
+        // child reporting to another session) only reopens through `tasks.send`
+        // or a new attempt, never from an unattributed direct chat message.
+        if self.pending_queued_sends(&task.id) == 0
+            && (self.is_session_detached(asid) || self.is_delegated_subtask(state, task).await)
+        {
             return false;
         }
         let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
@@ -1220,7 +1285,83 @@ impl TaskService {
             live.sessions
                 .insert(asid.to_owned(), (Some(id.clone()), Instant::now()));
             live.task_sessions.insert(asid.to_owned(), true);
+            live.detached_sessions.remove(asid);
+            live.reconcile_checked.remove(id);
         }
+    }
+
+    pub(crate) fn reconcile_stamp_matches(
+        &self,
+        id: &TaskId,
+        stamp: (u64, Option<u64>, u64),
+    ) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .is_some_and(|live| live.reconcile_checked.get(id) == Some(&stamp))
+    }
+
+    pub(crate) fn record_reconcile_stamp(&self, id: &TaskId, stamp: (u64, Option<u64>, u64)) {
+        if let Ok(mut live) = self.live.lock() {
+            if live.reconcile_checked.len() >= 2048 && !live.reconcile_checked.contains_key(id) {
+                live.reconcile_checked.clear();
+            }
+            live.reconcile_checked.insert(id.clone(), stamp);
+        }
+    }
+
+    pub(crate) fn claim_session_cleanup(&self, asid: &str) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .is_some_and(|mut live| live.cleanup_in_flight.insert(asid.to_owned()))
+    }
+
+    pub(crate) fn finish_session_cleanup(&self, asid: &str) {
+        if let Ok(mut live) = self.live.lock() {
+            live.cleanup_in_flight.remove(asid);
+        }
+    }
+
+    pub(crate) fn is_session_detached(&self, asid: &str) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .is_some_and(|live| live.detached_sessions.contains(asid))
+    }
+
+    pub(crate) fn mark_session_detached(&self, asid: &str) {
+        if let Ok(mut live) = self.live.lock() {
+            live.detached_sessions.insert(asid.to_owned());
+            live.sessions.remove(asid);
+        }
+    }
+
+    pub(crate) fn take_session_detached(&self, asid: &str) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .is_some_and(|mut live| live.detached_sessions.remove(asid))
+    }
+
+    /// Whether `task` is a delegated sub-task (callback-bound child, parented
+    /// sub-task, or Shepherd Bot/Review item rather than a top-level user or
+    /// Lead conversation).
+    pub(crate) async fn is_delegated_subtask(&self, state: &AppState, task: &Task) -> bool {
+        if task.kind != TaskKind::Delegation {
+            return false;
+        }
+        if task.parent.is_some() || self.notice_of(&task.id).await.is_some() {
+            return true;
+        }
+        if let Some(run_id) = self.run_of(&task.id).await.ok().flatten() {
+            if let Ok(Some(run)) = crate::orchestration::store::read(&state.db, run_id).await {
+                let is_lead = run.task_id.as_deref() == Some(task.id.0.as_str())
+                    || run.state.lead_task_id.as_deref() == Some(task.id.0.as_str());
+                return !is_lead;
+            }
+        }
+        false
     }
 
     pub(crate) fn mark_task_session(&self, asid: &str) {
@@ -1362,6 +1503,93 @@ impl TaskService {
                 self.told_task(&task).await;
             }
         }
+    }
+
+    /// Record that `child`'s latest settled outcome has been explicitly read
+    /// by its parent/Lead (`tasks.read` / `tasks.wait`), both in `task_notices`
+    /// and in memory (for child tasks without a `task_notices` row).
+    pub(crate) async fn mark_result_read_by_parent(&self, child: &Task) {
+        if !REPORTED_STATES.contains(&child.state) {
+            return;
+        }
+        self.told_task(child).await;
+        if let Ok(mut live) = self.live.lock() {
+            live.result_read_by_parent
+                .insert(child.id.clone(), child.seq);
+        }
+    }
+
+    pub(crate) async fn mark_result_read_by_parent_view(&self, view: &TaskView) {
+        if !REPORTED_STATES.contains(&view.state) {
+            return;
+        }
+        if let Ok(Some(task)) = self.store.get(&TaskId(view.task_id.clone())).await {
+            if task.seq == view.seq {
+                self.mark_result_read_by_parent(&task).await;
+            }
+        }
+    }
+
+    pub(crate) fn clear_result_read_by_parent(&self, id: &TaskId) {
+        if let Ok(mut live) = self.live.lock() {
+            live.result_read_by_parent.remove(id);
+            live.peer_hydrated_seq.remove(id);
+        }
+    }
+
+    pub(crate) fn is_result_read_by_parent(&self, id: &TaskId, seq: u64) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.result_read_by_parent.get(id).copied())
+            == Some(seq)
+    }
+
+    pub(crate) fn mark_peer_hydrated(&self, id: &TaskId, seq: u64) {
+        if let Ok(mut live) = self.live.lock() {
+            live.peer_hydrated_seq.insert(id.clone(), seq);
+        }
+    }
+
+    pub(crate) async fn is_peer_result_hydrated(&self, task: &Task) -> bool {
+        if self
+            .live
+            .lock()
+            .ok()
+            .and_then(|live| live.peer_hydrated_seq.get(&task.id).copied())
+            == Some(task.seq)
+        {
+            return true;
+        }
+        self.completion_event(task).await.is_some()
+            || self.has_report(&task.id).await
+            || self.result_of(&task.id).await.ok().flatten().is_some()
+    }
+
+    /// Cache a linked peer's full completion detail (`answer`, `WorkResult`,
+    /// archived `report`) onto the local mirror so subsequent reads stay full
+    /// even if the peer later goes offline.
+    pub(crate) async fn cache_peer_detail(
+        &self,
+        mirror: &Task,
+        detail: &crate::fleet::peer_client::RemoteTaskDetail,
+    ) {
+        let full_answer = detail
+            .answer
+            .as_deref()
+            .or(detail.completion_note.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(answer) = full_answer {
+            let _ = self.update_event_note(&mirror.id, mirror.seq, answer).await;
+        }
+        if let Some(ref work_result) = detail.result {
+            let _ = self.set_result(&mirror.id, work_result).await;
+        }
+        if let Some(ref report) = detail.report {
+            let _ = self.save_report(&mirror.id, report).await;
+        }
+        self.mark_peer_hydrated(&mirror.id, mirror.seq);
     }
 
     /// The person sends session `asid` a prompt now: answers the stamp, for
@@ -1690,7 +1918,54 @@ impl TaskService {
             .await?;
         for id in ids {
             if let Some(task) = self.store.get(&TaskId(id)).await? {
-                if task.kind == TaskKind::Delegation && task.created_by == *by {
+                let unconfirmed_ghost = task.state == TaskState::Failed
+                    && task
+                        .summary
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with(" did not confirm the task"));
+                if task.kind == TaskKind::Delegation && task.created_by == *by && !unconfirmed_ghost
+                {
+                    return Ok(Some(self.present(&task).await));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn find_auto_delegation(
+        &self,
+        by: &TaskPrincipal,
+        auto_ref: &str,
+        window_ms: u64,
+    ) -> Result<Option<TaskView>, TaskError> {
+        let Some(db) = self.store.sqlite() else {
+            return Ok(None);
+        };
+        let cutoff_ms = now_ms().saturating_sub(window_ms) as i64;
+        let key = auto_ref.to_owned();
+        let ids: Vec<String> = db
+            .call(move |c| {
+                let mut query = c.prepare(
+                    "SELECT id FROM tasks WHERE client_ref = ?1 \
+                     AND created_ms >= ?2 \
+                     AND state IN ('queued', 'dispatching', 'working') \
+                     ORDER BY created_ms DESC LIMIT 4",
+                )?;
+                let ids = query
+                    .query_map(rusqlite::params![key, cutoff_ms], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(ids)
+            })
+            .await?;
+        for id in ids {
+            if let Some(task) = self.store.get(&TaskId(id)).await? {
+                let unconfirmed_ghost = task.state == TaskState::Failed
+                    && task
+                        .summary
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with(" did not confirm the task"));
+                if task.kind == TaskKind::Delegation && task.created_by == *by && !unconfirmed_ghost
+                {
                     return Ok(Some(self.present(&task).await));
                 }
             }
@@ -1945,8 +2220,40 @@ impl TaskService {
         let live = self.live.lock().ok()?;
         live.send_receipts
             .iter()
-            .find(|((owner, tid, key), _)| owner == by && tid == task_id && key == idempotency_key)
-            .map(|(_, receipt)| receipt.clone())
+            .find(|((owner, tid, key), _, _)| {
+                owner == by && tid == task_id && key == idempotency_key
+            })
+            .map(|(_, _, receipt)| receipt.clone())
+    }
+
+    pub(crate) async fn find_auto_send_receipt(
+        &self,
+        by: &TaskPrincipal,
+        task_id: &str,
+        auto_key: &str,
+        window_ms: u64,
+    ) -> Option<(TaskView, &'static str)> {
+        let cutoff = now_ms().saturating_sub(window_ms);
+        let cached = {
+            let live = self.live.lock().ok()?;
+            live.send_receipts
+                .iter()
+                .rev()
+                .find(|((owner, tid, key), at_ms, _)| {
+                    owner == by && tid == task_id && key == auto_key && *at_ms >= cutoff
+                })
+                .map(|(_, _, receipt)| receipt.clone())
+        }?;
+        let current = self.store.get(&TaskId(task_id.to_owned())).await.ok()??;
+        if matches!(
+            current.state,
+            TaskState::Queued | TaskState::Dispatching | TaskState::Working
+        ) && current.seq >= cached.0.seq
+        {
+            Some(cached)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn remember_send_receipt(
@@ -1957,12 +2264,13 @@ impl TaskService {
         receipt: (TaskView, &'static str),
     ) {
         const MAX_SEND_RECEIPTS: usize = 256;
+        let at_ms = now_ms();
         if let Ok(mut live) = self.live.lock() {
             if live.send_receipts.len() >= MAX_SEND_RECEIPTS {
                 live.send_receipts.pop_front();
             }
             live.send_receipts
-                .push_back(((by, task_id, idempotency_key), receipt));
+                .push_back(((by, task_id, idempotency_key), at_ms, receipt));
         }
     }
 
@@ -2557,6 +2865,15 @@ impl TaskService {
     /// (Queued passes Dispatching, Waiting passes Working), reading the
     /// task's current state first. The steps carry `to`'s source.
     pub(crate) async fn move_to(&self, task: &TaskId, to: TaskChange) -> Result<Task, TaskError> {
+        let clears = to.reopen
+            || to.clear_round
+            || matches!(
+                to.to,
+                TaskState::Queued | TaskState::Dispatching | TaskState::Working
+            );
+        if clears {
+            self.clear_result_read_by_parent(task);
+        }
         // A verified new generation is one atomic transition, including a
         // peer that completed and reopened between two Working snapshots.
         if to.reopen {
@@ -2571,7 +2888,11 @@ impl TaskService {
             };
             self.store().transition(task, step).await?;
         }
-        Ok(self.store().transition(task, to).await?)
+        let moved = self.store().transition(task, to).await?;
+        if moved.state.is_terminal() {
+            self.take_queued_sends(&moved.id);
+        }
+        Ok(moved)
     }
 
     /// A just-dispatched task whose session already finished its turn (its
@@ -2662,8 +2983,19 @@ impl TaskService {
         id: &TaskId,
         timeout: Duration,
     ) -> Result<Waited, TaskError> {
-        let deadline = Instant::now() + timeout.clamp(MIN_WAIT, MAX_WAIT);
         let task = self.owned(by, id).await?;
+        self.wait_authorized(state, by, task, timeout).await
+    }
+
+    /// Wait on a task whose caller authorization has already been verified.
+    pub(crate) async fn wait_authorized(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        task: Task,
+        timeout: Duration,
+    ) -> Result<Waited, TaskError> {
+        let deadline = Instant::now() + timeout.clamp(MIN_WAIT, MAX_WAIT);
         let view = match &task.binding {
             _ if task.state.is_terminal()
                 && !(task.kind == TaskKind::Command
@@ -2678,21 +3010,19 @@ impl TaskService {
             // so (`peer_reachable: false`); the agent decides (§10.14).
             TaskBinding::Peer { .. } if self.peer_quiet(&task) => self.present(&task).await,
             // A command on another computer: its tail and exit code come
-            // from there once it has ended, or live for a named resident command.
+            // from there once it has ended, or live while still running.
             TaskBinding::Peer { .. } if task.kind == TaskKind::Command => {
                 let mut view = self.wait_published(&task.id, deadline).await?;
                 let mut stdout_tail = None;
-                if view.state.is_terminal() || task.label.is_some() {
-                    if let Some(now) = self.task(&task.id).await.ok().flatten() {
-                        if let Some((code, tail)) =
-                            crate::fleet::mirror::command_result(state, &now).await
-                        {
-                            stdout_tail = Some(tail);
-                            if let Some(updated) = self.task(&task.id).await.ok().flatten() {
-                                view = self.present(&updated).await;
-                            }
-                            view.exit_code = view.exit_code.or(code);
+                if let Some(now) = self.task(&task.id).await.ok().flatten() {
+                    if let Some((code, tail)) =
+                        crate::fleet::mirror::command_result(state, &now).await
+                    {
+                        stdout_tail = Some(tail);
+                        if let Some(updated) = self.task(&task.id).await.ok().flatten() {
+                            view = self.present(&updated).await;
                         }
+                        view.exit_code = view.exit_code.or(code);
                     }
                 }
                 return Ok(Waited {
@@ -2838,6 +3168,11 @@ impl TaskService {
                     Some(to) => to,
                     None => failed_change(&manager, &task, error.as_ref()).await,
                 },
+                Step::Permission {
+                    action,
+                    tool,
+                    prompt,
+                } => permission_waiting(&manager, &task, &action, tool.as_deref(), &prompt).await,
                 Step::Form(title) => form_waiting(&manager, &task, &title).await,
                 Step::Interrupted => self
                     .on_session_end(
@@ -2998,20 +3333,80 @@ impl TaskService {
     async fn read_task(
         &self,
         state: &AppState,
-        task: Task,
+        mut task: Task,
         what: ReadWhat,
         cursor: Option<u64>,
         limit: Option<usize>,
     ) -> Result<Value, TaskError> {
         if what == ReadWhat::Summary {
             use sha2::{Digest, Sha256};
-            let mut view = json!(self.present(&task).await);
+            if !task.state.is_terminal() && matches!(task.binding, TaskBinding::Peer { .. }) {
+                if crate::fleet::mirror::converge(state, &task).await {
+                    if let Ok(Some(fresh)) = self.store.get(&task.id).await {
+                        task = fresh;
+                    }
+                } else if self.progress_of(&task).is_none() {
+                    crate::fleet::mirror::refresh_progress_if_missing(state, &task).await;
+                    if let Ok(Some(fresh)) = self.store.get(&task.id).await {
+                        task = fresh;
+                    }
+                }
+            }
+            let peer_unhydrated = if REPORTED_STATES.contains(&task.state)
+                && task.kind == TaskKind::Delegation
+                && matches!(task.binding, TaskBinding::Peer { .. })
+            {
+                let hydrated = crate::fleet::mirror::hydrate_peer_result(state, &task).await;
+                if let Ok(Some(fresh)) = self.store.get(&task.id).await {
+                    task = fresh;
+                }
+                !hydrated
+            } else {
+                false
+            };
+            let presented = self.present(&task).await;
+            let peer_diag = match &task.binding {
+                TaskBinding::Peer { peer_name, .. } => Some((
+                    peer_name.clone(),
+                    presented.peer_reachable,
+                    presented.peer_last_seen_ms,
+                )),
+                _ => None,
+            };
+            let mut view = json!(presented);
+            if let Some((_, reachable, _)) = &peer_diag {
+                if let Some(status) = match reachable {
+                    Some(true) => Some("reachable"),
+                    Some(false) => Some("unreachable"),
+                    None => None,
+                } {
+                    view["peer_status"] = json!(status);
+                }
+            }
             if let Some(usage) = session_usage_json(state, &task.binding).await {
                 view["usage"] = usage;
+            }
+            let live_activity = session_activity_json(
+                state,
+                &task.binding,
+                task.state,
+                task.reopened_ms.unwrap_or(task.created_ms),
+            )
+            .await;
+            if let Some(ref act) = live_activity {
+                if act.get("stalled") == Some(&json!(true)) {
+                    view["stalled"] = json!(true);
+                }
             }
             let queued = self.pending_queued_sends(&task.id);
             if queued > 0 {
                 view["pending_queued_messages"] = json!(queued);
+            }
+            if let Some(waiting_on) = self
+                .waiting_state_json(state, &task.id, task.state, &task.binding)
+                .await
+            {
+                view["waiting_on"] = waiting_on;
             }
             if self.has_report(&task.id).await {
                 view["has_report"] = json!(true);
@@ -3043,10 +3438,14 @@ impl TaskService {
                         view["answer"] = json!(report);
                     }
                 }
+                if peer_unhydrated {
+                    view["truncated"] = json!(true);
+                    view["truncation_reason"] = json!("peer_unreachable_full_result_pending");
+                }
             }
             // Include transient progress and child counts, not only task.seq.
-            // Compute cursor digest BEFORE live `elapsed_ms` so repeated cursor
-            // reads of an unchanged open task still return `unchanged: true`.
+            // Compute cursor digest BEFORE live `elapsed_ms` and `activity.inactive_ms`
+            // so repeated cursor reads of an unchanged open task still return `unchanged: true`.
             let digest = Sha256::digest(view.to_string().as_bytes());
             let revision = (u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
                 & ((1_u64 << 53) - 1))
@@ -3057,6 +3456,9 @@ impl TaskService {
                     "cursor": revision, "unchanged": true,
                 }));
             }
+            if let Some(activity) = live_activity {
+                view["activity"] = activity;
+            }
             let start_ms = task.reopened_ms.unwrap_or(task.created_ms);
             let end_ms = if OPEN_STATES.contains(&task.state) {
                 now_ms()
@@ -3064,20 +3466,76 @@ impl TaskService {
                 task.updated_ms
             };
             view["elapsed_ms"] = json!(end_ms.saturating_sub(start_ms));
+            if let Some((peer_name, reachable, last_seen)) = peer_diag {
+                let (_, offline_ms, waiting_reason) = crate::fleet::mirror::peer_reachability_note(
+                    &peer_name,
+                    reachable,
+                    last_seen,
+                    now_ms(),
+                );
+                if let Some(ms) = offline_ms {
+                    view["peer_offline_ms"] = json!(ms);
+                }
+                if !task.state.is_terminal() {
+                    if let Some(reason) = waiting_reason {
+                        view["waiting_reason"] = json!(reason);
+                    }
+                }
+            }
             view["cursor"] = json!(revision);
             return Ok(view);
+        }
+        if matches!(task.binding, TaskBinding::Peer { .. }) {
+            return crate::fleet::mirror::forward_read_timeline(state, &task, cursor, limit).await;
         }
         let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
             return Err(TaskError::NoTimeline);
         };
         let manager = session_manager(state, agent_id, asid).await?;
-        let items = manager.agent().get_timeline(asid, TIMELINE_READ).await?;
-        let after = cursor.unwrap_or(0);
-        let fresh: Vec<&TimelineItem> = items.iter().filter(|item| item.seq > after).collect();
+        let mut items = manager
+            .agent()
+            .get_timeline(asid, TIMELINE_READ)
+            .await
+            .unwrap_or_default();
+        if items.is_empty() {
+            if let Some(snapshot) = manager
+                .mirror()
+                .get_snapshot(&AgentSessionId(asid.clone()))
+                .await
+            {
+                items = snapshot.timeline;
+            }
+        }
+        if items.is_empty() {
+            if let Ok(Some(preview)) = manager.agent().preview_timeline(asid, TIMELINE_READ).await {
+                items = preview;
+            }
+        }
+        // Adapters such as `AcpDriver::get_timeline` answer `seq = 0` on
+        // direct reads. Number unsequenced rows monotonically so `cursor`
+        // pagination works and an omitted `cursor` never drops every item.
+        let mut numbered: Vec<(u64, &TimelineItem)> = Vec::with_capacity(items.len());
+        let mut synth = 0u64;
+        for item in &items {
+            synth = if item.seq > synth {
+                item.seq
+            } else {
+                synth + 1
+            };
+            numbered.push((synth, item));
+        }
+        let fresh: Vec<(u64, &TimelineItem)> = numbered
+            .into_iter()
+            .filter(|(seq, _)| cursor.is_none_or(|after| *seq > after))
+            .collect();
         let cap = limit.map_or(TIMELINE_PAGE, |n| n.clamp(1, TIMELINE_PAGE));
         let page = &fresh[fresh.len().saturating_sub(cap)..];
-        let next = page.iter().map(|item| item.seq).max().unwrap_or(after);
-        let mut items: Vec<Value> = page.iter().map(|item| compact_item(item)).collect();
+        let next = page
+            .iter()
+            .map(|(seq, _)| *seq)
+            .max()
+            .unwrap_or(cursor.unwrap_or(0));
+        let mut items: Vec<Value> = page.iter().map(|(_, item)| compact_item(item)).collect();
         // Newest first until the byte bound; at least the newest item.
         let mut used = 0;
         let kept = items
@@ -3118,6 +3576,30 @@ impl TaskService {
         id: &TaskId,
     ) -> Result<(TaskView, Result<(), String>), TaskError> {
         let task = self.owned(by, id).await?;
+        self.cancel_authorized_stopping(state, by, task).await
+    }
+
+    /// Cancel a task whose caller authorization has already been verified.
+    pub(crate) async fn cancel_authorized(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        task: Task,
+    ) -> Result<TaskView, TaskError> {
+        Ok(self.cancel_authorized_stopping(state, by, task).await?.0)
+    }
+
+    async fn cancel_authorized_stopping(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        task: Task,
+    ) -> Result<(TaskView, Result<(), String>), TaskError> {
+        if task.kind == TaskKind::Command {
+            if let Some(ref name) = task.label {
+                self.disable_resident_command(&task.created_by, name).await;
+            }
+        }
         if task.state.is_terminal() {
             return Ok((self.ended_as_seen(state, by, &task).await, Ok(())));
         }
@@ -3380,6 +3862,60 @@ impl TaskService {
             .map(|(view, _)| view)
     }
 
+    pub(crate) async fn waiting_state_json(
+        &self,
+        state: &AppState,
+        task_id: &TaskId,
+        task_state: TaskState,
+        binding: &TaskBinding,
+    ) -> Option<Value> {
+        if task_state != TaskState::Waiting {
+            return None;
+        }
+        if self.blocked_at(task_id).await.is_some() {
+            return Some(json!({
+                "kind": "caller_reply",
+                "detail": "Bot called tasks.complete(outcome: \"blocked\") and is waiting for instructions via tasks.send.",
+            }));
+        }
+        if let TaskBinding::AgentSession { agent_id, asid } = binding {
+            if let Ok(manager) = session_manager(state, agent_id, asid).await {
+                if let Ok(perms) = manager.agent().get_pending_permissions(asid).await {
+                    if let Some(first) = perms.first() {
+                        return Some(json!({
+                            "kind": "tool_permission",
+                            "count": perms.len(),
+                            "tool": first.tool,
+                            "action": first.action,
+                            "detail": "Waiting for tool permission approval (or send a steer message via tasks.send to interrupt and redirect).",
+                        }));
+                    }
+                }
+                if let Ok(forms) = manager.agent().get_pending_forms(asid).await {
+                    let blocking: Vec<_> = forms.iter().filter(|f| !f.nonblocking).collect();
+                    if let Some(first) = blocking.first() {
+                        return Some(json!({
+                            "kind": "question_form",
+                            "count": blocking.len(),
+                            "title": first.title,
+                            "detail": "Waiting for question form answer via tasks.send.",
+                        }));
+                    }
+                }
+            }
+        }
+        if self.task_failover_json(task_id).await.is_some() {
+            return Some(json!({
+                "kind": "quota_hold",
+                "detail": "Waiting for model quota window reset or pool failover.",
+            }));
+        }
+        Some(json!({
+            "kind": "idle_no_pending_prompt",
+            "detail": "No active permission or question prompt remains; send a follow-up via tasks.send to resume.",
+        }))
+    }
+
     pub(crate) async fn send_to_task_with_delivery(
         &self,
         state: &AppState,
@@ -3388,6 +3924,29 @@ impl TaskService {
         id: &TaskId,
         message: &str,
         delivery: Option<&str>,
+    ) -> Result<(TaskView, &'static str), TaskError> {
+        self.send_to_task_with_options(
+            state,
+            by,
+            allow_local_assistant,
+            id,
+            message,
+            delivery,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_to_task_with_options(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        allow_local_assistant: bool,
+        id: &TaskId,
+        message: &str,
+        delivery: Option<&str>,
+        remind_complete_on_reopen: bool,
     ) -> Result<(TaskView, &'static str), TaskError> {
         let clean = message.trim();
         if clean.is_empty() || clean.len() > 32 * 1024 {
@@ -3433,29 +3992,37 @@ impl TaskService {
             _ => "started_new_turn",
         };
         match &task.binding {
-            TaskBinding::Peer { .. } => {
+            TaskBinding::Peer { peer_id, .. } => {
+                let peer_id = peer_id.clone();
                 crate::fleet::mirror::forward_send(state, &task, clean, Some(delivery_mode))
                     .await?;
-                let updated = if matches!(task.state, TaskState::Done | TaskState::Failed) {
+                let latest = self.store.get(&task.id).await?.unwrap_or(task);
+                let updated = if matches!(latest.state, TaskState::Done | TaskState::Failed) {
                     self.reopen_clearing_round(
-                        &task,
+                        &latest,
                         Some("message sent to peer session".into()),
                         Some(now_ms()),
                     )
                     .await
-                    .unwrap_or(task)
-                } else if matches!(task.state, TaskState::IdleUnconfirmed | TaskState::Waiting) {
+                    .unwrap_or(latest)
+                } else if matches!(
+                    latest.state,
+                    TaskState::IdleUnconfirmed | TaskState::Waiting
+                ) {
                     let mut fresh = change(TaskState::Working);
                     fresh.clear_round = true;
                     fresh.reopened_ms = Some(now_ms());
                     fresh.note = Some("resumed via tasks.send".into());
+                    self.clear_result_read_by_parent(&latest.id);
                     self.store()
-                        .transition(&task.id, fresh)
+                        .transition(&latest.id, fresh)
                         .await
-                        .unwrap_or(task)
+                        .unwrap_or(latest)
                 } else {
-                    task
+                    self.clear_result_read_by_parent(&latest.id);
+                    latest
                 };
+                crate::fleet::mirror::watch(state, &peer_id);
                 self.note_progress(state, &updated.id, "Sent update to remote session")
                     .await;
                 if delivery_state == "queued_after_turn" {
@@ -3466,14 +4033,9 @@ impl TaskService {
                 Ok((self.present(&updated).await, delivery_state))
             }
             TaskBinding::AgentSession { agent_id, asid } => {
-                if task.origin == TaskOrigin::Peer && task.state.is_terminal() {
-                    return Err(TaskError::InvalidRequest(
-                        "remote peer task has already finished; delegate a new task for follow-up"
-                            .into(),
-                    ));
-                }
                 let manager = session_manager(state, agent_id, asid).await?;
                 let session_id = AgentSessionId(asid.clone());
+                let was_detached = self.take_session_detached(asid);
                 if let Some(pool) =
                     crate::orchestration::admission::continuation_pool(state, id, agent_id, asid)
                         .await?
@@ -3484,34 +4046,53 @@ impl TaskService {
                         info.model.as_ref(),
                     ) {
                         if let Some(model) = selected.model.as_deref() {
-                            let mut catalog =
-                                manager.sessions().get_catalog(task.cwd.as_deref()).await?;
-                            crate::agents::session_defaults::with_cached_models(
-                                &state.db,
-                                agent_id,
-                                manager.version(),
-                                &mut catalog,
-                            )
-                            .await;
-                            let target = if catalog.models.is_empty() {
-                                crate::agents::session_defaults::unlisted_model(
-                                    agent_id,
-                                    model,
-                                    selected.variant.as_deref(),
+                            let wanted_variant = selected
+                                .variant
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if !current_model_matches_exact(
+                                info.model.as_ref(),
+                                model,
+                                wanted_variant,
+                            ) {
+                                let mut catalog = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    manager.sessions().get_catalog(task.cwd.as_deref()),
                                 )
-                            } else {
-                                resolve_model(&catalog.models, model, selected.variant.as_deref())
-                                    .ok_or_else(|| TaskError::UnknownModel(model.into()))?
-                                    .map_err(|(wanted, offered)| TaskError::UnknownVariant {
-                                        wanted,
-                                        offered,
-                                    })?
-                            };
-                            if info.model.as_ref() != Some(&target) {
-                                manager
-                                    .sessions()
-                                    .switch_model(&session_id, &target)
-                                    .await?;
+                                .await
+                                .map_err(|_| {
+                                    TaskError::Agent(AgentError::Network(
+                                        "catalog lookup timed out before sending prompt".into(),
+                                    ))
+                                })??;
+                                crate::agents::session_defaults::with_cached_models(
+                                    &state.db,
+                                    agent_id,
+                                    manager.version(),
+                                    &mut catalog,
+                                )
+                                .await;
+                                let target = if catalog.models.is_empty() {
+                                    crate::agents::session_defaults::unlisted_model(
+                                        agent_id,
+                                        model,
+                                        wanted_variant,
+                                    )
+                                } else {
+                                    resolve_model(&catalog.models, model, wanted_variant)
+                                        .ok_or_else(|| TaskError::UnknownModel(model.into()))?
+                                        .map_err(|(wanted, offered)| TaskError::UnknownVariant {
+                                            wanted,
+                                            offered,
+                                        })?
+                                };
+                                if info.model.as_ref() != Some(&target) {
+                                    manager
+                                        .sessions()
+                                        .switch_model(&session_id, &target)
+                                        .await?;
+                                }
                             }
                         }
                     }
@@ -3523,12 +4104,65 @@ impl TaskService {
                         | TaskState::Working
                         | TaskState::Waiting
                 ) {
+                    if task.state == TaskState::Waiting && self.blocked_at(&task.id).await.is_none()
+                    {
+                        let has_perm = manager
+                            .agent()
+                            .get_pending_permissions(asid)
+                            .await
+                            .is_ok_and(|p| !p.is_empty());
+                        let has_form = manager
+                            .agent()
+                            .get_pending_forms(asid)
+                            .await
+                            .is_ok_and(|f| !f.is_empty());
+                        if has_perm || has_form {
+                            let _ = manager.prompts().interrupt(&session_id).await;
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    }
                     let sent_at_ms = now_ms();
+                    let mut append_resume_notice = false;
+                    if task.state == TaskState::Waiting
+                        && crate::mcp::inject::enabled(&state.config)
+                        && self.is_delegated_subtask(state, &task).await
+                    {
+                        if manager.agent().takes_session_instructions() {
+                            let fleet = fleet_line(state, &task).await;
+                            let mut instruction =
+                                crate::mcp::inject::task_sentence(fleet.as_deref());
+                            instruction.push_str(
+                                "\n\nThis task was resumed via tasks.send; call tasks.complete (outcome \"done\" or \"blocked\") with an updated summary when finished.",
+                            );
+                            if !matches!(
+                                manager
+                                    .agent()
+                                    .set_session_instruction(
+                                        asid,
+                                        crate::mcp::inject::SESSION_INSTRUCTION_KEY,
+                                        &instruction,
+                                    )
+                                    .await,
+                                Ok(true)
+                            ) {
+                                append_resume_notice = true;
+                            }
+                        } else {
+                            append_resume_notice = true;
+                        }
+                    }
+                    let wire_prompt = if append_resume_notice {
+                        format!(
+                            "{clean}\n\n[Muqun task resumed: call tasks.complete (outcome \"done\" or \"blocked\") with an updated summary when this round is finished.]"
+                        )
+                    } else {
+                        clean.to_owned()
+                    };
                     manager
                         .prompts()
                         .send_prompt_with_display(
                             &session_id,
-                            clean,
+                            &wire_prompt,
                             clean,
                             &[],
                             Some(delivery_mode),
@@ -3544,11 +4178,18 @@ impl TaskService {
                         fresh.note = Some("answered via tasks.send".into());
                         if let Ok(mut live) = self.live.lock() {
                             live.idled.remove(&task.id);
+                            live.result_read_by_parent.remove(&task.id);
+                            live.peer_hydrated_seq.remove(&task.id);
                         }
-                        self.store()
+                        let reactivate_asid = asid.clone();
+                        let updated = self
+                            .store()
                             .transition(&task.id, fresh)
                             .await
-                            .unwrap_or(task)
+                            .unwrap_or(task);
+                        self.reactivate_session_attempt(&updated.id, &reactivate_asid)
+                            .await;
+                        updated
                     } else {
                         task
                     };
@@ -3566,8 +4207,9 @@ impl TaskService {
                     Ok((self.present(&updated).await, delivery_state))
                 } else {
                     // The session keeps the permission it was started with.
+                    let was_terminal = task.state.is_terminal();
                     let sent_at_ms = now_ms();
-                    let reopened = if task.state.is_terminal() {
+                    let reopened = if was_terminal {
                         self.reopen_clearing_round(
                             &task,
                             Some("resumed via tasks.send".into()),
@@ -3581,13 +4223,80 @@ impl TaskService {
                         fresh.note = Some("resumed via tasks.send".into());
                         if let Ok(mut live) = self.live.lock() {
                             live.idled.remove(&task.id);
+                            live.result_read_by_parent.remove(&task.id);
+                            live.peer_hydrated_seq.remove(&task.id);
                         }
                         self.store().transition(&task.id, fresh).await?
                     };
+                    self.reactivate_session_attempt(&reopened.id, asid).await;
                     self.bind_session(asid, &reopened.id);
+                    // Re-install the `muqun-task` session instruction that
+                    // `drop_task_instruction` removed when the task first settled,
+                    // including an explicit reopen reminder to call `tasks.complete`
+                    // again when this follow-up round ends. Agents without
+                    // per-session instructions receive the reminder on the wire.
+                    let _ = was_detached;
+                    let is_subtask = self.is_delegated_subtask(state, &reopened).await;
+                    let mut append_reopen_notice = false;
+                    if crate::mcp::inject::enabled(&state.config) {
+                        if manager.agent().takes_session_instructions() {
+                            let fleet = fleet_line(state, &reopened).await;
+                            let mut instruction =
+                                crate::mcp::inject::task_sentence(fleet.as_deref());
+                            if is_subtask {
+                                instruction.push_str(
+                                    "\n\nThis task was reopened for a follow-up round; call tasks.complete again (outcome \"done\" or \"blocked\") with an updated summary when this round is finished.",
+                                );
+                            }
+                            let scope = if reopened.origin == TaskOrigin::Peer
+                                || reopened.requester_server_id.is_some()
+                            {
+                                crate::mcp::hub::CallerScope::RemoteOrRestricted
+                            } else {
+                                crate::mcp::hub::CallerScope::LocalTask
+                            };
+                            if let Some(hint) = state.mcp_hub.discovery_hint(scope) {
+                                instruction.push_str("\n\n");
+                                instruction.push_str(&hint);
+                            }
+                            match manager
+                                .agent()
+                                .set_session_instruction(
+                                    asid,
+                                    crate::mcp::inject::SESSION_INSTRUCTION_KEY,
+                                    &instruction,
+                                )
+                                .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    append_reopen_notice = is_subtask
+                                        && (remind_complete_on_reopen
+                                            || manager.agent().task_sentence_in_prompt());
+                                }
+                                Err(error) => {
+                                    tracing::debug!(%error, "could not restore task session instruction on reopen");
+                                    append_reopen_notice = is_subtask
+                                        && (remind_complete_on_reopen
+                                            || manager.agent().task_sentence_in_prompt());
+                                }
+                            }
+                        } else if (is_subtask && remind_complete_on_reopen)
+                            || manager.agent().task_sentence_in_prompt()
+                        {
+                            append_reopen_notice = true;
+                        }
+                    }
+                    let wire_prompt = if append_reopen_notice {
+                        format!(
+                            "{clean}\n\n[Muqun task reopened: call tasks.complete again (outcome \"done\" or \"blocked\") with an updated summary when this follow-up round is finished.]"
+                        )
+                    } else {
+                        clean.to_owned()
+                    };
                     manager
                         .prompts()
-                        .send_prompt_with_display(&session_id, clean, clean, &[], None)
+                        .send_prompt_with_display(&session_id, &wire_prompt, clean, &[], None)
                         .await
                         .map_err(TaskError::from)?;
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
@@ -4027,18 +4736,20 @@ impl TaskService {
         }
         match event {
             AgentDomainEvent::TimelineUpsert { asid, items, .. } => {
-                let latest = self
-                    .store
-                    .list(TaskFilter {
-                        asid: Some(asid.0.clone()),
-                        limit: 1,
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap_or_default();
                 let mut reopened = false;
-                if let Some(task) = latest.first() {
-                    reopened = self.reopen_session(state, task, items).await;
+                if items.iter().any(|item| item.role == TimelineRole::User) {
+                    let latest = self
+                        .store
+                        .list(TaskFilter {
+                            asid: Some(asid.0.clone()),
+                            limit: 1,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                    if let Some(task) = latest.first() {
+                        reopened = self.reopen_session(state, task, items).await;
+                    }
                 }
                 self.follow_progress(state, &asid.0, items).await;
                 return reopened;
@@ -4069,6 +4780,15 @@ impl TaskService {
         let Some(task) = self.open_task_for(&asid.0).await else {
             return false;
         };
+        if self.is_session_detached(&asid.0)
+            && self.pending_queued_sends(&task.id) == 0
+            && !matches!(
+                task.state,
+                TaskState::Queued | TaskState::Dispatching | TaskState::Working
+            )
+        {
+            return false;
+        }
         let to = match step(event, &asid.0) {
             Step::Idle => {
                 if self.on_session_idle(state, &task, &asid.0).await {
@@ -4097,6 +4817,22 @@ impl TaskService {
                 TaskChange {
                     clear_round: true,
                     ..change(TaskState::Working)
+                }
+            }
+            Step::Permission {
+                action,
+                tool,
+                prompt,
+            } if task.state != TaskState::Waiting => {
+                match state.agent_runtime.manager_for_session(&asid.0).await {
+                    Some(manager) => {
+                        permission_waiting(&manager, &task, &action, tool.as_deref(), &prompt).await
+                    }
+                    None => asking(&fallback_permission_summary(
+                        &action,
+                        tool.as_deref(),
+                        &prompt,
+                    )),
                 }
             }
             Step::Form(title) if task.state != TaskState::Waiting => {
@@ -4156,6 +4892,269 @@ impl TaskService {
                 false
             }
         }
+    }
+
+    /// Clear `ended_ms` on the latest attempt row bound to `asid` when a
+    /// finished or paused task is reopened in-place via `tasks.send` / verify
+    /// retry, keeping its `TokenBinding::Run` seat active for `tasks.complete`.
+    pub(crate) async fn reactivate_session_attempt(&self, id: &TaskId, asid: &str) {
+        let Ok(sql) = self.sql() else {
+            return;
+        };
+        let (task_id, asid) = (id.0.clone(), asid.to_owned());
+        let _ = sql
+            .call(move |c| {
+                c.execute(
+                    "UPDATE task_attempts SET ended_ms = NULL, end_reason = NULL, \
+                     end_requested = NULL \
+                     WHERE task_id = ?1 AND asid = ?2 AND ended_ms IS NOT NULL \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM task_attempts newer \
+                         WHERE newer.task_id = ?1 AND newer.n > task_attempts.n \
+                           AND (newer.asid IS NOT NULL OR newer.ended_ms IS NULL) \
+                       )",
+                    rusqlite::params![task_id, asid],
+                )?;
+                Ok(())
+            })
+            .await;
+    }
+
+    /// Record or update a named `exec.run` command in `resident_commands` so
+    /// `restart_on_boot: true` commands recover automatically after a reboot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_resident_command(
+        &self,
+        by: &TaskPrincipal,
+        name: &str,
+        command: &str,
+        cwd: &str,
+        machine: Option<&str>,
+        ready: Option<&str>,
+        run_id: Option<&str>,
+        restart_on_boot: bool,
+        last_task_id: &TaskId,
+    ) {
+        let Ok(sql) = self.sql() else {
+            return;
+        };
+        let kind = match by.kind {
+            PrincipalKind::Device => "device",
+            PrincipalKind::Assistant => "assistant",
+            PrincipalKind::Gateway => "gateway",
+        }
+        .to_owned();
+        let pid = by.id.clone();
+        let name = name.to_owned();
+        let command = command.to_owned();
+        let cwd = cwd.to_owned();
+        let machine = machine.map(str::to_owned);
+        let ready = ready.map(str::to_owned);
+        let run_id = run_id.map(str::to_owned);
+        let flag = i64::from(restart_on_boot);
+        let tid = last_task_id.0.clone();
+        let now = now_ms() as i64;
+        let _ = sql
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO resident_commands(
+                       name, principal_kind, principal_id, command, cwd, machine, ready,
+                       run_id, restart_on_boot, last_task_id, updated_ms
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(principal_kind, principal_id, name) DO UPDATE SET
+                       command = excluded.command,
+                       cwd = excluded.cwd,
+                       machine = excluded.machine,
+                       ready = excluded.ready,
+                       run_id = COALESCE(excluded.run_id, resident_commands.run_id),
+                       restart_on_boot = excluded.restart_on_boot,
+                       last_task_id = excluded.last_task_id,
+                       updated_ms = excluded.updated_ms",
+                    rusqlite::params![
+                        name, kind, pid, command, cwd, machine, ready, run_id, flag, tid, now
+                    ],
+                )?;
+                Ok(())
+            })
+            .await;
+    }
+
+    pub(crate) async fn disable_resident_command(&self, by: &TaskPrincipal, name: &str) {
+        let Ok(sql) = self.sql() else {
+            return;
+        };
+        let kind = match by.kind {
+            PrincipalKind::Device => "device",
+            PrincipalKind::Assistant => "assistant",
+            PrincipalKind::Gateway => "gateway",
+        }
+        .to_owned();
+        let pid = by.id.clone();
+        let name = name.to_owned();
+        let _ = sql
+            .call(move |c| {
+                c.execute(
+                    "UPDATE resident_commands SET restart_on_boot = 0 \
+                     WHERE principal_kind = ?1 AND principal_id = ?2 AND name = ?3",
+                    rusqlite::params![kind, pid, name],
+                )?;
+                Ok(())
+            })
+            .await;
+    }
+
+    pub(crate) async fn resident_restart_flags(&self, by: &TaskPrincipal) -> HashMap<String, bool> {
+        let Ok(sql) = self.sql() else {
+            return HashMap::new();
+        };
+        let kind = match by.kind {
+            PrincipalKind::Device => "device",
+            PrincipalKind::Assistant => "assistant",
+            PrincipalKind::Gateway => "gateway",
+        }
+        .to_owned();
+        let pid = by.id.clone();
+        sql.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT name, restart_on_boot FROM resident_commands \
+                 WHERE principal_kind = ?1 AND principal_id = ?2",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![kind, pid], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+                })?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Re-launch any `restart_on_boot = 1` local resident command whose prior
+    /// task failed because its terminal pane closed across a reboot.
+    pub(crate) async fn recover_resident_commands(&self, state: &AppState) -> usize {
+        let Ok(sql) = self.sql() else {
+            return 0;
+        };
+        #[allow(clippy::type_complexity)]
+        let candidates: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        )> = sql
+            .call(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT name, principal_kind, principal_id, command, cwd, ready, run_id, last_task_id \
+                     FROM resident_commands \
+                     WHERE restart_on_boot = 1 AND (machine IS NULL OR machine = '' OR machine = 'self')",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut recovered = 0usize;
+        for (name, pkind, pid, command, cwd, ready, run_id, last_tid) in candidates {
+            let Ok(Some(last)) = self.store.get(&TaskId(last_tid.clone())).await else {
+                continue;
+            };
+            if !last.state.is_terminal() {
+                continue;
+            }
+            if last.state == TaskState::Done || last.state == TaskState::Cancelled {
+                // Clean exit 0 or explicit cancel ends auto-restart.
+                let by = TaskPrincipal {
+                    kind: match pkind.as_str() {
+                        "device" => PrincipalKind::Device,
+                        "gateway" => PrincipalKind::Gateway,
+                        _ => PrincipalKind::Assistant,
+                    },
+                    id: pid,
+                };
+                self.disable_resident_command(&by, &name).await;
+                continue;
+            }
+            // Only auto-recover when the pane disappeared (host/terminal restart),
+            // not when the command itself exited non-zero on a live pane.
+            if last.exit_code.is_some() {
+                continue;
+            }
+            let by_principal = TaskPrincipal {
+                kind: match pkind.as_str() {
+                    "device" => PrincipalKind::Device,
+                    "gateway" => PrincipalKind::Gateway,
+                    _ => PrincipalKind::Assistant,
+                },
+                id: pid,
+            };
+            if let Ok(existing) = self.named_commands(&by_principal, Some(&name)).await {
+                if existing.iter().any(|t| !t.state.is_terminal()) {
+                    continue;
+                }
+            }
+            let req = Requested {
+                forwarding: super::domain::ForwardingContext::Unknown,
+                by: by_principal.clone(),
+                origin: last.origin,
+                parent: last.parent.clone(),
+                name: Some(name.clone()),
+                server_id: None,
+            };
+            let started = self
+                .run(
+                    state,
+                    req,
+                    RunRequest {
+                        cwd: PathBuf::from(&cwd),
+                        command: command.clone(),
+                        timeout: Duration::from_secs(2),
+                        client_ref: None,
+                        name: Some(name.clone()),
+                        ready: ready.clone(),
+                    },
+                )
+                .await;
+            if let Ok(handle) = started {
+                if let Some(ref rid) = run_id {
+                    let _ = self.assign_run(&handle.task.id, rid).await;
+                }
+                self.record_resident_command(
+                    &by_principal,
+                    &name,
+                    &command,
+                    &cwd,
+                    None,
+                    ready.as_deref(),
+                    run_id.as_deref(),
+                    true,
+                    &handle.task.id,
+                )
+                .await;
+                recovered += 1;
+            }
+        }
+        recovered
     }
 
     /// Newest `(created_ms, task_id)` for every agent session `asid` ever
@@ -4340,14 +5339,15 @@ impl TaskService {
         self.settle(task, mv).await.is_ok()
     }
 
-    /// Settle finished (`IdleUnconfirmed`) callback-bound tasks on `asid` before
-    /// a direct user prompt or one-way `@session` handoff starts a standalone turn.
+    /// Detach finished or idle delegated/Bot sub-tasks on `asid` before a
+    /// direct user prompt or one-way `@session` handoff starts a standalone
+    /// interactive turn, preventing the chat from reopening or triggering
+    /// Shepherd verification on a prior Bot assignment.
     pub(crate) async fn detach_idle_callback_tasks(&self, state: &AppState, asid: &str) {
-        let Ok(open) = self
+        let Ok(recent) = self
             .store
             .list(TaskFilter {
                 asid: Some(asid.to_owned()),
-                states: Some(vec![TaskState::IdleUnconfirmed]),
                 limit: 20,
                 ..Default::default()
             })
@@ -4355,12 +5355,53 @@ impl TaskService {
         else {
             return;
         };
-        for task in open {
-            if task.kind != TaskKind::Delegation || self.pending_queued_sends(&task.id) > 0 {
+        let mut has_active_turn = false;
+        let mut latest_is_subtask = false;
+        let mut latest_agent: Option<String> = None;
+        if let Some(latest) = recent
+            .iter()
+            .filter(|t| t.kind == TaskKind::Delegation)
+            .max_by(|a, b| (a.created_ms, &a.id.0).cmp(&(b.created_ms, &b.id.0)))
+        {
+            has_active_turn = matches!(
+                latest.state,
+                TaskState::Queued | TaskState::Dispatching | TaskState::Working
+            ) || self.pending_queued_sends(&latest.id) > 0;
+            latest_is_subtask = self.is_delegated_subtask(state, latest).await;
+            if let TaskBinding::AgentSession { agent_id, .. } = &latest.binding {
+                latest_agent = Some(agent_id.clone());
+            }
+        }
+        for task in &recent {
+            if task.kind != TaskKind::Delegation
+                || task.state != TaskState::IdleUnconfirmed
+                || self.pending_queued_sends(&task.id) > 0
+            {
                 continue;
             }
-            if self.notice_of(&task.id).await.is_some() {
-                self.settle_idle_callback_task(state, &task).await;
+            if self.notice_of(&task.id).await.is_some()
+                && self.run_of(&task.id).await.ok().flatten().is_none()
+            {
+                self.settle_idle_callback_task(state, task).await;
+            }
+        }
+        if latest_is_subtask && !has_active_turn {
+            self.mark_session_detached(asid);
+            if let Some(agent_id) = latest_agent {
+                crate::mcp::run_tokens::release_reused_ordinary_session(state, &agent_id, asid)
+                    .await;
+                if let Some(manager) = state.agent_runtime.manager_for_agent(&agent_id).await {
+                    if manager.agent().takes_session_instructions() {
+                        let _ = manager
+                            .agent()
+                            .remove_session_instruction(
+                                asid,
+                                crate::mcp::inject::SESSION_INSTRUCTION_KEY,
+                            )
+                            .await;
+                    }
+                    let _ = manager.agent().refresh_session_mcp(asid).await;
+                }
             }
         }
     }
@@ -4449,6 +5490,10 @@ impl TaskService {
     }
 
     async fn active_callback_task_for(&self, asid: &str) -> Option<Task> {
+        if self.is_session_detached(asid) {
+            return None;
+        }
+        let latest_for_session = self.latest_task_id_for_session(asid).await;
         let open = self
             .store
             .list(TaskFilter {
@@ -4462,7 +5507,25 @@ impl TaskService {
         let mut candidates = open;
         candidates.sort_by(|a, b| (b.created_ms, &b.id.0).cmp(&(a.created_ms, &a.id.0)));
         for task in candidates {
-            if task.kind != TaskKind::Delegation || self.notice_of(&task.id).await.is_none() {
+            if task.kind != TaskKind::Delegation {
+                continue;
+            }
+            if latest_for_session
+                .as_ref()
+                .is_some_and(|latest| *latest != task.id)
+            {
+                continue;
+            }
+            let Some(NoticeTarget::Session {
+                asid: ref target_asid,
+                ..
+            }) = self.notice_of(&task.id).await
+            else {
+                // Newest task on this session is not callback-bound (e.g. a
+                // top-level Lead or user task), so older tasks do not chain it.
+                return None;
+            };
+            if target_asid == asid {
                 continue;
             }
             if matches!(
@@ -4499,6 +5562,7 @@ impl TaskService {
         target_bot_asids: &[String],
         max_depth: usize,
     ) -> Result<(), &'static str> {
+        let has_explicit_target = target_asid.is_some() || !target_bot_asids.is_empty();
         let matches_target = |asid: &str| {
             target_asid.is_some_and(|t| t == asid) || target_bot_asids.iter().any(|b| b == asid)
         };
@@ -4519,6 +5583,9 @@ impl TaskService {
             else {
                 return Ok(());
             };
+            if parent_asid == cur {
+                return Ok(());
+            }
             depth += 1;
             if matches_target(&parent_asid) {
                 return Err(
@@ -4531,7 +5598,14 @@ impl TaskService {
                 );
             }
             if !visited.insert(parent_asid.clone()) {
-                return Err("Delegation loop refused: cyclic session reporting chain detected.");
+                if has_explicit_target {
+                    return Err(
+                        "Delegation loop refused: cyclic session reporting chain detected.",
+                    );
+                }
+                // A brand-new session has no outgoing callback edges and cannot
+                // introduce a cycle; stop walking a stale historical cycle.
+                return Ok(());
             }
             cur = parent_asid;
         }
@@ -4776,14 +5850,16 @@ impl TaskService {
     /// recorded on the task's completion/blocking event in the current round.
     pub(crate) async fn completion_event(&self, task: &Task) -> Option<(u64, String)> {
         let since = task.reopened_ms.unwrap_or(task.created_ms);
+        let is_peer_mirror = matches!(task.binding, TaskBinding::Peer { .. });
         let events = self.store.events(&task.id).await.ok()?;
         events.into_iter().rev().find_map(|event| {
-            if event.at_ms < since
-                || !matches!(
-                    event.source.as_str(),
-                    "tasks_complete" | COMPLETE_BLOCKED | marker::MARKER_BLOCKED
-                )
-            {
+            let source_ok = matches!(
+                event.source.as_str(),
+                "tasks_complete" | COMPLETE_BLOCKED | marker::MARKER_BLOCKED
+            ) || (is_peer_mirror
+                && event.source == "peer"
+                && REPORTED_STATES.contains(&event.to));
+            if event.at_ms < since || !source_ok {
                 return None;
             }
             let note = event
@@ -5134,13 +6210,115 @@ pub(crate) fn turn_end(items: &[TimelineItem]) -> TaskChange {
     }
 }
 
+fn looks_like_shell_command(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('\n')
+        || trimmed.contains("<<")
+        || trimmed.contains("$(")
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains("; ")
+        || trimmed.len() > 140
+    {
+        return true;
+    }
+    let prefixes = [
+        "cd ", "mkdir ", "cat ", "rm ", "cp ", "mv ", "git ", "bun ", "npm ", "pnpm ", "yarn ",
+        "cargo ", "python", "node ", "bash ", "sh ", "curl ", "ssh ", "scp ", "rg ", "grep ",
+        "sed ", "awk ", "chmod ", "export ", "for ", "while ", "if ", "echo ", "find ", "ls ",
+        "test ",
+    ];
+    if prefixes.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    if trimmed.contains("$(") || trimmed.contains(" && ") || trimmed.contains(" || ") {
+        return true;
+    }
+    // Variable assignment prefix like `R=/home/dev/...; ...` or `FOO=bar cmd`
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        if !lhs.is_empty()
+            && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && (rhs.starts_with('/') || rhs.starts_with('~') || rhs.contains(';'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn current_model_matches_exact(
+    current: Option<&ModelRef>,
+    wanted_model: &str,
+    wanted_variant: Option<&str>,
+) -> bool {
+    let Some(cur) = current else {
+        return false;
+    };
+    let wanted_model = wanted_model.trim();
+    let model_matches = if let Some((prov, mid)) = wanted_model.split_once('/') {
+        cur.provider_id.eq_ignore_ascii_case(prov) && cur.model_id.eq_ignore_ascii_case(mid)
+    } else {
+        cur.provider_id.is_empty() && cur.model_id.eq_ignore_ascii_case(wanted_model)
+    };
+    model_matches && cur.variant.as_deref() == wanted_variant
+}
+
+fn fallback_permission_summary(action: &str, tool: Option<&str>, prompt: &str) -> String {
+    if looks_like_shell_command(prompt) {
+        let label = tool
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(if action.trim().is_empty() {
+                "tool"
+            } else {
+                action.trim()
+            });
+        format!("Waiting for {label} permission")
+    } else {
+        prompt.to_owned()
+    }
+}
+
+/// A session task's move to `waiting` on a tool permission request: keeps a
+/// human question prompt as-is, and replaces raw shell command payloads
+/// (`cat > $R <<'E' ...`) with the Bot's own assistant line or a clean
+/// `"Waiting for <tool> permission"` label.
+async fn permission_waiting(
+    manager: &AgentManager,
+    task: &Task,
+    action: &str,
+    tool: Option<&str>,
+    prompt: &str,
+) -> TaskChange {
+    if !looks_like_shell_command(prompt) {
+        return asking(prompt);
+    }
+    if let TaskBinding::AgentSession { asid, .. } = &task.binding {
+        let items = turn_timeline(manager, asid, task).await;
+        if let Some(last_line) = last_assistant_text(&items)
+            .map(|text| super::transcript::without_any_marker(&text))
+            .and_then(|text| {
+                text.lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .map(str::to_owned)
+            })
+        {
+            return asking(&last_line);
+        }
+    }
+    asking(&fallback_permission_summary(action, tool, prompt))
+}
+
 /// A session task's move to `waiting` on a question form titled `title`:
 /// its `summary` is the agent's own question -- the last line of its last
 /// message, when that came after the turn's last tool call -- else the
-/// form's title. (A permission request's line is its prompt, [`asking`].)
+/// form's title. (A permission request's line is [`permission_waiting`].)
 async fn form_waiting(manager: &AgentManager, task: &Task, title: &str) -> TaskChange {
     let TaskBinding::AgentSession { asid, .. } = &task.binding else {
-        return asking(title);
+        return asking(&fallback_permission_summary("form", None, title));
     };
     let items = turn_timeline(manager, asid, task).await;
     let last_tool = items
@@ -5151,17 +6329,22 @@ async fn form_waiting(manager: &AgentManager, task: &Task, title: &str) -> TaskC
             && matches!(&item.part, AgentPart::Text { text } if !text.trim().is_empty())
     });
     let asked = match (last_text, last_tool) {
-        (Some(text), tool) if tool.is_none_or(|tool| text > tool) => last_assistant_text(&items)
-            .map(|text| super::transcript::without_any_marker(&text))
-            .and_then(|text| {
-                text.lines()
-                    .rev()
-                    .find(|line| !line.trim().is_empty())
-                    .map(str::to_owned)
-            }),
+        (Some(text), tool)
+            if tool.is_none_or(|tool| text > tool) || looks_like_shell_command(title) =>
+        {
+            last_assistant_text(&items)
+                .map(|text| super::transcript::without_any_marker(&text))
+                .and_then(|text| {
+                    text.lines()
+                        .rev()
+                        .find(|line| !line.trim().is_empty())
+                        .map(str::to_owned)
+                })
+        }
         _ => None,
     };
-    asking(asked.as_deref().unwrap_or(title))
+    let fallback = fallback_permission_summary("form", None, title);
+    asking(asked.as_deref().unwrap_or(&fallback))
 }
 
 /// `dir` named from the home directory: `~` itself, `~/<rest>` below it,
@@ -5998,6 +7181,65 @@ async fn session_manager(
         .manager_for_session(asid)
         .await
         .ok_or_else(|| TaskError::AgentUnavailable(agent_id.to_owned()))
+}
+
+/// Lightweight activity & stall diagnostic for an agent-session task so Leads
+/// can distinguish an actively working Bot from one that has stalled with zero
+/// tool calls or messages for 10+ minutes.
+pub(crate) async fn session_activity_json(
+    state: &AppState,
+    binding: &TaskBinding,
+    task_state: TaskState,
+    fallback_ms: u64,
+) -> Option<Value> {
+    use crate::agents::ports::mirror::SessionMirrorPort as _;
+    const STALLED_WORKING_MS: u64 = 10 * 60 * 1000;
+    let TaskBinding::AgentSession { agent_id, asid } = binding else {
+        return None;
+    };
+    let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
+    let snapshot = manager
+        .mirror()
+        .get_snapshot(&AgentSessionId(asid.clone()))
+        .await;
+    let (last_tool_call_ms, last_item_ms) = match snapshot {
+        Some(ref snap) => {
+            let tool_ms = snap
+                .timeline
+                .iter()
+                .filter(|it| matches!(it.part, AgentPart::Tool(_)))
+                .map(|it| it.updated_ms)
+                .max()
+                .filter(|&ms| ms > 0);
+            let any_ms = snap
+                .timeline
+                .iter()
+                .map(|it| it.updated_ms)
+                .max()
+                .filter(|&ms| ms > 0);
+            (tool_ms, any_ms)
+        }
+        None => (None, None),
+    };
+    if !OPEN_STATES.contains(&task_state) && last_tool_call_ms.is_none() {
+        return None;
+    }
+    let anchor_ms = last_item_ms.unwrap_or(fallback_ms).max(fallback_ms);
+    let now = now_ms();
+    let inactive_ms = now.saturating_sub(anchor_ms);
+    let mut out = json!({
+        "last_tool_call_ms": last_tool_call_ms,
+        "last_activity_ms": anchor_ms,
+        "inactive_ms": inactive_ms,
+    });
+    if task_state == TaskState::Working && inactive_ms >= STALLED_WORKING_MS {
+        out["stalled"] = json!(true);
+        out["stalled_hint"] = json!(
+            "No tool call or message activity for over 10 minutes while marked working; \
+             the session may be hung — consider tasks.cancel and delegating a fresh task."
+        );
+    }
+    Some(out)
 }
 
 /// The text of the last assistant message: its text parts, in order.
@@ -8388,5 +9630,29 @@ mod tests {
             .unwrap();
         assert_eq!(or_only.provider_id, "openrouter");
         assert_eq!(or_only.model_id, "deepseek/deepseek-chat");
+    }
+
+    #[test]
+    fn shell_command_permission_prompt_never_leaks_raw_script_into_summary() {
+        let raw_script = "R=/home/dev/.local/share/muqun-gateway/task-reports/staging/rep.md; mkdir -p $(dirname $R); cat > $R <<'E'\n# Design fixes\nE";
+        assert!(looks_like_shell_command(raw_script));
+        assert_eq!(
+            fallback_permission_summary("exec", Some("bash"), raw_script),
+            "Waiting for bash permission"
+        );
+        let loop_script = "cd /home/dev/.cache/sample-client; for w in wt s0 s1; do git worktree remove --force $w; done";
+        assert!(looks_like_shell_command(loop_script));
+        assert_eq!(
+            fallback_permission_summary("exec", Some("bash"), loop_script),
+            "Waiting for bash permission"
+        );
+        let compound_script =
+            "(git status --porcelain | head -5) && echo $(git rev-parse HEAD) || exit 1";
+        assert!(looks_like_shell_command(compound_script));
+        assert!(!looks_like_shell_command("run it?"));
+        assert_eq!(
+            fallback_permission_summary("exec", Some("bash"), "run it?"),
+            "run it?"
+        );
     }
 }

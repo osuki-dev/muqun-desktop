@@ -2,7 +2,7 @@
 //! plus explicit provider environment variables). Never refreshes OAuth tokens
 //! and never executes `!`-prefixed credential commands.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -46,6 +46,38 @@ pub(crate) struct TestOverrides {
     pub openai_chatgpt_url: Option<String>,
     pub now_ms: Option<u64>,
     pub env_only: bool,
+    pub nexus: Option<crate::agents::adapters::nexus_limits::TestOverrides>,
+}
+
+fn effective_nexus_overrides(
+    driver_env: &[(String, String)],
+    overrides: Option<&TestOverrides>,
+) -> Option<crate::agents::adapters::nexus_limits::TestOverrides> {
+    if let Some(ov) = overrides {
+        let mut nexus = ov.nexus.clone().unwrap_or_default();
+        nexus.isolate_env = true;
+        if nexus.now_ms.is_none() {
+            nexus.now_ms = ov.now_ms;
+        }
+        if nexus.pi_agent_dir.is_none() {
+            nexus.pi_agent_dir = ov
+                .auth_path
+                .as_ref()
+                .and_then(|path| path.parent().map(Path::to_path_buf));
+        }
+        if !driver_env.is_empty() {
+            nexus.env.extend(driver_env.iter().cloned());
+        }
+        return Some(nexus);
+    }
+    if driver_env.is_empty() {
+        return None;
+    }
+    Some(crate::agents::adapters::nexus_limits::TestOverrides {
+        env: driver_env.to_vec(),
+        allow_host_files: true,
+        ..Default::default()
+    })
 }
 
 #[derive(Clone)]
@@ -79,6 +111,9 @@ enum ProviderQuery {
     OpenRouter {
         url: String,
         token: String,
+    },
+    FireworksNexus {
+        overrides: Option<Box<crate::agents::adapters::nexus_limits::TestOverrides>>,
     },
 }
 
@@ -117,6 +152,14 @@ impl ProviderQuery {
                 hasher.update(url.as_bytes());
                 hasher.update(b"\0");
                 hasher.update(token.as_bytes());
+            }
+            Self::FireworksNexus { overrides } => {
+                hasher.update(b"fireworks-nexus\0");
+                if let Some(o) = overrides.as_deref() {
+                    hasher.update(o.base_url.as_deref().unwrap_or_default().as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(o.api_key.as_deref().unwrap_or_default().as_bytes());
+                }
             }
         }
         hasher.update(b"\n");
@@ -334,7 +377,7 @@ async fn resolve_auth(
 
     let mut queries = Vec::new();
     let mut skipped_temporarily_unavailable = false;
-    let mut handled_auth_keys = BTreeMap::<&'static str, bool>::new();
+    let mut handled_auth_keys = BTreeSet::<String>::new();
 
     for (provider_id, bucket_id, bucket_name, url_override) in [
         (
@@ -363,7 +406,7 @@ async fn resolve_auth(
                         .is_some_and(|exp| exp <= now_ms.saturating_add(5_000));
                     if expired {
                         skipped_temporarily_unavailable = true;
-                        handled_auth_keys.insert(provider_id, true);
+                        handled_auth_keys.insert(provider_id.to_owned());
                     } else {
                         let account_id = extract_chatgpt_account_id(cred, &access_token);
                         let url = url_override
@@ -377,7 +420,7 @@ async fn resolve_auth(
                             access_token,
                             account_id,
                         });
-                        handled_auth_keys.insert(provider_id, true);
+                        handled_auth_keys.insert(provider_id.to_owned());
                     }
                 }
             }
@@ -407,7 +450,7 @@ async fn resolve_auth(
                         .and_then(extract_domain_hint)
                         .unwrap_or_else(|| "github.com".to_owned());
                     copilot_resolved = Some((domain, token));
-                    handled_auth_keys.insert("github-copilot", true);
+                    handled_auth_keys.insert("github-copilot".to_owned());
                 }
             }
             Some("api_key") => {
@@ -418,7 +461,7 @@ async fn resolve_auth(
                     .filter(|t| !t.starts_with('!'))
                 {
                     copilot_resolved = Some(("github.com".to_owned(), token));
-                    handled_auth_keys.insert("github-copilot", true);
+                    handled_auth_keys.insert("github-copilot".to_owned());
                 }
             }
             _ => {}
@@ -444,7 +487,7 @@ async fn resolve_auth(
     let deepseek_key = if let Some(cred) = map.get("deepseek") {
         let hit = entry_api_or_oauth(cred, false);
         if hit.is_some() {
-            handled_auth_keys.insert("deepseek", true);
+            handled_auth_keys.insert("deepseek".to_owned());
         }
         hit
     } else {
@@ -467,7 +510,7 @@ async fn resolve_auth(
     let openrouter_key = if let Some(cred) = map.get("openrouter") {
         let hit = entry_api_or_oauth(cred, true);
         if hit.is_some() {
-            handled_auth_keys.insert("openrouter", true);
+            handled_auth_keys.insert("openrouter".to_owned());
         }
         hit
     } else {
@@ -480,6 +523,28 @@ async fn resolve_auth(
         queries.push(ProviderQuery::OpenRouter { url, token });
     }
 
+    let nexus_overrides = effective_nexus_overrides(driver_env, overrides);
+    let fireworks_ids = crate::agents::adapters::nexus_limits::discovered_provider_ids(
+        crate::agents::adapters::nexus_limits::Harness::Pi,
+        nexus_overrides.as_ref(),
+    );
+    for key in map.keys() {
+        if key.eq_ignore_ascii_case("fireworks")
+            || fireworks_ids.iter().any(|id| id.eq_ignore_ascii_case(key))
+        {
+            handled_auth_keys.insert(key.clone());
+        }
+    }
+    let fireworks_env_set = lookup_env(driver_env, "FIREWORKS_API_KEY", env_only).is_some();
+    if crate::agents::adapters::nexus_limits::is_harness_active(
+        crate::agents::adapters::nexus_limits::Harness::Pi,
+        nexus_overrides.as_ref(),
+    ) {
+        queries.push(ProviderQuery::FireworksNexus {
+            overrides: nexus_overrides.map(Box::new),
+        });
+    }
+
     let has_custom_models = auth_path
         .as_deref()
         .and_then(Path::parent)
@@ -490,7 +555,6 @@ async fn resolve_auth(
         "OPENAI_API_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
-        "FIREWORKS_API_KEY",
         "XAI_API_KEY",
         "MISTRAL_API_KEY",
         "GROQ_API_KEY",
@@ -501,9 +565,11 @@ async fn resolve_auth(
         || has_unqueried_env
         || map
             .keys()
-            .any(|key| !handled_auth_keys.contains_key(key.as_str()));
-    let has_any_supported_env =
-        copilot_env.is_some() || deepseek_env.is_some() || openrouter_env.is_some();
+            .any(|key| !handled_auth_keys.contains(key.as_str()));
+    let has_any_supported_env = copilot_env.is_some()
+        || deepseek_env.is_some()
+        || openrouter_env.is_some()
+        || fireworks_env_set;
 
     for q in &queries {
         q.digest_into(&mut hasher);
@@ -634,6 +700,7 @@ pub(crate) fn map_codex_wham_bucket(
         AccountLimit {
             id: bucket_id.to_owned(),
             name: Some(bucket_name.to_owned()),
+            provider_ids: Vec::new(),
             plan_type,
             model_id: None,
             credits,
@@ -750,6 +817,7 @@ pub(crate) fn map_openrouter_bucket(
         AccountLimit {
             id: "pi-openrouter".to_owned(),
             name: Some("OpenRouter".to_owned()),
+            provider_ids: vec!["openrouter".to_owned()],
             plan_type,
             model_id: None,
             credits,
@@ -795,14 +863,14 @@ async fn execute_query(
 ) -> Result<(Vec<AccountLimit>, Option<bool>), &'static str> {
     match query {
         ProviderQuery::OpenAiOAuth {
+            provider_id,
             bucket_id,
             bucket_name,
             url,
             access_token,
             account_id,
-            ..
         } => {
-            let (bucket, allowed) = fetch_openai_wham_bucket(
+            let (mut bucket, allowed) = fetch_openai_wham_bucket(
                 http,
                 &url,
                 &access_token,
@@ -811,10 +879,11 @@ async fn execute_query(
                 bucket_name,
             )
             .await?;
+            bucket.provider_ids = vec![provider_id.to_owned()];
             Ok((vec![bucket], allowed))
         }
         ProviderQuery::GithubCopilot { url, token } => {
-            let (bucket, allowed) = fetch_copilot_bucket(
+            let (mut bucket, allowed) = fetch_copilot_bucket(
                 http,
                 &url,
                 &token,
@@ -822,6 +891,7 @@ async fn execute_query(
                 Some("GitHub Copilot".to_owned()),
             )
             .await?;
+            bucket.provider_ids = vec!["github-copilot".to_owned(), "copilot".to_owned()];
             Ok((vec![bucket], allowed))
         }
         ProviderQuery::Deepseek { url, api_key } => {
@@ -836,6 +906,7 @@ async fn execute_query(
                             Some(c) => Some(format!("DeepSeek ({c})")),
                             None => Some("DeepSeek".to_owned()),
                         };
+                        b.provider_ids = vec!["deepseek".to_owned()];
                         b
                     })
                     .collect();
@@ -847,6 +918,30 @@ async fn execute_query(
         ProviderQuery::OpenRouter { url, token } => {
             let (bucket, allowed) = fetch_openrouter_bucket(http, &url, &token).await?;
             Ok((vec![bucket], allowed))
+        }
+        ProviderQuery::FireworksNexus { overrides } => {
+            let limits = crate::agents::adapters::nexus_limits::read_account_limits(
+                crate::agents::adapters::nexus_limits::Harness::Pi,
+                overrides.as_deref(),
+            )
+            .await;
+            match limits {
+                Some(limits) if limits.status == "available" => {
+                    let allowed = limits.ordinary_usage_allowed;
+                    let buckets = limits
+                        .limits
+                        .into_iter()
+                        .map(|mut bucket| {
+                            bucket.id = "pi-fireworks".into();
+                            bucket.name = Some("Fireworks Nexus".into());
+                            bucket
+                        })
+                        .collect();
+                    Ok((buckets, allowed))
+                }
+                Some(limits) => Err(limits.reason.unwrap_or("temporarily_unavailable")),
+                None => Err("not_authenticated"),
+            }
         }
     }
 }
@@ -1145,6 +1240,7 @@ mod tests {
             openai_chatgpt_url: None,
             now_ms: Some(1_800_000_000_000),
             env_only: true,
+            nexus: None,
         });
 
         let limits = driver.account_limits().await.unwrap();
@@ -1263,6 +1359,99 @@ mod tests {
         assert_eq!(exp_res.status, "unavailable");
         assert_eq!(exp_res.reason, Some("temporarily_unavailable"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn reads_fireworks_nexus_provider_bucket() {
+        let dir = crate::test_state_dir().join(format!("pi-nexus-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        let key = "fw_pi_nexus_test_key";
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&json!({
+                "fireworks": {"type": "api_key", "key": key}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let expected_auth = format!("Bearer {key}");
+        let app = Router::new()
+            .route(
+                "/verifyApiKey",
+                get(move |headers: HeaderMap| {
+                    let expected_auth = expected_auth.clone();
+                    async move {
+                        assert_eq!(
+                            headers.get("authorization").and_then(|v| v.to_str().ok()),
+                            Some(expected_auth.as_str())
+                        );
+                        let mut out = HeaderMap::new();
+                        out.insert("x-fireworks-account-id", "acct_pi".parse().unwrap());
+                        out.insert(
+                            "x-fireworks-developer-email",
+                            "pi@example.com".parse().unwrap(),
+                        );
+                        (StatusCode::OK, out)
+                    }
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_pi/users",
+                get(|| async {
+                    Json(json!({"users": [{"name": "accounts/acct_pi/users/user_pi"}]}))
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_pi/users/user_pi/nexusPlanUsage",
+                get(|| async {
+                    Json(json!({
+                        "rollingWindow": {"usedPercent": 30.0, "endTime": "2026-12-27T05:00:00Z"},
+                        "monthly": {"usedPercent": 45.0, "endTime": "2027-01-01T00:00:00Z"},
+                        "overageStatus": "OVERAGE_STATUS_DISABLED"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/accounts/acct_pi/nexusPlans",
+                get(|| async { Json(json!({"nexusPlans": [{"state": "ACTIVE", "tier": "PRO"}]})) }),
+            )
+            .route(
+                "/v1/accounts/acct_pi",
+                get(|| async { Json(json!({"suspendState": "UNSUSPENDED", "organization": ""})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let stop = CancellationToken::new();
+        let ov = TestOverrides {
+            auth_path: Some(auth_path),
+            now_ms: Some(1_800_000_000_000),
+            env_only: true,
+            nexus: Some(crate::agents::adapters::nexus_limits::TestOverrides {
+                base_url: Some(base),
+                home_dir: Some(dir.clone()),
+                isolate_env: true,
+                now_ms: Some(1_800_000_000_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (_, limits) = read_account_limits_uncached(&[], &stop, Some(&ov)).await;
+        assert_eq!(limits.status, "available");
+        assert_eq!(limits.limits.len(), 1);
+        let bucket = &limits.limits[0];
+        assert_eq!(bucket.id, "pi-fireworks");
+        assert_eq!(bucket.name.as_deref(), Some("Fireworks Nexus"));
+        assert_eq!(bucket.plan_type.as_deref(), Some("Nexus Pro"));
+        assert_eq!(bucket.windows[0].id, "five_hour");
+        assert_eq!(bucket.windows[0].remaining, Some(70.0));
+        assert_eq!(bucket.windows[1].id, "monthly");
+        assert_eq!(bucket.windows[1].remaining, Some(55.0));
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

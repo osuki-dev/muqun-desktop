@@ -1557,6 +1557,7 @@
   "Pause": "Приостановить",
   "Freeze": "Заморозить",
   "Skip": "Пропустить",
+  "Skip all": "Пропустить все",
   "Retry with": "Повторить с",
   "Optional note for the agents when they resume…": "Необязательная заметка для агентов при продолжении…",
   "Shepherd action failed": "Действие Shepherd не выполнено",
@@ -1779,5 +1780,12 @@
   "Interactive": "Interactive",
   "Rendering…": "Rendering…",
   "Loaded plugin": "Loaded plugin",
-  "Reloaded plugin": "Reloaded plugin"
+  "Reloaded plugin": "Reloaded plugin",
+  "Text contrast": "Text contrast",
+  "Keep text crisp over wallpapers at low window opacity.": "Keep text crisp over wallpapers at low window opacity.",
+  "Crisp": "Crisp",
+  "Halo": "Ореол",
+  "Outline": "Контур",
+  "Config sync": "Синхронизация настроек",
+  "MCP capability": "Возможность MCP"
 }

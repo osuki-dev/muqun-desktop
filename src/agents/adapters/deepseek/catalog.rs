@@ -36,6 +36,15 @@ pub fn skills(raw: &Value) -> Result<Vec<SkillInfo>, AgentError> {
                 description: row["description"].as_str().unwrap_or("").into(),
                 slash: true,
                 autoinvoke: row["modelInvocable"].as_bool().unwrap_or(false),
+                location: row
+                    .get("path")
+                    .or_else(|| row.get("location"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        crate::agents::skill_mentions::resolve_local_skill_file(name, None)
+                            .map(|p| p.to_string_lossy().into_owned())
+                    }),
             })
         })
         .collect()

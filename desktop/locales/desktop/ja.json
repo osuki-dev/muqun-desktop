@@ -1557,6 +1557,7 @@
   "Pause": "一時停止",
   "Freeze": "凍結",
   "Skip": "スキップ",
+  "Skip all": "すべてスキップ",
   "Retry with": "次で再試行",
   "Optional note for the agents when they resume…": "再開時にエージェントへ伝えるメモ（任意）…",
   "Shepherd action failed": "Shepherd の操作に失敗しました",
@@ -1779,5 +1780,12 @@
   "Interactive": "Interactive",
   "Rendering…": "Rendering…",
   "Loaded plugin": "Loaded plugin",
-  "Reloaded plugin": "Reloaded plugin"
+  "Reloaded plugin": "Reloaded plugin",
+  "Text contrast": "テキストの視認性",
+  "Keep text crisp over wallpapers at low window opacity.": "ウィンドウ透明度を下げた際も壁紙の上で文字をくっきり読みやすく保ちます。",
+  "Crisp": "くっきり",
+  "Halo": "ハロー",
+  "Outline": "輪郭",
+  "Config sync": "設定同期",
+  "MCP capability": "MCP 機能"
 }

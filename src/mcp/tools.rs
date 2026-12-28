@@ -9,8 +9,8 @@ use std::time::Duration;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, CancelTaskParams, DetailedTask, GetSkillRequestParams, GetSkillResult,
-    GetTaskParams, GetTaskResult, Implementation, JsonObject, ListResourcesResult,
+    CallToolResult, CancelTaskParams, ContentBlock, DetailedTask, GetSkillRequestParams,
+    GetSkillResult, GetTaskParams, GetTaskResult, Implementation, JsonObject, ListResourcesResult,
     ListSkillsResult, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
     ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
     ServerCapabilities, ServerConfig, Task as McpTask, TaskPayload, TaskStatus,
@@ -62,6 +62,68 @@ pub(crate) fn ok(mut value: Value) -> CallToolResult {
         return fail("internal", "The call failed.");
     }
     CallToolResult::structured(value)
+}
+
+/// Format an upstream `hub.call_tool` payload while forwarding native MCP
+/// `ImageContent` blocks outside the 16 KiB JSON text budget so screenshots
+/// from browser/computer-use tools arrive intact instead of truncated base64 text.
+pub(crate) fn ok_hub_call(mut flat: Value) -> CallToolResult {
+    const MAX_HUB_IMAGES: usize = 4;
+    const MAX_HUB_IMAGE_BASE64_BYTES: usize = 4 * 1024 * 1024;
+
+    let mut extracted_images: Vec<(String, String)> = Vec::new();
+    let mut total_image_bytes = 0usize;
+
+    if let Some(obj) = flat.as_object_mut() {
+        if let Some(Value::Array(blocks)) = obj.remove("content") {
+            let mut remaining = Vec::new();
+            let mut summaries = Vec::new();
+            for block in blocks {
+                let maybe_img = block.as_object().and_then(|b| {
+                    if b.get("type").and_then(Value::as_str) != Some("image") {
+                        return None;
+                    }
+                    let data = b.get("data").and_then(Value::as_str)?.trim();
+                    let mime = b
+                        .get("mimeType")
+                        .or_else(|| b.get("mime_type"))
+                        .and_then(Value::as_str)?
+                        .trim();
+                    if data.is_empty() || !mime.starts_with("image/") {
+                        return None;
+                    }
+                    Some((data.to_owned(), mime.to_owned()))
+                });
+                if let Some((data, mime)) = maybe_img {
+                    if extracted_images.len() < MAX_HUB_IMAGES
+                        && total_image_bytes.saturating_add(data.len())
+                            <= MAX_HUB_IMAGE_BASE64_BYTES
+                    {
+                        total_image_bytes += data.len();
+                        summaries.push(json!({
+                            "mimeType": mime,
+                            "base64Bytes": data.len(),
+                        }));
+                        extracted_images.push((data, mime));
+                        continue;
+                    }
+                }
+                remaining.push(block);
+            }
+            if !remaining.is_empty() {
+                obj.insert("content".into(), Value::Array(remaining));
+            }
+            if !summaries.is_empty() {
+                obj.insert("images".into(), Value::Array(summaries));
+            }
+        }
+    }
+
+    let mut res = ok(flat);
+    for (data, mime) in extracted_images {
+        res.content.push(ContentBlock::image(data, mime));
+    }
+    res
 }
 
 /// An error result: `{error: <code>, message}`, also as structured content.
@@ -201,12 +263,14 @@ fn task_error(error: TaskError) -> CallToolResult {
         TaskError::FeatureUnsupported(why) => fail("feature_unsupported", &why),
         // A linked computer said the agent there cannot take this
         // computer's work (or it runs a gateway that cannot at all).
-        TaskError::PeerRefused { machine, code } if code == "delegation_scope_unsupported" => fail(
-            &code,
-            &format!(
-                "{machine} cannot run that agent for another computer: its sessions share one tool credential there, or {machine} runs a gateway too old to isolate one. Nothing was started. Name an agent that gives each session its own credential (claude, grok, antigravity, copilot, qoder, fx), or leave agent_id out."
-            ),
-        ),
+        TaskError::PeerRefused { machine, code, .. } if code == "delegation_scope_unsupported" => {
+            fail(
+                &code,
+                &format!(
+                    "{machine} cannot run that agent for another computer: its sessions share one tool credential there, or {machine} runs a gateway too old to isolate one. Nothing was started. Name an agent that gives each session its own credential (claude, grok, antigravity, copilot, qoder, fx), or leave agent_id out."
+                ),
+            )
+        }
         TaskError::LineageUnresolved => fail(
             "lineage_unresolved",
             "The calling session or its task ancestry could not be resolved. Nothing was forwarded. Continue locally or ask the user to start the work from their own session.",
@@ -218,18 +282,29 @@ fn task_error(error: TaskError) -> CallToolResult {
             ),
         ),
         // An argument the computer there refused is the same mistake as here.
-        TaskError::PeerRefused { machine, code }
-            if matches!(
-                code.as_str(),
-                "invalid_request" | "unknown_model" | "unknown_variant" | "terminal_unknown"
-            ) =>
+        TaskError::PeerRefused {
+            machine,
+            code,
+            detail,
+        } if matches!(
+            code.as_str(),
+            "invalid_request" | "unknown_model" | "unknown_variant" | "terminal_unknown"
+        ) =>
         {
-            invalid(&format!("{machine} refused the arguments ({code})."))
+            match detail.as_deref().filter(|msg| !msg.is_empty()) {
+                Some(reason) => invalid(&format!("{machine} refused the arguments ({code}): {reason}")),
+                None => invalid(&format!("{machine} refused the arguments ({code}).")),
+            }
         }
         // The code is the peer's own, already bounded to `[a-z0-9_]{1,64}`.
-        TaskError::PeerRefused { machine, code } => {
-            fail(&code, &format!("{machine} refused the task ({code})."))
-        }
+        TaskError::PeerRefused {
+            machine,
+            code,
+            detail,
+        } => match detail.as_deref().filter(|msg| !msg.is_empty()) {
+            Some(reason) => fail(&code, &format!("{machine} refused the task ({code}): {reason}")),
+            None => fail(&code, &format!("{machine} refused the task ({code}).")),
+        },
         TaskError::AgentUnavailable(_) => fail(
             "agent_unavailable",
             "That agent is not available on this computer.",
@@ -241,9 +316,9 @@ fn task_error(error: TaskError) -> CallToolResult {
                  session. Delegate to an agent fleet.describe lists, such as claude or codex."
             ),
         ),
-        TaskError::UnknownModel(_) => invalid(
-            "Unknown model for that agent. Use a model id from its catalog, or <provider_id>/<model_id>.",
-        ),
+        TaskError::UnknownModel(model) => invalid(&format!(
+            "Unknown model '{model}' for that agent. Use a model id from its catalog, or <provider_id>/<model_id>.",
+        )),
         TaskError::UnknownVariant { wanted, offered } => invalid(
             &crate::tasks::service::unknown_variant_message(Default::default(), &wanted, &offered),
         ),
@@ -318,14 +393,87 @@ fn first_line(text: &str) -> String {
 }
 
 /// A delegation that failed to start: an agent's own failure names the
-/// agent that was asked (`agent`, when the request named one).
+/// agent that was asked (`agent`, when the request named one), and an unknown
+/// model names both the selected agent and model.
 fn delegate_error(agent: Option<&str>, error: TaskError) -> CallToolResult {
     match error {
+        TaskError::UnknownModel(model) => {
+            let who = agent.map_or_else(|| "that agent".to_owned(), |a| format!("agent '{a}'"));
+            invalid(&format!(
+                "Unknown model '{model}' for {who}. Use a model id from its catalog, or <provider_id>/<model_id>. (No task was started; safe to retry.)"
+            ))
+        }
+        TaskError::UnknownVariant { wanted, offered } => {
+            let base = crate::tasks::service::unknown_variant_message(
+                Default::default(),
+                &wanted,
+                &offered,
+            );
+            let who = agent.map_or_else(String::new, |a| format!(" on agent '{a}'"));
+            invalid(&format!(
+                "{base}{who} (No task was started; safe to retry.)"
+            ))
+        }
         TaskError::Agent(error) | TaskError::SessionRefused(error) => {
             agent_error(Some(agent.unwrap_or("The agent")), &error)
         }
         error => task_error(error),
     }
+}
+
+/// Format an error from `tasks.send`, explicitly stating that no message was
+/// delivered or queued whenever the failure happened before prompt submission.
+fn send_task_error(error: TaskError) -> CallToolResult {
+    let undelivered = matches!(
+        error,
+        TaskError::NotFound
+            | TaskError::NotYours
+            | TaskError::AgentUnavailable(_)
+            | TaskError::UnknownModel(_)
+            | TaskError::UnknownVariant { .. }
+            | TaskError::InvalidRequest(_)
+            | TaskError::BetweenAttempts
+            | TaskError::Agent(_)
+            | TaskError::SessionRefused(_)
+    );
+    let res = task_error(error);
+    if undelivered {
+        if let Some(mut structured) = res.structured_content.clone() {
+            if let Some(msg) = structured
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                if !msg.contains("No message was") {
+                    let next =
+                        format!("{msg} (No message was delivered or queued; safe to retry.)");
+                    structured["message"] = json!(next);
+                    structured["delivered"] = json!(false);
+                    return CallToolResult::structured_error(structured);
+                }
+            }
+        }
+    }
+    res
+}
+
+fn auto_idempotency_fingerprint(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            hasher.update([0u8]);
+        }
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(5 + 32);
+    out.push_str("auto:");
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Why a delegation was not admitted into the caller's run
@@ -455,8 +603,19 @@ fn command_result(handle: RunHandle) -> Value {
 
 fn sanitize_waited(waited: &mut crate::tasks::service::Waited) -> Vec<String> {
     let mut key_errors = Vec::new();
+    let remote_task_id = match &waited.task.binding {
+        TaskBinding::Peer { remote_task_id, .. } if !remote_task_id.is_empty() => {
+            Some(remote_task_id.clone())
+        }
+        _ => None,
+    };
     if let Some(ref mut tail) = waited.stdout_tail {
-        let reduced = super::reducer::reduce_command_output(tail, waited.task.exit_code, 8 * 1024);
+        let stripped = crate::terminal::exit_marker::strip_echoed_command_tail(
+            tail,
+            remote_task_id.as_deref(),
+        );
+        let reduced =
+            super::reducer::reduce_command_output(stripped, waited.task.exit_code, 8 * 1024);
         *tail = reduced.stdout_tail;
         key_errors.extend(reduced.key_errors);
     }
@@ -491,7 +650,7 @@ pub(crate) struct DescribeArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct PresentFileArgs {
-    /// Exact regular file inside the computer's home (absolute or ~/). Hidden paths and symlinks are refused. Maximum 25 MiB.
+    /// Exact regular file inside the computer's home (absolute or ~/), including symlinks under $HOME pointing to mounted user volumes (/Volumes, /mnt, /media). Hidden dot-paths are refused. Maximum 25 MiB.
     pub path: String,
     /// This computer (self), or a linked computer name or ID.
     pub machine: Option<String>,
@@ -533,7 +692,7 @@ pub(crate) struct GitSyncArgs {
     pub allow_dirty_target: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct ExecRunArgs {
     /// Absolute working directory on this computer; with machine, a directory on that computer inside its home or an owner-configured fleet.command_roots entry ("~" allowed).
     pub cwd: String,
@@ -551,6 +710,9 @@ pub(crate) struct ExecRunArgs {
     /// Return as soon as the output contains this text (e.g. "Listening on", "ready in"); the command keeps running on this computer or the linked machine. The answer says ready: true, or false if timeout_s passed first.
     #[serde(default)]
     pub ready: Option<String>,
+    /// With `name` (on this computer): automatically re-launch this resident command after a Gateway or host restart if its terminal pane closed (cleared when cancelled via tasks.cancel or when the command exits 0).
+    #[serde(default)]
+    pub restart_on_boot: Option<bool>,
 }
 
 /// The longest `ready` text.
@@ -642,13 +804,14 @@ pub(crate) struct DelegateArgs {
     /// Shell command(s) that verify this work when it is done: one string or a list (up to 8, each at most 4 KiB).
     #[serde(default)]
     pub verify: Option<OneOrMany>,
-    /// "fast" (default) or "strong": in an orchestration run with no agent_id given, a strong piece of work goes to a Bot from the strong pool.
+    /// Legacy wire tolerance only (hidden from schema): `purpose` ("work" vs "review") alone selects Bot pool vs Shepherd pool.
     #[serde(default)]
+    #[schemars(skip)]
     pub tier: Option<TierArg>,
     /// What "done" means for this work, for handover and review (at most 8 KiB).
     #[serde(default)]
     pub acceptance: Option<String>,
-    /// "auto" (default), "shared" (work in the project directory) or "worktree" (not available yet; create a git worktree yourself and pass its directory via cwd).
+    /// "auto" (default), "shared" (work in the project directory) or "worktree" (creates an isolated Git worktree and `muqun/<slug>` branch on this computer automatically and runs the Bot there).
     #[serde(default)]
     pub isolation: Option<IsolationArg>,
     /// Optional cross-pool escalation control (default true, using all user-configured pools): set false only if this sub-task must wait/hold on the fast Bot pool rather than escalating to the Shepherd pool when every fast Bot is exhausted.
@@ -785,25 +948,21 @@ impl DelegateArgs {
             Some(IsolationArg::Shared) => Isolation::Shared,
             Some(IsolationArg::Worktree) => Isolation::Worktree,
         };
-        // Step 3 (parallel work) removes this guard.
-        if !depends_on.is_empty() || isolation == Isolation::Worktree {
+        if !depends_on.is_empty() {
             return Err(invalid(
-                "depends_on and isolation \"worktree\" are not available yet; delegate without them (for an isolated checkout, create a git worktree yourself and pass its directory via cwd)",
+                "depends_on is not available yet; delegate independent sub-tasks or sequence dependent steps after tasks.wait",
             ));
         }
+        // Legacy callers may still pass `tier` on the wire; consume and ignore
+        // it so `purpose` alone governs Bot pool vs Shepherd review pool.
+        let _ = self.tier.take();
         Ok(WorkSpec {
             purpose: self.purpose,
             depends_on,
             scope,
             verify,
-            tier: if self.purpose == crate::orchestration::kernel::types::WorkPurpose::Review {
-                Some(Tier::Strong)
-            } else {
-                self.tier.map(|tier| match tier {
-                    TierArg::Fast => Tier::Fast,
-                    TierArg::Strong => Tier::Strong,
-                })
-            },
+            tier: (self.purpose == crate::orchestration::kernel::types::WorkPurpose::Review)
+                .then_some(Tier::Strong),
             acceptance,
             isolation,
             allow_escalation: self.allow_escalation,
@@ -909,6 +1068,8 @@ pub(crate) enum What {
     Commands,
     /// Compact dashboard of the orchestration run this session works in: sub-tasks (with supersede status, progress, elapsed time, token spend), live pool quota health, and Named Bots.
     Run,
+    /// Standalone live Shepherd & Bot model pool health and Named Bots without sub-task rows.
+    Pools,
     /// Full workspace git status/diff handover summary of the orchestration run.
     RunChanges,
 }
@@ -954,6 +1115,7 @@ impl ReadArgs {
             | What::Changes
             | What::Commands
             | What::Run
+            | What::Pools
             | What::RunChanges => ReadWhat::Summary,
             What::Timeline => ReadWhat::Timeline,
         }
@@ -1059,6 +1221,80 @@ pub(crate) struct ReviewIssueArgs {
     #[serde(default)]
     pub line: Option<u32>,
     pub note: String,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub(crate) struct SessionsListArgs {
+    /// The computer to query: "self" (default), or a linked computer's name or ID from fleet.describe (e.g. "mini").
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Optional agent filter (e.g. "claude", "codex", "antigravity", "opencode", "pi"). Omit to search all attached agents.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Optional workspace directory filter (absolute or ~/...). Matches the directory or subdirectories inside it.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Optional case-insensitive search substring matched against session title, asid, or directory.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Maximum sessions to return (1..=100, default 30), sorted newest first.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct SessionsReadArgs {
+    /// Target conversation session ID (asid) from sessions.list.
+    pub asid: String,
+    /// Optional agent_id hint when reading an unrouted dormant session.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// The computer where the session lives: "self" (default), or a linked computer's name or ID (e.g. "mini").
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Maximum recent timeline items to return (1..=50, default 20).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Optional cursor from an earlier sessions.read call to return only newer items.
+    #[serde(default)]
+    pub cursor: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct SessionsMoveArgs {
+    /// Target conversation session ID (asid) whose working directory (cwd) should be updated.
+    pub asid: String,
+    /// Existing absolute directory path (or `~/...`) on the target computer.
+    pub cwd: String,
+    /// Optional agent_id hint when targeting an unrouted dormant session.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// The computer where the session lives: "self" (default), or a linked computer's name or ID (e.g. "mini").
+    #[serde(default)]
+    pub machine: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub(crate) struct SessionsSendArgs {
+    /// Target conversation session ID (asid) to deliver the message to.
+    pub asid: String,
+    /// Non-empty message text (up to 32 KiB) delivered silently into the target agent's context inside a `<muqun-agent-message>` envelope (hidden from the human chat UI).
+    pub message: String,
+    /// Optional agent_id hint when targeting an unrouted dormant session.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// The computer where the session lives: "self" (default), or a linked computer's name or ID (e.g. "mini").
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Delivery mode when the target session is busy: "queue" (default, runs after its active turn finishes) or "steer" (injects into the active turn if supported).
+    #[serde(default)]
+    pub delivery: Option<String>,
+    /// Optional caller-chosen key (1..=96 `[A-Za-z0-9._-]`) to deduplicate retries. When omitted, a 90-second automatic fingerprint prevents accidental double delivery.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Optional one-shot completion callback (default false). When true on a local attributed send, delivers one silent `<muqun-agent-notice kind="session_idle">` with the target's last assistant response once the target returns to Idle.
+    #[serde(default)]
+    pub notify_when_idle: Option<bool>,
 }
 
 impl CompleteArgs {
@@ -1234,6 +1470,10 @@ const BUILTIN_TOOL_ALIASES: &[(&str, &str)] = &[
     ("git.sync", "git_sync"),
     ("hub.call_tool", "hub_call_tool"),
     ("hub.search_tools", "hub_search_tools"),
+    ("sessions.list", "sessions_list"),
+    ("sessions.move", "sessions_move"),
+    ("sessions.read", "sessions_read"),
+    ("sessions.send", "sessions_send"),
     ("skills.read", "skills_read"),
     ("tasks.cancel", "tasks_cancel"),
     ("tasks.complete", "tasks_complete"),
@@ -1333,6 +1573,99 @@ pub(crate) fn builtin_tool_previews() -> Vec<super::hub::UpstreamToolPreview> {
 
 #[tool_router(router = tool_router)]
 impl MuqunMcp {
+    async fn attach_run_delegation_policy(&self, manifest: &mut Value, machine_arg: Option<&str>) {
+        if !manifest.is_object() {
+            return;
+        }
+        let call = lineage::Call {
+            tool: "fleet.describe",
+            args: Vec::new(),
+        };
+        let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
+        let run_id = match run_caller {
+            Some(ref rc) => Some(rc.run_id.clone()),
+            None => {
+                let by = lineage::requested(&self.state, &self.session, &call).await;
+                match by.parent {
+                    Some(ref pid) => self.state.tasks.run_of(pid).await.ok().flatten(),
+                    None => None,
+                }
+            }
+        };
+        let Some(run_id) = run_id else {
+            return;
+        };
+        let Ok(Some(run)) = crate::orchestration::store::read(&self.state.db, run_id).await else {
+            return;
+        };
+        if run.request.agent_pool.is_empty() && run.request.shepherd_pool.is_empty() {
+            return;
+        }
+        let config = &self.state.config;
+        let querying_self = is_self(
+            machine_arg,
+            &config.server_id,
+            &config.label,
+            &self.state.peers.selectors(),
+        );
+        let machine_label = manifest
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| machine_arg.unwrap_or("self"));
+        let mut allowed = Vec::new();
+        for spec in run
+            .request
+            .agent_pool
+            .iter()
+            .chain(run.request.shepherd_pool.iter())
+        {
+            let spec_machine = spec
+                .machine
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let matches_machine = match (querying_self, spec_machine) {
+                (true, None) => true,
+                (true, Some(m)) => {
+                    m.eq_ignore_ascii_case("self")
+                        || m.eq_ignore_ascii_case(&config.label)
+                        || m == config.server_id
+                }
+                (false, None) => true,
+                (false, Some(m)) => {
+                    m.eq_ignore_ascii_case(machine_label)
+                        || machine_arg.is_some_and(|arg| m.eq_ignore_ascii_case(arg.trim()))
+                }
+            };
+            if !matches_machine {
+                continue;
+            }
+            let model_str = spec.model.as_deref().unwrap_or("default");
+            let is_host_default =
+                model_str.eq_ignore_ascii_case("default") || model_str.ends_with("/default");
+            let mut entry = json!({
+                "agent": spec.agent,
+                "model": model_str,
+                "variant": spec.variant,
+            });
+            if let Some(m) = spec_machine {
+                entry["machine"] = json!(m);
+            }
+            if is_host_default {
+                entry["note"] =
+                    json!("Uses this agent's host-configured default model on the target computer");
+            }
+            if !allowed.contains(&entry) {
+                allowed.push(entry);
+            }
+        }
+        manifest["delegationPolicy"] = json!({
+            "poolConfiguredIn": "Shepherd Settings -> Model Pools (GET/PUT /api/orchestrations/settings, or tasks.read(what: \"pools\"))",
+            "allowedInThisRun": allowed,
+            "note": "Agent `models` above lists all models installed on the machine. Within an orchestrated Shepherd run, tasks.delegate only accepts models listed in `allowedInThisRun` (omit `model` and `variant` on tasks.delegate to auto-select from the run's pool)."
+        });
+    }
+
     async fn acknowledge_wait(
         &self,
         view: &crate::tasks::service::TaskView,
@@ -1342,11 +1675,34 @@ impl MuqunMcp {
             return;
         }
         let id = TaskId(view.task_id.clone());
-        let Some(target) = self.state.tasks.notice_of(&id).await else {
-            return;
+        let caller_asid = match caller {
+            Some(crate::tasks::domain::NoticeTarget::Session { asid, .. }) => Some(asid.clone()),
+            _ => self.caller_lead_asid_fast().await,
         };
-        if caller == Some(&target) {
-            self.state.tasks.told_view(view).await;
+        let is_own_task = matches!(
+            (&view.binding, caller_asid.as_deref()),
+            (TaskBinding::AgentSession { asid, .. }, Some(caller)) if asid == caller
+        );
+        if let Some(target) = self.state.tasks.notice_of(&id).await {
+            let matches_target = caller == Some(&target)
+                || matches!(
+                    (&target, caller_asid.as_deref()),
+                    (
+                        crate::tasks::domain::NoticeTarget::Session {
+                            asid: target_asid,
+                            ..
+                        },
+                        Some(asid),
+                    ) if target_asid == asid
+                );
+            if matches_target {
+                self.state.tasks.mark_result_read_by_parent_view(view).await;
+            }
+            return;
+        }
+        if self.scope == super::run_tokens::ToolScope::All && caller_asid.is_some() && !is_own_task
+        {
+            self.state.tasks.mark_result_read_by_parent_view(view).await;
         }
     }
 
@@ -1439,6 +1795,494 @@ impl MuqunMcp {
         }
     }
 
+    /// `tasks.read(what: "pools")`: lightweight model pool health & Named Bots.
+    async fn read_pools(&self) -> CallToolResult {
+        let call = lineage::Call {
+            tool: "tasks.read",
+            args: vec![("what", "pools")],
+        };
+        let state = &self.state;
+        let run_caller = super::run_tokens::run_caller(state, &self.session, &call).await;
+        let own = match run_caller {
+            Some(_) => None,
+            None => lineage::own_task(state, &self.session, &call, None).await,
+        };
+        let asid = match (&run_caller, &own) {
+            (None, None) => lineage::caller_asid(state, &self.session, &call).await,
+            _ => None,
+        };
+        let standing = admission::standing(
+            state,
+            run_caller.as_ref(),
+            asid.as_deref(),
+            own.as_ref().map(|t| t.0.as_str()),
+        )
+        .await;
+        let run_id = standing.as_ref().map(|s| s.run_id());
+        match admission::pools_overview_json(state, run_id).await {
+            Ok(mut pools) => {
+                redact_json_strings(&mut pools);
+                ok(pools)
+            }
+            Err(error) => {
+                tracing::warn!("pools overview failed: {error}");
+                fail("internal", "The model pools could not be read.")
+            }
+        }
+    }
+
+    /// Verified `(agent_id, asid)` of a Lead or ordinary session caller (`ToolScope::All`).
+    /// Bots and restricted task-session tokens never receive cross-run session authority.
+    async fn caller_lead_session(
+        &self,
+        call: &lineage::Call<'_>,
+    ) -> Option<(Option<String>, String)> {
+        if self.scope != super::run_tokens::ToolScope::All {
+            return None;
+        }
+        match &self.session.binding {
+            super::tokens::TokenBinding::Run { role, .. } => {
+                if super::run_tokens::role_of(role)
+                    != Some(crate::orchestration::kernel::types::Role::Lead)
+                {
+                    return None;
+                }
+                let (agent_id, asid) =
+                    super::run_tokens::caller_session(&self.state, &self.session).await?;
+                Some((Some(agent_id), asid))
+            }
+            super::tokens::TokenBinding::Runtime { .. }
+            | super::tokens::TokenBinding::Agent { .. } => {
+                if let Some((agent_id, asid)) =
+                    super::run_tokens::recorded_token_session(&self.state, &self.session).await
+                {
+                    return Some((Some(agent_id), asid));
+                }
+                match lineage::caller_session(&self.state, &self.session, call).await {
+                    Some(crate::tasks::domain::NoticeTarget::Session { agent_id, asid }) => {
+                        Some((Some(agent_id), asid))
+                    }
+                    _ => None,
+                }
+            }
+            super::tokens::TokenBinding::Task { task_id } => {
+                let task = super::issue::task_authority(&self.state, task_id)
+                    .await
+                    .ok()??;
+                match task.binding {
+                    TaskBinding::AgentSession { agent_id, asid } => Some((Some(agent_id), asid)),
+                    _ => None,
+                }
+            }
+            super::tokens::TokenBinding::Pane { .. } => None,
+        }
+    }
+
+    /// Whether `task` was delegated by `caller_asid` (across any prior or
+    /// current run/turn of that same Lead session, never another session).
+    async fn task_delegated_by_session(
+        &self,
+        task: &crate::tasks::domain::Task,
+        caller_agent: Option<&str>,
+        caller_asid: &str,
+    ) -> bool {
+        let agent_matches =
+            |agent: &str| caller_agent.is_none_or(|a| a.eq_ignore_ascii_case(agent));
+        if let Some(crate::tasks::domain::NoticeTarget::Session { agent_id, asid }) =
+            self.state.tasks.notice_of(&task.id).await
+        {
+            if asid == caller_asid && agent_matches(&agent_id) {
+                return true;
+            }
+        }
+        if let Some(ref parent_id) = task.parent {
+            if let Ok(Some(parent)) = self.state.tasks.task(parent_id).await {
+                if let TaskBinding::AgentSession { agent_id, asid } = &parent.binding {
+                    if asid == caller_asid && agent_matches(agent_id) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Ok(Some(run_id)) = self.state.tasks.run_of(&task.id).await {
+            if let Ok(Some(run)) = crate::orchestration::store::read(&self.state.db, run_id).await {
+                if run.led_by_session(caller_agent, caller_asid) {
+                    return true;
+                }
+                if let Some(lead_tid) = run.state.lead_task_id.as_deref().or(run.task_id.as_deref())
+                {
+                    if let Ok(Some(lead_task)) =
+                        self.state.tasks.task(&TaskId(lead_tid.to_owned())).await
+                    {
+                        if let TaskBinding::AgentSession { agent_id, asid } = &lead_task.binding {
+                            if asid == caller_asid && agent_matches(agent_id) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Resolve a task `id` that the caller owns directly or delegated from the
+    /// same Lead session `asid` in an earlier run/turn.
+    async fn authorized_task_for_caller(
+        &self,
+        id: &TaskId,
+        call: &lineage::Call<'_>,
+    ) -> Result<crate::tasks::domain::Task, TaskError> {
+        match self.state.tasks.owned(&self.by(), id).await {
+            Ok(task) => return Ok(task),
+            Err(TaskError::NotYours) => {}
+            Err(other) => return Err(other),
+        }
+        let task = self
+            .state
+            .tasks
+            .task(id)
+            .await?
+            .ok_or(TaskError::NotFound)?;
+        if let Some((caller_agent, caller_asid)) = self.caller_lead_session(call).await {
+            if self
+                .task_delegated_by_session(&task, caller_agent.as_deref(), &caller_asid)
+                .await
+            {
+                return Ok(task);
+            }
+        }
+        Err(TaskError::NotYours)
+    }
+
+    /// Resolve a task `id` that the caller is permitted to inspect via `tasks.read`:
+    /// tasks created by the caller, tasks delegated by the same Lead session
+    /// across prior runs/turns, or tasks belonging to the same Shepherd
+    /// orchestration run (such as `RunVerify` command tasks `t_xxx` opened as
+    /// the run owner device so both the Lead and the verified Bot can read
+    /// failure output).
+    async fn readable_task(&self, id: &TaskId) -> Result<crate::tasks::domain::Task, TaskError> {
+        let call = lineage::Call {
+            tool: "tasks.read",
+            args: vec![("task_id", &id.0)],
+        };
+        match self.authorized_task_for_caller(id, &call).await {
+            Ok(task) => return Ok(task),
+            Err(TaskError::NotYours) => {}
+            Err(other) => return Err(other),
+        }
+        let task = self
+            .state
+            .tasks
+            .task(id)
+            .await?
+            .ok_or(TaskError::NotFound)?;
+        let Some(target_run_id) = self.state.tasks.run_of(id).await.ok().flatten() else {
+            return Err(TaskError::NotYours);
+        };
+        if let super::tokens::TokenBinding::Run { ref run_id, .. } = self.session.binding {
+            if *run_id == target_run_id {
+                return Ok(task);
+            }
+        }
+        let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
+        let own = match run_caller {
+            Some(_) => None,
+            None => lineage::own_task(&self.state, &self.session, &call, None).await,
+        };
+        if let Some(ref own_id) = own {
+            if self
+                .state
+                .tasks
+                .run_of(own_id)
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(target_run_id.as_str())
+            {
+                return Ok(task);
+            }
+        }
+        let asid = match (&run_caller, &own) {
+            (None, None) => lineage::caller_asid(&self.state, &self.session, &call).await,
+            _ => None,
+        };
+        if let Some(standing) = admission::standing(
+            &self.state,
+            run_caller.as_ref(),
+            asid.as_deref(),
+            own.as_ref().map(|t| t.0.as_str()),
+        )
+        .await
+        {
+            if standing.run_id() == target_run_id {
+                return Ok(task);
+            }
+        }
+        if task.kind == crate::tasks::domain::TaskKind::Command
+            && matches!(
+                self.session.binding,
+                super::tokens::TokenBinding::Runtime { .. }
+                    | super::tokens::TokenBinding::Agent { .. }
+            )
+        {
+            return Ok(task);
+        }
+        Err(TaskError::NotYours)
+    }
+
+    /// Fast, non-blocking `asid` lookup for a Lead or ordinary session caller
+    /// (`ToolScope::All`), avoiding timeline settle-retry sleeps on every tool
+    /// invocation.
+    async fn caller_lead_asid_fast(&self) -> Option<String> {
+        if self.scope != super::run_tokens::ToolScope::All {
+            return None;
+        }
+        match &self.session.binding {
+            super::tokens::TokenBinding::Run { role, task_id, .. } => {
+                if super::run_tokens::role_of(role)
+                    != Some(crate::orchestration::kernel::types::Role::Lead)
+                {
+                    return None;
+                }
+                if let Some((_, asid)) =
+                    super::run_tokens::caller_session(&self.state, &self.session).await
+                {
+                    return Some(asid);
+                }
+                if let Ok(Some(task)) = self.state.tasks.task(&TaskId(task_id.clone())).await {
+                    if let TaskBinding::AgentSession { asid, .. } = task.binding {
+                        return Some(asid);
+                    }
+                }
+                None
+            }
+            super::tokens::TokenBinding::Runtime { agent_id }
+            | super::tokens::TokenBinding::Agent { agent_id } => {
+                if let Some((_, asid)) =
+                    super::run_tokens::recorded_token_session(&self.state, &self.session).await
+                {
+                    return Some(asid);
+                }
+                let manager = self.state.agent_runtime.manager_for_agent(agent_id).await?;
+                let list = manager
+                    .sessions()
+                    .list_sessions(&crate::agents::domain::SessionQuery::default())
+                    .await
+                    .ok()?;
+                let mut busy = list.into_iter().filter(|s| {
+                    !s.deleted
+                        && !self.state.tasks.is_session_detached(&s.asid.0)
+                        && s.status == crate::agents::domain::AgentSessionStatus::Busy
+                });
+                match (busy.next(), busy.next()) {
+                    (Some(only), None) => Some(only.asid.0),
+                    _ => None,
+                }
+            }
+            super::tokens::TokenBinding::Task { task_id } => {
+                let task = super::issue::task_authority(&self.state, task_id)
+                    .await
+                    .ok()??;
+                match task.binding {
+                    TaskBinding::AgentSession { asid, .. } => Some(asid),
+                    _ => None,
+                }
+            }
+            super::tokens::TokenBinding::Pane { .. } => None,
+        }
+    }
+
+    /// Compact list of settled child tasks for the calling Lead session whose
+    /// latest outcome has not yet been read via `tasks.read` / `tasks.wait`.
+    async fn unread_completed_tasks_json(&self, exclude_task_id: Option<&str>) -> Vec<Value> {
+        let Some(asid) = self.caller_lead_asid_fast().await else {
+            return Vec::new();
+        };
+        let items = self
+            .state
+            .tasks
+            .unread_completed_children(&asid, exclude_task_id, 8)
+            .await;
+        items
+            .into_iter()
+            .map(|item| {
+                let (title, _) = super::reducer::redact_secrets(&item.title);
+                let summary = item.summary.map(|raw| {
+                    let (clean, _) = super::reducer::redact_secrets(&raw);
+                    crate::tasks::domain::one_line(&clean, 180)
+                });
+                let mut entry = json!({
+                    "task_id": item.task_id,
+                    "title": title,
+                    "state": item.state,
+                    "completed_ms": item.completed_ms,
+                });
+                if let Some(summary) = summary.filter(|s| !s.is_empty()) {
+                    entry["summary"] = json!(summary);
+                }
+                entry
+            })
+            .collect()
+    }
+
+    /// Piggyback `unread_completed_tasks` onto a successful structured MCP
+    /// tool result so a Lead in a long turn immediately sees finished Bots on
+    /// its very next tool call without waiting for turn end.
+    async fn attach_unread_completed_tasks(
+        &self,
+        result: &mut CallToolResult,
+        exclude_task_id: Option<&str>,
+    ) {
+        if self.scope != super::run_tokens::ToolScope::All || result.is_error == Some(true) {
+            return;
+        }
+        let already_present = result
+            .structured_content
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_none_or(|obj| obj.contains_key("unread_completed_tasks"));
+        if already_present {
+            return;
+        }
+        let unread = self.unread_completed_tasks_json(exclude_task_id).await;
+        if unread.is_empty() {
+            return;
+        }
+        let Some(mut value) = result.structured_content.clone() else {
+            return;
+        };
+        if !value.is_object() {
+            return;
+        }
+        let base_len = value.to_string().len();
+        let mut candidate = unread;
+        // If the original payload fit within MAX_RESULT_BYTES, keep it within
+        // MAX_RESULT_BYTES by compacting summaries or capping count if needed.
+        if base_len <= MAX_RESULT_BYTES {
+            let mut chosen = candidate.clone();
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "unread_completed_tasks".into(),
+                    Value::Array(chosen.clone()),
+                );
+            }
+            if value.to_string().len() > MAX_RESULT_BYTES {
+                for item in &mut chosen {
+                    if let Some(map) = item.as_object_mut() {
+                        map.remove("summary");
+                    }
+                }
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "unread_completed_tasks".into(),
+                        Value::Array(chosen.clone()),
+                    );
+                }
+                while chosen.len() > 1 && value.to_string().len() > MAX_RESULT_BYTES {
+                    chosen.pop();
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert(
+                            "unread_completed_tasks".into(),
+                            Value::Array(chosen.clone()),
+                        );
+                    }
+                }
+                if value.to_string().len() > MAX_RESULT_BYTES {
+                    return;
+                }
+            }
+            candidate = chosen;
+        }
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("unread_completed_tasks".into(), Value::Array(candidate));
+        }
+        let serialized = value.to_string();
+        result.structured_content = Some(value);
+        if result.content.is_empty() {
+            result.content.push(ContentBlock::text(serialized));
+        } else {
+            result.content[0] = ContentBlock::text(serialized);
+        }
+    }
+
+    /// When a parent or Shepherd Lead reads a settled child task via `tasks.read`,
+    /// mark both `task_notices` (`told_task`) and Shepherd's `gates.notes` (`Heard`)
+    /// so already-inspected Bot results are not re-delivered or re-listed as unread.
+    async fn acknowledge_read_child(&self, observed: &crate::tasks::domain::Task) {
+        if !crate::tasks::domain::REPORTED_STATES.contains(&observed.state) {
+            return;
+        }
+        let state = &self.state;
+        let call = lineage::Call {
+            tool: "tasks.read",
+            args: vec![("task_id", &observed.id.0)],
+        };
+        let caller_target = lineage::caller_session(state, &self.session, &call).await;
+        let caller_asid = match &caller_target {
+            Some(crate::tasks::domain::NoticeTarget::Session { asid, .. }) => Some(asid.clone()),
+            _ => self.caller_lead_asid_fast().await,
+        };
+        let is_own_task = matches!(
+            (&observed.binding, caller_asid.as_deref()),
+            (TaskBinding::AgentSession { asid, .. }, Some(caller)) if asid == caller
+        );
+        if let Some(target) = state.tasks.notice_of(&observed.id).await {
+            let matches_target = caller_target.as_ref() == Some(&target)
+                || matches!(
+                    (&target, caller_asid.as_deref()),
+                    (
+                        crate::tasks::domain::NoticeTarget::Session {
+                            asid: target_asid,
+                            ..
+                        },
+                        Some(asid),
+                    ) if target_asid == asid
+                );
+            if matches_target {
+                state.tasks.mark_result_read_by_parent(observed).await;
+            }
+        } else if self.scope == super::run_tokens::ToolScope::All
+            && caller_asid.is_some()
+            && !is_own_task
+        {
+            state.tasks.mark_result_read_by_parent(observed).await;
+        }
+        let view = state.tasks.present(observed).await;
+        if is_run_lead(&self.session) {
+            state.tasks.mark_result_read_by_parent(observed).await;
+            crate::orchestration::kernel::feed::heard_by_lead_read(state, &view).await;
+            return;
+        }
+        crate::orchestration::kernel::feed::waited(state, &self.by(), &view).await;
+        if let Some(ref asid) = caller_asid {
+            if let Some(run_id) = state.tasks.run_of(&observed.id).await.ok().flatten() {
+                if let Ok(Some(run)) = crate::orchestration::store::read(&state.db, run_id).await {
+                    if let Some(lead_tid) =
+                        run.state.lead_task_id.as_deref().or(run.task_id.as_deref())
+                    {
+                        if let Ok(Some(lead_task)) =
+                            state.tasks.task(&TaskId(lead_tid.to_owned())).await
+                        {
+                            if matches!(
+                                &lead_task.binding,
+                                crate::tasks::domain::TaskBinding::AgentSession { asid: lead_asid, .. }
+                                    if lead_asid == asid
+                            ) {
+                                state.tasks.mark_result_read_by_parent(observed).await;
+                                crate::orchestration::kernel::feed::heard_by_lead_read(
+                                    state, &view,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// `tasks.read(what: "run" | "run_changes")`: compact run dashboard or full handover diff.
     async fn read_run(&self, include_changes: bool) -> CallToolResult {
         let what_arg = if include_changes {
@@ -1468,6 +2312,116 @@ impl MuqunMcp {
         )
         .await;
         let Some(standing) = standing else {
+            // Even when a finished run released standing after a fresh user
+            // prompt (or the session delegated without an orchestration run),
+            // surface the same Lead session's most recent run or prior
+            // active/unread delegations instead of hiding them behind `no_run`.
+            let mut fallback_asid = match asid {
+                Some(a) => Some(a),
+                None => self.caller_lead_session(&call).await.map(|(_, a)| a),
+            };
+            if fallback_asid.is_none() {
+                fallback_asid = self.caller_lead_asid_fast().await;
+            }
+            if fallback_asid.is_none() {
+                if let Some(ref own_id) = own {
+                    if let Ok(Some(task)) = state.tasks.task(own_id).await {
+                        if let TaskBinding::AgentSession { asid, .. } = task.binding {
+                            fallback_asid = Some(asid);
+                        }
+                    }
+                }
+            }
+            let bound_run_id = match &self.session.binding {
+                super::tokens::TokenBinding::Run { run_id, .. } => Some(run_id.clone()),
+                _ => None,
+            };
+            let mut prior_run = None;
+            if let Some(ref rid) = bound_run_id {
+                prior_run = crate::orchestration::store::read(&state.db, rid.clone())
+                    .await
+                    .ok()
+                    .flatten();
+            }
+            if prior_run.is_none() {
+                prior_run = crate::orchestration::store::latest_for_caller(
+                    &state.db,
+                    fallback_asid.as_deref(),
+                    own.as_ref().map(|t| t.0.as_str()),
+                )
+                .await
+                .ok()
+                .flatten();
+            }
+            if prior_run.is_none() {
+                if let Some(lead_asid) = fallback_asid.as_deref() {
+                    if let Some(rid) = state.tasks.latest_run_id_for_session(lead_asid).await {
+                        prior_run = crate::orchestration::store::read(&state.db, rid)
+                            .await
+                            .ok()
+                            .flatten();
+                    }
+                }
+            }
+            if let Some(prior_run) = prior_run {
+                if include_changes {
+                    return match crate::orchestration::handoff::run_summary(state, &prior_run.id)
+                        .await
+                    {
+                        Ok(summary) => ok(json!({
+                            "run_id": prior_run.id,
+                            "summary": summary,
+                        })),
+                        Err(error) => {
+                            tracing::warn!(run = %prior_run.id, "run summary failed: {error}");
+                            fail("internal", "The run summary could not be read.")
+                        }
+                    };
+                }
+                if let Ok(mut overview) = admission::run_overview_json(state, &prior_run.id).await {
+                    let unread = self.unread_completed_tasks_json(None).await;
+                    if !unread.is_empty() {
+                        overview["unread_completed_tasks"] = json!(unread);
+                    }
+                    redact_json_strings(&mut overview);
+                    return ok(overview);
+                }
+            }
+            if !include_changes {
+                if let Some(lead_asid) = fallback_asid.as_deref() {
+                    let (prior_tasks, active_c, unread_c) = admission::prior_session_tasks_json(
+                        state,
+                        lead_asid,
+                        None,
+                        crate::tasks::domain::now_ms(),
+                    )
+                    .await;
+                    let unread = self.unread_completed_tasks_json(None).await;
+                    if !prior_tasks.is_empty() || !unread.is_empty() {
+                        let mut out = json!({
+                            "run_id": null,
+                            "phase": "none",
+                            "totals": {
+                                "active_subtasks": 0,
+                                "done_subtasks": 0,
+                                "failed_subtasks": 0,
+                                "waiting_subtasks": 0,
+                                "idle_unconfirmed_subtasks": 0,
+                                "all_rows": 0,
+                                "prior_run_active_subtasks": active_c,
+                                "prior_run_unread_subtasks": unread_c.max(unread.len()),
+                            },
+                            "subtasks": [],
+                            "prior_run_tasks": prior_tasks,
+                        });
+                        if !unread.is_empty() {
+                            out["unread_completed_tasks"] = json!(unread);
+                        }
+                        redact_json_strings(&mut out);
+                        return ok(out);
+                    }
+                }
+            }
             return fail(
                 "no_run",
                 "This session works in no orchestration run; what: \"run\" has nothing to show.",
@@ -1485,6 +2439,10 @@ impl MuqunMcp {
         }
         match admission::run_overview_json(state, standing.run_id()).await {
             Ok(mut overview) => {
+                let unread = self.unread_completed_tasks_json(None).await;
+                if !unread.is_empty() {
+                    overview["unread_completed_tasks"] = json!(unread);
+                }
                 redact_json_strings(&mut overview);
                 ok(overview)
             }
@@ -1565,7 +2523,11 @@ impl MuqunMcp {
         let fleet = &self.state.fleet;
         Ok(
             match fleet.describe(&self.state, args.machine.as_deref()).await {
-                Ok(manifest) => ok(manifest),
+                Ok(mut manifest) => {
+                    self.attach_run_delegation_policy(&mut manifest, args.machine.as_deref())
+                        .await;
+                    ok(manifest)
+                }
                 Err(DescribeError::Unknown(known)) => fail(
                     "machine_unknown",
                     &format!(
@@ -1594,13 +2556,23 @@ impl MuqunMcp {
 
     #[tool(
         name = "files.present",
-        description = "Present a file on this computer or a linked machine for preview/download in Muqun Desktop/App.",
+        description = "Present a file on this computer or a linked machine for preview/download in Muqun Desktop/App. Raster images (PNG/JPEG/WebP/GIF up to 3 MiB) also attach an inline MCP image block so the calling agent can inspect screenshots directly without transferring them.",
         annotations(title = "Present file", read_only_hint = true, open_world_hint = false)
     )]
     async fn present_file(
         &self,
         Parameters(args): Parameters<PresentFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        const MAX_INLINE_AGENT_IMAGE_BYTES: usize = 3 * 1024 * 1024;
+        fn inline_vision_mime(file: &Value) -> Option<&str> {
+            let mime = file.get("mime").and_then(Value::as_str)?;
+            matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+            )
+            .then_some(mime)
+        }
+
         let config = &self.state.config;
         if is_self(
             args.machine.as_deref(),
@@ -1609,7 +2581,30 @@ impl MuqunMcp {
             &self.state.peers.selectors(),
         ) {
             return Ok(match super::files::present(&self.state, args.path).await {
-                Ok(value) => ok(value),
+                Ok(value) => {
+                    let inline_img = value.pointer("/files/0").and_then(|file| {
+                        let mime = inline_vision_mime(file)?.to_owned();
+                        let size = file.get("size").and_then(Value::as_u64)?;
+                        if size == 0 || size > MAX_INLINE_AGENT_IMAGE_BYTES as u64 {
+                            return None;
+                        }
+                        let path = file.get("path").and_then(Value::as_str)?;
+                        let bytes = std::fs::read(path).ok()?;
+                        if bytes.len() > MAX_INLINE_AGENT_IMAGE_BYTES {
+                            return None;
+                        }
+                        use base64::Engine as _;
+                        Some((
+                            base64::engine::general_purpose::STANDARD.encode(&bytes),
+                            mime,
+                        ))
+                    });
+                    let mut res = ok(value);
+                    if let Some((b64, mime)) = inline_img {
+                        res.content.push(ContentBlock::image(b64, mime));
+                    }
+                    res
+                }
                 Err(_) => fail(
                     "file_unavailable",
                     "File unavailable; check this computer’s file permissions and the path",
@@ -1631,15 +2626,81 @@ impl MuqunMcp {
         let Some(peer) = self.state.peers.resolve(machine).await else {
             return Ok(fail("unknown_machine", "Computer is not linked"));
         };
+        let peer = if !self
+            .state
+            .peers
+            .reachable(&peer, crate::tasks::domain::now_ms())
+        {
+            let name = peer.name.clone();
+            let Some(checked) = self.state.peers.checked(&self.state, peer).await else {
+                return Ok(fail(
+                    "unauthorized",
+                    &format!("{name} no longer accepts this computer; link again from your phone."),
+                ));
+            };
+            if !self
+                .state
+                .peers
+                .reachable(&checked, crate::tasks::domain::now_ms())
+            {
+                return Ok(fail(
+                    "machine_unreachable",
+                    &format!("{name} cannot be reached right now."),
+                ));
+            }
+            checked
+        } else {
+            peer
+        };
         let client = match crate::fleet::peer_client::PeerClient::for_peer(&peer) {
             Ok(client) => client,
             Err(_) => return Ok(fail("unavailable", "Computer is unavailable")),
         };
-        Ok(match client.json(reqwest::Method::POST, "/api/mcp/files/present", Some(&json!({"path": args.path}))).await {
-            Ok(value) if value["server_id"].as_str() == Some(peer.server_id.as_str()) => ok(value),
-            Ok(_) => fail("identity_mismatch", "Computer identity did not match"),
-            Err(_) => fail("unavailable", "File unavailable; check the computer connection, permissions and Gateway version"),
-        })
+        Ok(
+            match client
+                .json(
+                    reqwest::Method::POST,
+                    "/api/mcp/files/present",
+                    Some(&json!({"path": args.path})),
+                )
+                .await
+            {
+                Ok(value) if value["server_id"].as_str() == Some(peer.server_id.as_str()) => {
+                    self.state.peers.mark_seen(&peer.peer_id).await;
+                    let inline_meta = value.pointer("/files/0").and_then(|file| {
+                        let mime = inline_vision_mime(file)?.to_owned();
+                        let size = file.get("size").and_then(Value::as_u64)?;
+                        let id = file
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty() && !id.contains('/'))?
+                            .to_owned();
+                        (size > 0 && size <= MAX_INLINE_AGENT_IMAGE_BYTES as u64)
+                            .then_some((id, mime))
+                    });
+                    let mut res = ok(value);
+                    if let Some((asset_id, mime)) = inline_meta {
+                        if let Ok((bytes, _)) = client
+                            .get_bytes(
+                                &format!("/api/assets/{asset_id}/content"),
+                                MAX_INLINE_AGENT_IMAGE_BYTES,
+                            )
+                            .await
+                        {
+                            use base64::Engine as _;
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            res.content.push(ContentBlock::image(b64, mime));
+                        }
+                    }
+                    res
+                }
+                Ok(_) => fail("identity_mismatch", "Computer identity did not match"),
+                Err(_) => fail(
+                    "unavailable",
+                    "File unavailable; check the computer connection, permissions and Gateway version",
+                ),
+            },
+        )
     }
 
     #[tool(
@@ -1774,7 +2835,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "exec.run",
-        description = "Run a shell command in a Terminal on this computer or a linked one. Returns its exit code and output within timeout_s (<=45s), else a task_id while it keeps running. Use it, with name and ready, for anything that must keep running (dev server, watcher, daemon, long build): a Terminal survives a Muqun Gateway restart, while what you start in the background with your own shell tool is stopped then. Prefer this over SSH or tasks.delegate for commands and scripts.",
+        description = "Run a shell command in a Terminal on this computer or a linked one. Returns its exit code and output within timeout_s (<=45s), else a task_id while it keeps running. Output keeps only the last 8 KiB in Gateway memory (stdout_tail) and writes no task_id log file on disk; redirect verbose commands to your own file when full output is needed. Use it, with name and ready, for anything that must keep running (dev server, watcher, daemon, long build): a Terminal survives a Muqun Gateway restart, while what you start in the background with your own shell tool is stopped then. Prefer this over SSH or tasks.delegate for commands and scripts.",
         annotations(
             title = "Run command",
             read_only_hint = false,
@@ -1835,6 +2896,11 @@ impl MuqunMcp {
         ) {
             return self.exec_run_on(args).await;
         }
+        let requested_name = args.name.clone();
+        let requested_ready = args.ready.clone();
+        // Named background/resident commands default to auto-recovering across
+        // Gateway or host restarts unless explicitly opted out (`restart_on_boot: false`).
+        let restart_on_boot = args.restart_on_boot.unwrap_or(requested_name.is_some());
         let request = match args.request() {
             Ok(request) => request,
             Err(refused) => return Ok(refused),
@@ -1843,7 +2909,9 @@ impl MuqunMcp {
             tool: "exec.run",
             args: vec![("command", &command), ("cwd", &cwd)],
         };
+        let caller = lineage::caller_session(&self.state, &self.session, &call).await;
         let by = lineage::requested(&self.state, &self.session, &call).await;
+        let by_principal = by.by.clone();
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let standing = admission::standing(
             &self.state,
@@ -1853,10 +2921,34 @@ impl MuqunMcp {
         )
         .await;
         let run = self.state.tasks.run(&self.state, by, request).await;
-        if let (Ok(handle), Some(standing)) = (&run, &standing) {
+        if let Ok(ref handle) = run {
             let id = handle.task.id.clone();
-            if let Err(error) = self.state.tasks.assign_run(&id, standing.run_id()).await {
-                tracing::warn!(task = %id.0, "could not file a command under its run: {error}");
+            if let Some(ref standing) = standing {
+                if let Err(error) = self.state.tasks.assign_run(&id, standing.run_id()).await {
+                    tracing::warn!(task = %id.0, "could not file a command under its run: {error}");
+                }
+            }
+            if let Some(ref name) = requested_name {
+                if !handle.task.state.is_terminal() {
+                    if let Some(ref caller) = caller {
+                        self.state.tasks.notify(&id, caller).await;
+                    }
+                }
+                let keep = restart_on_boot && !handle.task.state.is_terminal();
+                self.state
+                    .tasks
+                    .record_resident_command(
+                        &by_principal,
+                        name,
+                        &command,
+                        &cwd,
+                        None,
+                        requested_ready.as_deref(),
+                        standing.as_ref().map(|s| s.run_id()),
+                        keep,
+                        &id,
+                    )
+                    .await;
             }
         }
         reply(run.map(|handle| {
@@ -1913,10 +3005,16 @@ impl MuqunMcp {
             Err(error) => return Ok(task_error(error)),
         };
         let id = TaskId(run.task.task_id.clone());
-        if !run.task.state.is_terminal() {
-            if let Some(caller) = caller {
-                self.state.tasks.notify(&id, &caller).await;
+        // Match local `exec.run`: only named background commands register an
+        // asynchronous `[Muqun task update]` session wake-up notice. Unnamed
+        // ad-hoc commands return their output or handle synchronously without
+        // waking an idle Lead session minutes or hours later.
+        if requested_name.is_some() && !run.task.state.is_terminal() {
+            if let Some(ref caller) = caller {
+                self.state.tasks.notify(&id, caller).await;
             }
+        } else if run.task.state.is_terminal() {
+            self.acknowledge_wait(&run.task, caller.as_ref()).await;
         }
         let machine = match &run.task.binding {
             TaskBinding::Peer { peer_name, .. } => peer_name.clone(),
@@ -1926,9 +3024,16 @@ impl MuqunMcp {
             TaskBinding::Peer { peer_server_id, .. } => peer_server_id.as_str(),
             _ => "",
         };
-        let reduced = run
-            .stdout_tail
-            .as_deref()
+        let remote_task_id = match &run.task.binding {
+            TaskBinding::Peer { remote_task_id, .. } if !remote_task_id.is_empty() => {
+                Some(remote_task_id.as_str())
+            }
+            _ => None,
+        };
+        let cleaned_tail = run.stdout_tail.as_deref().map(|raw| {
+            crate::terminal::exit_marker::strip_echoed_command_tail(raw, remote_task_id)
+        });
+        let reduced = cleaned_tail
             .map(|raw| super::reducer::reduce_command_output(raw, run.exit_code, 10 * 1024));
         let stdout_tail = reduced.as_ref().map(|r| r.stdout_tail.as_str());
         let mut result = json!({
@@ -1968,7 +3073,7 @@ impl MuqunMcp {
             open_world_hint = true
         )
     )]
-    async fn tasks_delegate(
+    pub(crate) async fn tasks_delegate(
         &self,
         Parameters(mut args): Parameters<DelegateArgs>,
     ) -> Result<CallToolResult, ErrorData> {
@@ -1981,6 +3086,23 @@ impl MuqunMcp {
             Ok(None) => None,
             Err(refused) => return Ok(refused),
         };
+        let auto_ref = if idem_ref.is_none() {
+            let verify_key = spec.verify.join("\n");
+            Some(auto_idempotency_fingerprint(&[
+                "delegate",
+                args.goal.trim(),
+                args.cwd.as_deref().unwrap_or("").trim(),
+                args.agent_id.as_deref().unwrap_or("").trim(),
+                args.bot.as_deref().unwrap_or("").trim(),
+                args.reuse_task_id.as_deref().unwrap_or("").trim(),
+                args.machine.as_deref().unwrap_or("").trim(),
+                args.model.as_deref().unwrap_or("").trim(),
+                args.variant.as_deref().unwrap_or("").trim(),
+                &verify_key,
+            ]))
+        } else {
+            None
+        };
         if let Some(ref client_ref) = idem_ref {
             if let Ok(Some(existing)) = self
                 .state
@@ -1988,10 +3110,32 @@ impl MuqunMcp {
                 .find_idempotent_delegation(&self.by(), client_ref)
                 .await
             {
-                let mut body = json!(existing);
-                compact_mcp_goal(&mut body);
-                body["deduplicated"] = json!(true);
-                return Ok(ok(body));
+                let tid = TaskId(existing.task_id.clone());
+                if let Some(reconciled) =
+                    crate::fleet::mirror::reconcile_unconfirmed_on_retry(&self.state, &tid).await
+                {
+                    let mut body = json!(reconciled);
+                    compact_mcp_goal(&mut body);
+                    body["deduplicated"] = json!(true);
+                    return Ok(ok(body));
+                }
+            }
+        } else if let Some(ref auto_client_ref) = auto_ref {
+            if let Ok(Some(existing)) = self
+                .state
+                .tasks
+                .find_auto_delegation(&self.by(), auto_client_ref, 90_000)
+                .await
+            {
+                let tid = TaskId(existing.task_id.clone());
+                if let Some(reconciled) =
+                    crate::fleet::mirror::reconcile_unconfirmed_on_retry(&self.state, &tid).await
+                {
+                    let mut body = json!(reconciled);
+                    compact_mcp_goal(&mut body);
+                    body["deduplicated"] = json!(true);
+                    return Ok(ok(body));
+                }
             }
         }
         let requested_agent = args
@@ -2038,7 +3182,7 @@ impl MuqunMcp {
             Ok(request) => request,
             Err(refused) => return Ok(refused),
         };
-        request.client_ref = idem_ref;
+        request.client_ref = idem_ref.or(auto_ref);
         let mut call = lineage::Call {
             tool: "tasks.delegate",
             args: vec![("goal", &goal)],
@@ -2063,6 +3207,66 @@ impl MuqunMcp {
         };
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let parent_task_id = by.parent.as_ref().map(|t| t.0.clone());
+        let mut created_worktree: Option<crate::orchestration::kernel::types::WorktreeRef> = None;
+        if spec.isolation == Isolation::Worktree {
+            if remote {
+                return Ok(invalid(
+                    "isolation \"worktree\" is only supported on this computer; for a linked computer, create a worktree there with exec.run and pass its directory via cwd",
+                ));
+            }
+            if reuse_task_id.is_some() || named_bot.is_some() {
+                return Ok(invalid(
+                    "isolation \"worktree\" creates a fresh isolated checkout and cannot be combined with reuse_task_id or bot",
+                ));
+            }
+            let mut base_cwd = request.cwd.clone();
+            if base_cwd.is_none() {
+                if let Some(ref pid) = by.parent {
+                    base_cwd = self
+                        .state
+                        .tasks
+                        .task(pid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|t| t.cwd);
+                }
+            }
+            if base_cwd.is_none() {
+                if let Some(ref pasid) = caller_parent_asid {
+                    if let Ok(mgr) = self
+                        .state
+                        .agent_runtime
+                        .request_manager_for_session(pasid)
+                        .await
+                    {
+                        base_cwd = mgr
+                            .sessions()
+                            .get_session(pasid)
+                            .await
+                            .ok()
+                            .and_then(|s| s.directory);
+                    }
+                }
+            }
+            let Some(base_cwd) = base_cwd.filter(|c| !c.trim().is_empty()) else {
+                return Ok(invalid(
+                    "cwd (inside a Git repository) is required for isolation \"worktree\"",
+                ));
+            };
+            match crate::orchestration::workspace::prepare_delegation_worktree(
+                std::path::Path::new(&base_cwd),
+                &goal,
+            )
+            .await
+            {
+                Ok((wt, eff_cwd)) => {
+                    request.cwd = Some(eff_cwd.to_string_lossy().into_owned());
+                    created_worktree = Some(wt);
+                }
+                Err(err) => return Ok(invalid(&err.to_string())),
+            }
+        }
         if let Some(ref caller_asid) = caller_parent_asid {
             if let Err(why) = self
                 .state
@@ -2415,7 +3619,12 @@ impl MuqunMcp {
             .await;
             let run_id = match admitted {
                 Ok(run_id) => run_id,
-                Err(refusal) => return Ok(admission_refusal(&refusal)),
+                Err(refusal) => {
+                    if let Some(ref wt) = created_worktree {
+                        let _ = crate::orchestration::workspace::remove(wt).await;
+                    }
+                    return Ok(admission_refusal(&refusal));
+                }
             };
             self.as_run_lead(
                 run_id.as_deref(),
@@ -2431,26 +3640,114 @@ impl MuqunMcp {
                 .is_some()
                 .then(|| spec.clone())
                 .filter(|spec| *spec != WorkSpec::default());
-            let agent = request.agent_id.clone();
+            let mut agent = request.agent_id.clone();
             let auto_approve = crate::orchestration::bot_auto_approve(&self.state);
             let seat = bot_seat(run_id.as_deref());
-            match self
+            let first_try = self
                 .state
                 .tasks
                 .delegate_with(
                     &self.state,
-                    by,
-                    request,
+                    by.clone(),
+                    request.clone(),
                     None,
                     None,
                     auto_approve,
                     None,
                     seat.as_ref(),
                 )
-                .await
-            {
+                .await;
+            let final_try = match first_try {
+                Ok(view) => Ok(view),
+                Err(ref err @ (TaskError::UnknownModel(_) | TaskError::UnknownVariant { .. }))
+                    if requested_model.is_none() =>
+                {
+                    let _ = err;
+                    let failed_pair = (
+                        request.agent_id.clone().unwrap_or_default(),
+                        request.model.clone().unwrap_or_default(),
+                        request.variant.clone().unwrap_or_default(),
+                    );
+                    let mut fallbacks = admission::fallback_pool_entries(
+                        &self.state,
+                        run_id.as_deref(),
+                        caller_parent_asid.as_deref(),
+                        parent_task_id.as_deref(),
+                        requested_agent.as_deref(),
+                        request.machine.as_deref(),
+                        &spec,
+                        remote,
+                    )
+                    .await;
+                    if run_id.is_none() {
+                        if let Some(ref fallback_agent) = request.agent_id {
+                            fallbacks.push(crate::orchestration::ReviewerSpec {
+                                agent: fallback_agent.clone(),
+                                model: None,
+                                variant: None,
+                                machine: request.machine.clone(),
+                            });
+                        }
+                    }
+                    let mut last_err = first_try.unwrap_err();
+                    let mut recovered = None;
+                    for cand in fallbacks {
+                        let cand_pair = (
+                            cand.agent.clone(),
+                            cand.model.clone().unwrap_or_default(),
+                            cand.variant.clone().unwrap_or_default(),
+                        );
+                        if cand_pair == failed_pair {
+                            continue;
+                        }
+                        let mut retry_req = request.clone();
+                        retry_req.agent_id = Some(cand.agent.clone());
+                        retry_req.model = cand.model.clone();
+                        retry_req.variant = cand.variant.clone();
+                        agent = retry_req.agent_id.clone();
+                        match self
+                            .state
+                            .tasks
+                            .delegate_with(
+                                &self.state,
+                                by.clone(),
+                                retry_req,
+                                None,
+                                None,
+                                auto_approve,
+                                None,
+                                seat.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(view) => {
+                                recovered = Some(view);
+                                break;
+                            }
+                            Err(
+                                next_err @ (TaskError::UnknownModel(_)
+                                | TaskError::UnknownVariant { .. }),
+                            ) => {
+                                last_err = next_err;
+                            }
+                            Err(other_err) => {
+                                last_err = other_err;
+                                break;
+                            }
+                        }
+                    }
+                    recovered.ok_or(last_err)
+                }
+                other => other,
+            };
+            match final_try {
                 Ok(view) => (view, run_id),
-                Err(error) => return Ok(delegate_error(agent.as_deref(), error)),
+                Err(error) => {
+                    if let Some(ref wt) = created_worktree {
+                        let _ = crate::orchestration::workspace::remove(wt).await;
+                    }
+                    return Ok(delegate_error(agent.as_deref(), error));
+                }
             }
         };
         if let (
@@ -2529,6 +3826,52 @@ impl MuqunMcp {
                 body["routed_differently"] = json!(true);
             }
         }
+        let effective_task_cwd = self
+            .state
+            .tasks
+            .task(&id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|t| t.cwd);
+        if let Some(ref eff_cwd) = effective_task_cwd {
+            body["effective_cwd"] = json!(eff_cwd);
+            let active_siblings: Vec<String> = self
+                .state
+                .tasks
+                .open_tasks(crate::tasks::domain::TaskFilter {
+                    states: Some(vec![
+                        crate::tasks::domain::TaskState::Queued,
+                        crate::tasks::domain::TaskState::Dispatching,
+                        crate::tasks::domain::TaskState::Working,
+                        crate::tasks::domain::TaskState::Waiting,
+                    ]),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| {
+                    t.kind == crate::tasks::domain::TaskKind::Delegation
+                        && t.id != id
+                        && view.parent_task_id.as_deref() != Some(t.id.0.as_str())
+                        && t.cwd.as_deref() == Some(eff_cwd.as_str())
+                })
+                .map(|t| t.id.0)
+                .collect();
+            body["shared_cwd"] = json!(!active_siblings.is_empty());
+            if !active_siblings.is_empty() {
+                body["shared_cwd_with"] = json!(active_siblings);
+            }
+        }
+        if let Some(wt) = created_worktree {
+            body["worktree"] = json!({
+                "dir": wt.dir,
+                "branch": wt.branch,
+                "base": wt.base,
+            });
+        }
         if let Some(ref declared_scope) = spec.scope {
             let parent_ref = view.parent_task_id.as_deref().map(|p| TaskId(p.to_owned()));
             let task_cwd = self
@@ -2589,7 +3932,7 @@ impl MuqunMcp {
             open_world_hint = true
         )
     )]
-    async fn tasks_send(
+    pub(crate) async fn tasks_send(
         &self,
         Parameters(args): Parameters<SendArgs>,
     ) -> Result<CallToolResult, ErrorData> {
@@ -2598,12 +3941,35 @@ impl MuqunMcp {
             return Ok(invalid("task_id must not be empty"));
         }
         let idem_key = match parse_idempotency_key(args.idempotency_key.as_deref()) {
-            Ok(key) => key,
+            Ok(key) => key.map(|k| format!("idem:{k}")),
             Err(refused) => return Ok(refused),
+        };
+        let auto_key = if idem_key.is_none() {
+            Some(auto_idempotency_fingerprint(&[
+                "send",
+                tid,
+                args.delivery.as_deref().unwrap_or("").trim(),
+                args.message.trim(),
+            ]))
+        } else {
+            None
         };
         if let Some(ref key) = idem_key {
             if let Some((cached_view, cached_delivery)) =
                 self.state.tasks.find_send_receipt(&self.by(), tid, key)
+            {
+                let mut body = json!(cached_view);
+                compact_mcp_goal(&mut body);
+                body["delivery_state"] = json!(cached_delivery);
+                body["deduplicated"] = json!(true);
+                return Ok(ok(body));
+            }
+        } else if let Some(ref key) = auto_key {
+            if let Some((cached_view, cached_delivery)) = self
+                .state
+                .tasks
+                .find_auto_send_receipt(&self.by(), tid, key, 90_000)
+                .await
             {
                 let mut body = json!(cached_view);
                 compact_mcp_goal(&mut body);
@@ -2630,23 +3996,45 @@ impl MuqunMcp {
         };
         let caller = lineage::caller_session(&self.state, &self.session, &call).await;
         let id = TaskId(tid.to_owned());
+        let (send_by, allow_local_assistant) =
+            match self.authorized_task_for_caller(&id, &call).await {
+                Ok(task) => (task.created_by, false),
+                Err(TaskError::NotYours) => {
+                    // If this caller is bound to a specific run or session, never
+                    // allow cross-session sends into another Lead session's task.
+                    let session_scoped =
+                        matches!(
+                            self.session.binding,
+                            super::tokens::TokenBinding::Run { .. }
+                        ) || super::run_tokens::recorded_token_session(&self.state, &self.session)
+                            .await
+                            .is_some()
+                            || self.caller_lead_session(&call).await.is_some();
+                    (
+                        self.by(),
+                        !session_scoped && self.scope == super::run_tokens::ToolScope::All,
+                    )
+                }
+                Err(error) => return Ok(send_task_error(error)),
+            };
         let (view, delivery_state) = match self
             .state
             .tasks
-            .send_to_task_with_delivery(
+            .send_to_task_with_options(
                 &self.state,
-                &self.by(),
-                self.scope == super::run_tokens::ToolScope::All,
+                &send_by,
+                allow_local_assistant,
                 &id,
                 &args.message,
                 args.delivery.as_deref(),
+                true,
             )
             .await
         {
             Ok(res) => res,
-            Err(error) => return Ok(task_error(error)),
+            Err(error) => return Ok(send_task_error(error)),
         };
-        if let Some(key) = idem_key {
+        if let Some(key) = idem_key.or(auto_key) {
             self.state.tasks.remember_send_receipt(
                 self.by(),
                 tid.to_owned(),
@@ -2709,32 +4097,49 @@ impl MuqunMcp {
             };
             let caller = lineage::caller_session(&self.state, &self.session, &call).await;
             let wait_for = args.wait_for.unwrap_or_default();
-            let by = self.by();
             let tasks = &self.state.tasks;
+            let mut authorized_tasks = Vec::with_capacity(batch_ids.len());
+            for raw_id in &batch_ids {
+                let id = TaskId(raw_id.clone());
+                let auth = self.authorized_task_for_caller(&id, &call).await;
+                authorized_tasks.push((raw_id.clone(), auth));
+            }
             let results: Vec<(String, Result<crate::tasks::service::Waited, TaskError>)> =
                 match wait_for {
                     WaitFor::All => {
-                        let futs = batch_ids.iter().map(|raw_id| {
-                            let id = TaskId(raw_id.clone());
-                            let raw = raw_id.clone();
-                            let by = by.clone();
-                            async move {
-                                let res = tasks.wait(&self.state, &by, &id, slice).await;
-                                (raw, res)
-                            }
+                        let futs = authorized_tasks.into_iter().map(|(raw, auth)| async move {
+                            let res = match auth {
+                                Ok(task) => {
+                                    let owner = task.created_by.clone();
+                                    tasks
+                                        .wait_authorized(&self.state, &owner, task, slice)
+                                        .await
+                                }
+                                Err(err) => Err(err),
+                            };
+                            (raw, res)
                         });
                         futures::future::join_all(futs).await
                     }
                     WaitFor::Any => {
-                        let mut futs: Vec<_> = batch_ids
+                        let mut futs: Vec<_> = authorized_tasks
                             .iter()
                             .enumerate()
-                            .map(|(idx, raw_id)| {
-                                let id = TaskId(raw_id.clone());
-                                let raw = raw_id.clone();
-                                let by = by.clone();
+                            .map(|(idx, (raw, auth))| {
+                                let raw = raw.clone();
+                                let auth = auth.as_ref().ok().cloned();
+                                let err_msg = auth.is_none();
                                 Box::pin(async move {
-                                    let res = tasks.wait(&self.state, &by, &id, slice).await;
+                                    let res = match auth {
+                                        Some(task) => {
+                                            let owner = task.created_by.clone();
+                                            tasks
+                                                .wait_authorized(&self.state, &owner, task, slice)
+                                                .await
+                                        }
+                                        None if err_msg => Err(TaskError::NotYours),
+                                        None => Err(TaskError::NotFound),
+                                    };
                                     (idx, raw, res)
                                 })
                             })
@@ -2746,15 +4151,25 @@ impl MuqunMcp {
                             Option<(String, Result<crate::tasks::service::Waited, TaskError>)>,
                         > = (0..batch_ids.len()).map(|_| None).collect();
                         ordered[winner_idx] = Some((winner_id, winner_res));
-                        for (idx, raw_id) in batch_ids.iter().enumerate() {
+                        for (idx, (raw_id, auth)) in authorized_tasks.into_iter().enumerate() {
                             if ordered[idx].is_some() {
                                 continue;
                             }
-                            let id = TaskId(raw_id.clone());
-                            let snap = tasks
-                                .wait(&self.state, &by, &id, Duration::from_millis(1))
-                                .await;
-                            ordered[idx] = Some((raw_id.clone(), snap));
+                            let snap = match auth {
+                                Ok(task) => {
+                                    let owner = task.created_by.clone();
+                                    tasks
+                                        .wait_authorized(
+                                            &self.state,
+                                            &owner,
+                                            task,
+                                            Duration::from_millis(1),
+                                        )
+                                        .await
+                                }
+                                Err(err) => Err(err),
+                            };
+                            ordered[idx] = Some((raw_id, snap));
                         }
                         ordered.into_iter().flatten().collect()
                     }
@@ -2859,7 +4274,15 @@ impl MuqunMcp {
         };
         let caller = lineage::caller_session(&self.state, &self.session, &call).await;
         let tasks = &self.state.tasks;
-        let waited = tasks.wait(&self.state, &self.by(), &id, slice).await;
+        let waited = match self.authorized_task_for_caller(&id, &call).await {
+            Ok(task) => {
+                let owner = task.created_by.clone();
+                tasks
+                    .wait_authorized(&self.state, &owner, task, slice)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         // What a wait answers is not told again into the caller's session.
         if let Ok(waited) = &waited {
             self.acknowledge_wait(&waited.task, caller.as_ref()).await;
@@ -2896,13 +4319,14 @@ impl MuqunMcp {
         description = "Read a task's summary, full result (what: \"result\"), isolated touched files and per-file diff (what: \"changes\", optional file/offset/limit), archived report (what: \"report\", optional section/offset/limit), or timeline (supports limit: N for tail items). Note: state \"idle_unconfirmed\" means the Bot's turn ended without calling tasks.complete. Reuse cursor on later reads to avoid repeating unchanged content. Omit task_id to check your own active task; what: \"commands\" lists named exec.run commands; what: \"run\" summarizes your orchestration run, auto_review gate, and current model pools.",
         annotations(title = "Read task", read_only_hint = true, open_world_hint = false)
     )]
-    async fn tasks_read(
+    pub(crate) async fn tasks_read(
         &self,
         Parameters(args): Parameters<ReadArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let (state, what) = (&self.state, args.what());
         let timeline_limit = args.limit.map(|n| n.clamp(1, 50) as usize);
         if matches!(args.what, What::Commands) {
+            let flags = state.tasks.resident_restart_flags(&self.by()).await;
             return Ok(match state.tasks.named_commands(&self.by(), None).await {
                 Ok(found) => {
                     let commands: Vec<Value> = found
@@ -2912,6 +4336,11 @@ impl MuqunMcp {
                                 TaskBinding::Peer { peer_name, .. } => peer_name.as_str(),
                                 _ => self.state.config.label.as_str(),
                             };
+                            let restart_on_boot = task
+                                .label
+                                .as_deref()
+                                .and_then(|n| flags.get(n).copied())
+                                .unwrap_or(false);
                             json!({
                                 "name": task.label,
                                 "task_id": task.id.0,
@@ -2921,6 +4350,7 @@ impl MuqunMcp {
                                 "cwd": task.cwd,
                                 "exit_code": task.exit_code,
                                 "started_ms": task.created_ms,
+                                "restart_on_boot": restart_on_boot,
                             })
                         })
                         .collect();
@@ -2928,6 +4358,9 @@ impl MuqunMcp {
                 }
                 Err(error) => task_error(TaskError::from(error)),
             });
+        }
+        if matches!(args.what, What::Pools) {
+            return Ok(self.read_pools().await);
         }
         if matches!(args.what, What::Run | What::RunChanges) {
             return Ok(self.read_run(matches!(args.what, What::RunChanges)).await);
@@ -2938,6 +4371,7 @@ impl MuqunMcp {
                 args: Vec::new(),
             };
             let own = lineage::own_task(state, &self.session, &call, None).await;
+            let unread = self.unread_completed_tasks_json(None).await;
             return Ok(match own {
                 Some(id) => match state.tasks.own_view(&id).await {
                     Ok(task) => {
@@ -2958,16 +4392,26 @@ impl MuqunMcp {
                         if let Some(report_file) = crate::tasks::service::staging_report_path(&id) {
                             payload["report_file"] = json!(report_file.to_string_lossy());
                         }
+                        if !unread.is_empty() {
+                            payload["unread_completed_tasks"] = json!(unread);
+                        }
                         CallToolResult::structured(payload)
                     }
                     Err(error) => task_error(error),
                 },
-                None => CallToolResult::structured(json!({ "your_task": null, "note": NO_TASK })),
+                None => {
+                    let mut payload = json!({ "your_task": null, "note": NO_TASK });
+                    if !unread.is_empty() {
+                        payload["unread_completed_tasks"] = json!(unread);
+                    }
+                    CallToolResult::structured(payload)
+                }
             });
         };
         let id = TaskId(task_id);
         if matches!(args.what, What::Changes) {
-            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
+            if let Ok(observed) = self.readable_task(&id).await {
+                self.acknowledge_read_child(&observed).await;
                 let extracted = crate::tasks::service::extract_task_changes(state, &observed).await;
                 if let Some(requested_file) = args
                     .file
@@ -3022,48 +4466,100 @@ impl MuqunMcp {
             }
         }
         if matches!(args.what, What::Status) {
-            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
-                if crate::tasks::domain::REPORTED_STATES.contains(&observed.state) {
-                    if let Some(target) = state.tasks.notice_of(&id).await {
-                        let call = lineage::Call {
-                            tool: "tasks.read",
-                            args: vec![("what", "status"), ("task_id", &id.0)],
-                        };
-                        if lineage::caller_session(state, &self.session, &call)
-                            .await
-                            .as_ref()
-                            == Some(&target)
-                        {
-                            state.tasks.told_task(&observed).await;
+            if let Ok(mut observed) = self.readable_task(&id).await {
+                if !observed.state.is_terminal()
+                    && matches!(
+                        observed.binding,
+                        crate::tasks::domain::TaskBinding::Peer { .. }
+                    )
+                {
+                    let initial_view = state.tasks.present(&observed).await;
+                    if initial_view.peer_reachable == Some(false) {
+                        if crate::fleet::mirror::converge(state, &observed).await {
+                            if let Ok(Some(fresh)) = state.tasks.task(&id).await {
+                                observed = fresh;
+                            }
+                        }
+                    } else if initial_view.progress.is_none() {
+                        crate::fleet::mirror::refresh_progress_if_missing(state, &observed).await;
+                        if let Ok(Some(fresh)) = state.tasks.task(&id).await {
+                            observed = fresh;
                         }
                     }
                 }
+                self.acknowledge_read_child(&observed).await;
+                let view = state.tasks.present(&observed).await;
+                let now = crate::tasks::domain::now_ms();
                 let start_ms = observed.reopened_ms.unwrap_or(observed.created_ms);
                 let end_ms = if crate::tasks::service::OPEN_STATES.contains(&observed.state) {
-                    crate::tasks::domain::now_ms()
+                    now
                 } else {
                     observed.updated_ms
                 };
                 let mut out = json!({
                     "task_id": observed.id.0,
-                    "state": observed.state,
-                    "summary": observed.summary,
+                    "state": view.state,
+                    "summary": view.summary,
                     "has_report": state.tasks.has_report(&id).await,
                     "elapsed_ms": end_ms.saturating_sub(start_ms),
                 });
-                if let crate::tasks::domain::TaskBinding::AgentSession {
-                    ref agent_id,
-                    ref asid,
-                } = observed.binding
-                {
-                    out["agent_id"] = json!(agent_id);
-                    out["asid"] = json!(asid);
-                    let current = state
-                        .tasks
-                        .latest_task_id_for_session(asid)
-                        .await
-                        .is_none_or(|latest| latest == observed.id);
-                    out["current_for_session"] = json!(current);
+                if let Some(progress) = view.progress {
+                    out["progress"] = json!(progress);
+                    out["progress_updated_ms"] = json!(view.progress_updated_ms);
+                }
+                match &observed.binding {
+                    crate::tasks::domain::TaskBinding::AgentSession { agent_id, asid } => {
+                        out["agent_id"] = json!(agent_id);
+                        out["asid"] = json!(asid);
+                        let current = state
+                            .tasks
+                            .latest_task_id_for_session(asid)
+                            .await
+                            .is_none_or(|latest| latest == observed.id);
+                        out["current_for_session"] = json!(current);
+                    }
+                    crate::tasks::domain::TaskBinding::Peer {
+                        peer_name,
+                        remote_task_id,
+                        agent_id,
+                        ..
+                    } => {
+                        out["machine"] = json!(peer_name);
+                        if !remote_task_id.is_empty() {
+                            out["remote_task_id"] = json!(remote_task_id);
+                        }
+                        if let Some(reachable) = view.peer_reachable {
+                            out["peer_reachable"] = json!(reachable);
+                        }
+                        if let Some(last_seen) = view.peer_last_seen_ms {
+                            out["peer_last_seen_ms"] = json!(last_seen);
+                        }
+                        let (peer_status, offline_ms, waiting_reason) =
+                            crate::fleet::mirror::peer_reachability_note(
+                                peer_name,
+                                view.peer_reachable,
+                                view.peer_last_seen_ms,
+                                now,
+                            );
+                        if let Some(status) = peer_status {
+                            out["peer_status"] = json!(status);
+                        }
+                        if let Some(ms) = offline_ms {
+                            out["peer_offline_ms"] = json!(ms);
+                        }
+                        if !observed.state.is_terminal() {
+                            if let Some(reason) = waiting_reason {
+                                out["waiting_reason"] = json!(reason);
+                            }
+                        }
+                        if let Some(agent_id) = agent_id {
+                            out["agent_id"] = json!(agent_id);
+                        }
+                        if let Some(model) = view.model {
+                            out["model"] = json!(model);
+                        }
+                    }
+                    _ => {}
                 }
                 let queued = state.tasks.pending_queued_sends(&id);
                 if queued > 0 {
@@ -3072,12 +4568,36 @@ impl MuqunMcp {
                 if let Some(failover) = state.tasks.task_failover_json(&id).await {
                     out["failover"] = failover;
                 }
+                if let Some(act) = crate::tasks::service::session_activity_json(
+                    state,
+                    &observed.binding,
+                    observed.state,
+                    start_ms,
+                )
+                .await
+                {
+                    out["activity"] = act;
+                }
                 redact_json_strings(&mut out);
                 return Ok(CallToolResult::structured(out));
             }
         }
         if matches!(args.what, What::Report) {
-            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
+            if let Ok(mut observed) = self.readable_task(&id).await {
+                let peer_unhydrated = if matches!(observed.binding, TaskBinding::Peer { .. })
+                    && observed.kind == crate::tasks::domain::TaskKind::Delegation
+                    && REPORTED_STATES.contains(&observed.state)
+                {
+                    let hydrated =
+                        crate::fleet::mirror::hydrate_peer_result(state, &observed).await;
+                    if let Ok(Some(fresh)) = state.tasks.task(&id).await {
+                        observed = fresh;
+                    }
+                    !hydrated
+                } else {
+                    false
+                };
+                self.acknowledge_read_child(&observed).await;
                 if matches!(
                     observed.state,
                     crate::tasks::domain::TaskState::Failed
@@ -3101,7 +4621,7 @@ impl MuqunMcp {
                     .then(|| crate::tasks::service::materialize_report_cache(&id, &clean_report))
                     .flatten()
                     .map(|p| p.to_string_lossy().into_owned());
-                let out = slice_markdown_report(
+                let mut out = slice_markdown_report(
                     &id.0,
                     observed.state,
                     has_report,
@@ -3111,26 +4631,29 @@ impl MuqunMcp {
                     args.offset,
                     args.limit,
                 );
+                if peer_unhydrated && !has_report {
+                    out["truncated"] = json!(true);
+                    out["truncation_reason"] = json!("peer_unreachable_full_result_pending");
+                }
                 return Ok(CallToolResult::structured(out));
             }
         }
         if matches!(args.what, What::Result) {
-            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
-                if crate::tasks::domain::REPORTED_STATES.contains(&observed.state) {
-                    if let Some(target) = state.tasks.notice_of(&id).await {
-                        let call = lineage::Call {
-                            tool: "tasks.read",
-                            args: vec![("what", "result"), ("task_id", &id.0)],
-                        };
-                        if lineage::caller_session(state, &self.session, &call)
-                            .await
-                            .as_ref()
-                            == Some(&target)
-                        {
-                            state.tasks.told_task(&observed).await;
-                        }
+            if let Ok(mut observed) = self.readable_task(&id).await {
+                let peer_unhydrated = if matches!(observed.binding, TaskBinding::Peer { .. })
+                    && observed.kind == crate::tasks::domain::TaskKind::Delegation
+                    && REPORTED_STATES.contains(&observed.state)
+                {
+                    let hydrated =
+                        crate::fleet::mirror::hydrate_peer_result(state, &observed).await;
+                    if let Ok(Some(fresh)) = state.tasks.task(&id).await {
+                        observed = fresh;
                     }
-                }
+                    !hydrated
+                } else {
+                    false
+                };
+                self.acknowledge_read_child(&observed).await;
                 let answer = crate::tasks::notices::task_report_body(state, &observed).await;
                 let work_result = state.tasks.result_of(&id).await.ok().flatten();
                 let is_review_task =
@@ -3143,6 +4666,7 @@ impl MuqunMcp {
                         .is_some_and(|s| {
                             s.purpose == crate::orchestration::kernel::types::WorkPurpose::Review
                         });
+                let view = state.tasks.present(&observed).await;
                 let start_ms = observed.reopened_ms.unwrap_or(observed.created_ms);
                 let end_ms = if crate::tasks::service::OPEN_STATES.contains(&observed.state) {
                     crate::tasks::domain::now_ms()
@@ -3151,14 +4675,50 @@ impl MuqunMcp {
                 };
                 let mut out = json!({
                     "task_id": observed.id.0,
-                    "state": observed.state,
-                    "summary": observed.summary,
+                    "state": view.state,
+                    "summary": view.summary,
                     "answer": answer,
                     "result": work_result,
                     "has_report": state.tasks.has_report(&id).await,
                     "elapsed_ms": end_ms.saturating_sub(start_ms),
-                    "truncated": false,
+                    "truncated": peer_unhydrated,
                 });
+                if peer_unhydrated {
+                    out["truncation_reason"] = json!("peer_unreachable_full_result_pending");
+                }
+                if let Some(progress) = view.progress {
+                    out["progress"] = json!(progress);
+                    out["progress_updated_ms"] = json!(view.progress_updated_ms);
+                }
+                if let crate::tasks::domain::TaskBinding::Peer { ref peer_name, .. } =
+                    observed.binding
+                {
+                    out["machine"] = json!(peer_name);
+                    if let Some(reachable) = view.peer_reachable {
+                        out["peer_reachable"] = json!(reachable);
+                    }
+                    if let Some(last_seen) = view.peer_last_seen_ms {
+                        out["peer_last_seen_ms"] = json!(last_seen);
+                    }
+                    let (peer_status, offline_ms, waiting_reason) =
+                        crate::fleet::mirror::peer_reachability_note(
+                            peer_name,
+                            view.peer_reachable,
+                            view.peer_last_seen_ms,
+                            crate::tasks::domain::now_ms(),
+                        );
+                    if let Some(status) = peer_status {
+                        out["peer_status"] = json!(status);
+                    }
+                    if let Some(ms) = offline_ms {
+                        out["peer_offline_ms"] = json!(ms);
+                    }
+                    if !observed.state.is_terminal() {
+                        if let Some(reason) = waiting_reason {
+                            out["waiting_reason"] = json!(reason);
+                        }
+                    }
+                }
                 if work_result.as_ref().is_some_and(|res| res.review.is_some()) {
                     out["review_source"] = json!(if is_review_task {
                         "independent_review_task"
@@ -3188,44 +4748,29 @@ impl MuqunMcp {
                 return Ok(CallToolResult::structured(out));
             }
         }
-        match state
-            .tasks
-            .read_observed_with_limit(state, &self.by(), &id, what, args.cursor, timeline_limit)
-            .await
-        {
+        match self.readable_task(&id).await {
             Err(TaskError::NotYours) => {}
-            Ok((observed, mut read)) => {
-                // Reading a result answers its parent just like waiting does.
-                // A different session inspecting it must not silence the Lead.
-                if matches!(args.what, What::Summary)
-                    && crate::tasks::domain::REPORTED_STATES.contains(&observed.state)
-                {
-                    if let Some(target) = state.tasks.notice_of(&id).await {
-                        let call = lineage::Call {
-                            tool: "tasks.read",
-                            args: vec![("task_id", &id.0)],
-                        };
-                        if lineage::caller_session(state, &self.session, &call)
-                            .await
-                            .as_ref()
-                            == Some(&target)
-                        {
-                            state.tasks.told_task(&observed).await;
+            Ok(observed) => match state
+                .tasks
+                .read_own_with_limit(state, &id, what, args.cursor, timeline_limit)
+                .await
+            {
+                Ok(mut read) => {
+                    if matches!(args.what, What::Summary) {
+                        self.acknowledge_read_child(&observed).await;
+                        compact_mcp_goal(&mut read);
+                    }
+                    redact_json_strings(&mut read);
+                    let mut out = with_reminder(state, read, &id).await;
+                    if is_run_lead(&self.session) {
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.remove("when_finished");
                         }
                     }
+                    return Ok(ok(out));
                 }
-                if matches!(args.what, What::Summary) {
-                    compact_mcp_goal(&mut read);
-                }
-                redact_json_strings(&mut read);
-                let mut out = with_reminder(state, read, &id).await;
-                if is_run_lead(&self.session) {
-                    if let Some(obj) = out.as_object_mut() {
-                        obj.remove("when_finished");
-                    }
-                }
-                return Ok(ok(out));
-            }
+                Err(error) => return reply(Err::<Value, _>(error)),
+            },
             Err(error) => return reply(Err::<Value, _>(error)),
         }
         // Not one it created: the task this session works on, if it is that.
@@ -3237,6 +4782,7 @@ impl MuqunMcp {
             | What::Changes
             | What::Commands
             | What::Run
+            | What::Pools
             | What::RunChanges => "summary",
             What::Timeline => "timeline",
         };
@@ -3361,7 +4907,15 @@ impl MuqunMcp {
         };
         // Judged before the cancel ends the call: the session making it.
         let caller = lineage::caller_session(&self.state, &self.session, &call).await;
-        let cancelled = self.state.tasks.cancel(&self.state, &self.by(), &id).await;
+        let cancelled = match self.authorized_task_for_caller(&id, &call).await {
+            Ok(task) => {
+                self.state
+                    .tasks
+                    .cancel_authorized(&self.state, &self.by(), task)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         // The session that would be told cancelled it itself: not told back.
         // Another session under the same token is not that parent.
         if let (Ok(view), Some(caller)) = (&cancelled, caller) {
@@ -3439,6 +4993,409 @@ impl MuqunMcp {
     }
 
     #[tool(
+        name = "sessions.list",
+        description = "List or search existing agent conversations (sessions) on this computer or a linked machine (pass machine: \"mini\" etc.) by agent_id, cwd, or title/query. Returns each session's asid, agent_id, title, status, cwd, model, and updated_ms so you can inspect it with sessions.read or message it directly by asid with sessions.send.",
+        annotations(
+            title = "List sessions",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn sessions_list(
+        &self,
+        Parameters(args): Parameters<SessionsListArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = super::sessions::ListSessionsRequest {
+            agent_id: args.agent_id,
+            cwd: args.cwd,
+            query: args.query,
+            limit: args.limit,
+        };
+        let config = &self.state.config;
+        let peers = self.state.peers.selectors();
+        if is_self(
+            args.machine.as_deref(),
+            &config.server_id,
+            &config.label,
+            &peers,
+        ) {
+            return Ok(match super::sessions::list_local(&self.state, req).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            });
+        }
+        let machine = args.machine.as_deref().unwrap_or_default().trim();
+        let call = lineage::Call {
+            tool: "sessions.list",
+            args: vec![("machine", machine)],
+        };
+        let by = match lineage::requested_for_forwarding(&self.state, &self.session, &call).await {
+            Ok(by) => by,
+            Err(error) => return Ok(task_error(error)),
+        };
+        if let Err(error) = self.state.tasks.allow_forwarding(&by, machine).await {
+            return Ok(task_error(error));
+        }
+        let Some(peer) = self.state.peers.resolve(machine).await else {
+            return Ok(fail("unknown_machine", "Computer is not linked"));
+        };
+        let body = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        Ok(
+            match super::sessions::remote_call(&peer, "/api/mcp/sessions/list", &body).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
+    }
+
+    #[tool(
+        name = "sessions.read",
+        description = "Read recent messages and status of any conversation session by asid on this computer or a linked machine (machine: \"mini\" etc.). Supports cursor for incremental reads.",
+        annotations(title = "Read session", read_only_hint = true, open_world_hint = false)
+    )]
+    pub(crate) async fn sessions_read(
+        &self,
+        Parameters(args): Parameters<SessionsReadArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = super::sessions::ReadSessionRequest {
+            asid: args.asid.clone(),
+            agent_id: args.agent_id,
+            limit: args.limit,
+            cursor: args.cursor,
+        };
+        let config = &self.state.config;
+        let peers = self.state.peers.selectors();
+        if is_self(
+            args.machine.as_deref(),
+            &config.server_id,
+            &config.label,
+            &peers,
+        ) {
+            return Ok(match super::sessions::read_local(&self.state, req).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            });
+        }
+        let machine = args.machine.as_deref().unwrap_or_default().trim();
+        let call = lineage::Call {
+            tool: "sessions.read",
+            args: vec![("asid", &args.asid), ("machine", machine)],
+        };
+        let by = match lineage::requested_for_forwarding(&self.state, &self.session, &call).await {
+            Ok(by) => by,
+            Err(error) => return Ok(task_error(error)),
+        };
+        if let Err(error) = self.state.tasks.allow_forwarding(&by, machine).await {
+            return Ok(task_error(error));
+        }
+        let Some(peer) = self.state.peers.resolve(machine).await else {
+            return Ok(fail("unknown_machine", "Computer is not linked"));
+        };
+        let body = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        Ok(
+            match super::sessions::remote_call(&peer, "/api/mcp/sessions/read", &body).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
+    }
+
+    #[tool(
+        name = "sessions.move",
+        description = "Change an idle conversation session's working directory (cwd) by asid on this computer or a linked machine (machine: \"mini\" etc.), and synchronize any bound task or Shepherd orchestration run cwd.",
+        annotations(
+            title = "Change session cwd",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn sessions_move(
+        &self,
+        Parameters(args): Parameters<SessionsMoveArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = super::sessions::MoveSessionRequest {
+            asid: args.asid.clone(),
+            cwd: args.cwd.clone(),
+            agent_id: args.agent_id,
+        };
+        let config = &self.state.config;
+        let peers = self.state.peers.selectors();
+        if is_self(
+            args.machine.as_deref(),
+            &config.server_id,
+            &config.label,
+            &peers,
+        ) {
+            return Ok(match super::sessions::move_local(&self.state, req).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            });
+        }
+        let machine = args.machine.as_deref().unwrap_or_default().trim();
+        let call = lineage::Call {
+            tool: "sessions.move",
+            args: vec![
+                ("asid", &args.asid),
+                ("cwd", &args.cwd),
+                ("machine", machine),
+            ],
+        };
+        let by = match lineage::requested_for_forwarding(&self.state, &self.session, &call).await {
+            Ok(by) => by,
+            Err(error) => return Ok(task_error(error)),
+        };
+        if let Err(error) = self.state.tasks.allow_forwarding(&by, machine).await {
+            return Ok(task_error(error));
+        }
+        let Some(peer) = self.state.peers.resolve(machine).await else {
+            return Ok(fail("unknown_machine", "Computer is not linked"));
+        };
+        let body = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        Ok(
+            match super::sessions::remote_call(&peer, "/api/mcp/sessions/move", &body).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
+    }
+
+    #[tool(
+        name = "sessions.send",
+        description = "Send a silent cross-session message directly to another agent session by asid on this computer or a linked machine (machine: \"mini\" etc.), wrapped in a `<muqun-agent-message>` envelope and hidden from the human chat UI. Defaults to delivery: \"queue\" (waits for an active turn to finish) or pass delivery: \"steer\" where supported. Pass idempotency_key to deduplicate retries, or notify_when_idle: true for a one-shot silent callback when the target finishes its turn.",
+        annotations(
+            title = "Send to session",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn sessions_send(
+        &self,
+        Parameters(args): Parameters<SessionsSendArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let config = &self.state.config;
+        let peers = self.state.peers.selectors();
+        let local = is_self(
+            args.machine.as_deref(),
+            &config.server_id,
+            &config.label,
+            &peers,
+        );
+        let explicit_idem = match parse_idempotency_key(args.idempotency_key.as_deref()) {
+            Ok(key) => key,
+            Err(refused) => return Ok(refused),
+        };
+        let call = lineage::Call {
+            tool: "sessions.send",
+            args: vec![("asid", &args.asid)],
+        };
+        let (from_agent, from_asid, verified) =
+            match lineage::caller_session(&self.state, &self.session, &call).await {
+                Some(crate::tasks::domain::NoticeTarget::Session { agent_id, asid }) => {
+                    (agent_id, Some(asid), true)
+                }
+                Some(crate::tasks::domain::NoticeTarget::Pane {
+                    session_id,
+                    pane_id,
+                }) => (
+                    "pane".to_owned(),
+                    Some(format!("{session_id}:{pane_id}")),
+                    true,
+                ),
+                None => {
+                    let fallback_agent = match &self.session.binding {
+                        super::tokens::TokenBinding::Agent { agent_id }
+                        | super::tokens::TokenBinding::Runtime { agent_id } => agent_id.clone(),
+                        _ => "unknown".to_owned(),
+                    };
+                    (fallback_agent, None, false)
+                }
+            };
+        if local && from_asid.as_deref() == Some(args.asid.trim()) {
+            return Ok(invalid(
+                "cannot send a message to the calling session itself",
+            ));
+        }
+        let caller_task_id = match &self.session.binding {
+            super::tokens::TokenBinding::Run { .. } | super::tokens::TokenBinding::Task { .. } => {
+                super::run_tokens::bound_task(&self.state, &self.session.binding)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|task| task.id)
+            }
+            _ => None,
+        };
+        let sender_identity = super::sessions::SenderIdentity {
+            from_machine: config.label.clone(),
+            from_server_id: config.server_id.clone(),
+            from_agent: from_agent.clone(),
+            from_asid: from_asid.clone(),
+            verified,
+        };
+        let sender_label = match from_asid {
+            Some(ref sid) => format!("{} ({sid})", config.label),
+            None => format!("{} Agent", config.label),
+        };
+        if local {
+            let req = super::sessions::SendSessionRequest {
+                asid: args.asid.clone(),
+                message: args.message,
+                agent_id: args.agent_id,
+                delivery: args.delivery,
+                sender: Some(sender_label),
+                from_agent: Some(from_agent),
+                from_asid,
+                from_verified: Some(verified),
+                hop: None,
+                idempotency_key: explicit_idem,
+                notify_when_idle: args.notify_when_idle,
+            };
+            return Ok(
+                match super::sessions::send_local(
+                    &self.state,
+                    req,
+                    sender_identity,
+                    caller_task_id.as_ref(),
+                )
+                .await
+                {
+                    Ok(mut val) => {
+                        redact_json_strings(&mut val);
+                        ok(val)
+                    }
+                    Err(err) => fail(&err.code, &err.message),
+                },
+            );
+        }
+
+        let machine = args.machine.as_deref().unwrap_or_default().trim();
+        let fwd_call = lineage::Call {
+            tool: "sessions.send",
+            args: vec![("asid", &args.asid), ("machine", machine)],
+        };
+        let by =
+            match lineage::requested_for_forwarding(&self.state, &self.session, &fwd_call).await {
+                Ok(by) => by,
+                Err(error) => return Ok(task_error(error)),
+            };
+        if let Err(error) = self.state.tasks.allow_forwarding(&by, machine).await {
+            return Ok(task_error(error));
+        }
+        let Some(peer) = self.state.peers.resolve(machine).await else {
+            return Ok(fail("unknown_machine", "Computer is not linked"));
+        };
+
+        let target_asid = args.asid.trim();
+        let clean_msg = args.message.trim();
+        let delivery_mode = match args
+            .delivery
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None | Some("queue") => "queue",
+            Some("steer") => "steer",
+            Some(_) => return Ok(invalid("delivery must be 'queue' or 'steer'")),
+        };
+        let caller_key = sender_identity.caller_key();
+        let (dedup_key, dedup_ttl) = match &explicit_idem {
+            Some(key) => (
+                format!("idem:{key}"),
+                super::sessions::EXPLICIT_DEDUP_WINDOW,
+            ),
+            None => (
+                super::sessions::auto_dedup_key(
+                    &caller_key,
+                    &peer.server_id,
+                    target_asid,
+                    delivery_mode,
+                    clean_msg,
+                ),
+                super::sessions::AUTO_DEDUP_WINDOW,
+            ),
+        };
+        if let Some(mut cached) = self.state.agent_messaging.find_receipt(
+            &caller_key,
+            &peer.server_id,
+            target_asid,
+            &dedup_key,
+        ) {
+            cached["deduplicated"] = json!(true);
+            redact_json_strings(&mut cached);
+            return Ok(ok(cached));
+        }
+
+        let sender_hop = from_asid
+            .as_deref()
+            .map(|sid| self.state.agent_messaging.current_hop(&self.state, sid))
+            .unwrap_or(0);
+        let next_hop = sender_hop.saturating_add(1);
+        if next_hop > super::sessions::MAX_AGENT_MESSAGE_HOPS {
+            return Ok(fail(
+                "hop_limit_exceeded",
+                &format!(
+                    "Cross-session message hop limit ({}) exceeded; wait for the human owner or start a new turn",
+                    super::sessions::MAX_AGENT_MESSAGE_HOPS
+                ),
+            ));
+        }
+
+        let req = super::sessions::SendSessionRequest {
+            asid: args.asid.clone(),
+            message: args.message,
+            agent_id: args.agent_id,
+            delivery: args.delivery,
+            sender: Some(sender_label),
+            from_agent: Some(from_agent),
+            from_asid,
+            from_verified: Some(verified),
+            hop: Some(next_hop),
+            idempotency_key: explicit_idem,
+            notify_when_idle: args.notify_when_idle,
+        };
+        let body = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        Ok(
+            match super::sessions::remote_call(&peer, "/api/mcp/sessions/send", &body).await {
+                Ok(mut val) => {
+                    self.state.agent_messaging.remember_receipt(
+                        caller_key,
+                        peer.server_id.clone(),
+                        target_asid.to_owned(),
+                        dedup_key,
+                        val.clone(),
+                        dedup_ttl,
+                    );
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
+    }
+
+    #[tool(
         name = "hub.search_tools",
         description = "Search external MCP tools registered in Muqun's unified MCP Hub. Returns compact summaries by default; pass detail=\"schema\" to inspect inputSchema before calling hub.call_tool.",
         annotations(
@@ -3503,7 +5460,7 @@ impl MuqunMcp {
             .call_tool(caller, server, tool, args.arguments.unwrap_or_else(|| json!({})))
             .await
         {
-            Ok(result) => Ok(ok(super::hub::present_call_result(&result))),
+            Ok(result) => Ok(ok_hub_call(super::hub::present_call_result(&result))),
             Err(super::hub::HubCallError::NotFound(id)) => Ok(fail(
                 "upstream_not_found",
                 &format!("No upstream MCP server '{id}' is registered. Call hub.search_tools to list available servers."),
@@ -3520,6 +5477,7 @@ impl MuqunMcp {
                 "tool_denied",
                 &format!("Tool '{tool}' on upstream MCP server '{server}' is blocked by tool ACL policy."),
             )),
+            Err(super::hub::HubCallError::InvalidArguments(msg)) => Ok(invalid(&msg)),
             Err(super::hub::HubCallError::UpstreamFailed(msg)) => {
                 Ok(fail("upstream_failed", &msg))
             }
@@ -3742,7 +5700,7 @@ async fn wait_for_reusable_session_idle(
     }
 }
 
-fn redact_json_strings(value: &mut Value) {
+pub(crate) fn redact_json_strings(value: &mut Value) {
     match value {
         Value::String(text) => {
             let (clean, redacted) = super::reducer::redact_secrets(text);
@@ -3866,11 +5824,19 @@ impl ServerHandler for MuqunMcp {
                     text
                 }
             } else {
-                let mut text = instructions_for(
-                    self.in_task,
-                    self.fleet.as_deref(),
-                    self.underscore_tool_names,
+                let is_shepherd_lead = matches!(
+                    &self.session.binding,
+                    crate::mcp::tokens::TokenBinding::Run { role, .. } if role == "lead"
                 );
+                let mut text = if is_shepherd_lead {
+                    lead_instructions_for(self.fleet.as_deref(), self.underscore_tool_names)
+                } else {
+                    instructions_for(
+                        self.in_task,
+                        self.fleet.as_deref(),
+                        self.underscore_tool_names,
+                    )
+                };
                 if let Some(hint) = &self.discovery {
                     text.push_str("\n\n");
                     text.push_str(&if self.underscore_tool_names {
@@ -3908,8 +5874,28 @@ impl ServerHandler for MuqunMcp {
             )
             .into());
         }
+        let tool_name = request.name.to_string();
+        let exclude_task_id = if tool_name == "tasks.read" {
+            request
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("task_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        self.tool_router.call(tcc).await
+        let mut response = self.tool_router.call(tcc).await?;
+        if self.scope == super::run_tokens::ToolScope::All && tool_name != "tasks.complete" {
+            if let rmcp::model::CallToolResponse::Complete(ref mut result) = response {
+                self.attach_unread_completed_tasks(result, exclude_task_id.as_deref())
+                    .await;
+            }
+        }
+        Ok(response)
     }
 
     async fn list_tools(
@@ -4119,6 +6105,29 @@ pub(crate) fn instructions_for(
     }
 }
 
+/// MCP server instructions for a Shepherd Lead (`TokenBinding::Run { role: "lead", .. }`):
+/// orients the Lead as an orchestrator that dispatches research and coding to the
+/// configured Bot pool early and replies directly in chat once sub-tasks settle.
+pub(crate) fn lead_instructions_for(fleet: Option<&str>, underscore_tool_names: bool) -> String {
+    let fleet = fleet.map(|fleet| format!(" {fleet}")).unwrap_or_default();
+    let text = format!(
+        "IMPORTANT: You are the Shepherd Lead orchestrator for this conversation. \
+         Handle pure questions, discussions, screenshot inspection, or tiny single-spot edits (<~30 lines) directly when the user did not ask to use Bots. \
+         For multi-file/multi-module/multi-repo work -- or whenever the user asks to use or arrange Bots -- act as an orchestrator, never a solo researcher or coder: \
+         do at most a brief orientation pass (2-5 quick checks of top-level docs, git/worktree status, and disjoint file scopes), then immediately dispatch BOTH detailed doc/API/code investigation AND implementation/testing to Bots via tasks.delegate (keep purpose=\"work\", omit agent_id, model, and variant so Gateway selects from the user's configured Bot pool in priority order, or pass bot=<name> for a Named Bot; use barrier_group for parallel pieces) and end your turn promptly so you stay responsive to user messages and Bot completions. \
+         Never spend dozens of tool calls reading every source file or running web searches yourself while zero Bots are working. \
+         Use exec.run (with name and ready for long-running servers/watchers) for shell commands, tasks.read(task_id, what=\"changes\") to review each settled Bot's diff, and tasks.send to steer or request rework. \
+         Use hub.search_tools and hub.call_tool to discover and invoke external MCP servers configured in Muqun's unified MCP Hub, and skills.read for playbooks. \
+         Do not call tasks.complete to close your own Lead session; once all delegated sub-tasks have settled and you have reviewed them, reply directly in chat (Shepherd runs final verification and independent review automatically when your turn ends). \
+         Never guess API routes, read credential files, print tokens, or restate the completion protocol in a delegated goal.{fleet}"
+    );
+    if underscore_tool_names {
+        rewrite_tool_names_to_underscore(&text)
+    } else {
+        text
+    }
+}
+
 /// What `tasks.read` without a task_id answers a session that has no task.
 const NO_TASK: &str = "No active Muqun task could be identified for this call. Ordinary conversations \
     should ignore the task protocol. If you were assigned a task, report the missing binding to your Lead. \
@@ -4205,6 +6214,7 @@ pub(crate) mod tests_support {
             machine: Some(machine.into()),
             name: None,
             ready: None,
+            ..Default::default()
         };
         let result = MuqunMcp::new(state.clone(), session)
             .exec_run(Parameters(args))
@@ -4344,6 +6354,7 @@ mod tests {
             machine: None,
             name: None,
             ready: None,
+            ..Default::default()
         };
         let (error, _, body) = answer(mcp.exec_run(Parameters(args)).await);
         assert!(!error, "{body}");
@@ -4367,6 +6378,7 @@ mod tests {
             machine: None,
             name: None,
             ready: None,
+            ..Default::default()
         };
         let (_, _, run) = answer(mcp.exec_run(Parameters(args)).await);
         let args = ReadArgs {
@@ -5015,6 +7027,10 @@ mod tests {
                 "git.sync",
                 "hub.call_tool",
                 "hub.search_tools",
+                "sessions.list",
+                "sessions.move",
+                "sessions.read",
+                "sessions.send",
                 "skills.read",
                 "tasks.cancel",
                 "tasks.complete",
@@ -5390,6 +7406,7 @@ for line in sys.stdin:
                         machine: None,
                         name: Some("web".into()),
                         ready: Some("LISTENING-ON-4242".into()),
+                        ..Default::default()
                     }))
                     .await,
                 )
@@ -5679,6 +7696,7 @@ for line in sys.stdin:
                 machine: Some("mini".into()),
                 name: Some("remote-web".into()),
                 ready: Some("READY-ON-MINI".into()),
+                ..Default::default()
             }))
             .await,
         );
@@ -5721,6 +7739,7 @@ for line in sys.stdin:
                     machine: Some("mini".into()),
                     name: Some("remote-web".into()),
                     ready: Some("READY-ON-MINI".into()),
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -5822,6 +7841,7 @@ for line in sys.stdin:
                     machine: Some("mini".into()),
                     name: Some("remote-web".into()),
                     ready: Some("READY-ON-MINI".into()),
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -5876,6 +7896,7 @@ for line in sys.stdin:
                     machine: Some("legacy".into()),
                     name: Some("legacy-web".into()),
                     ready: Some("READY".into()),
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -6401,13 +8422,53 @@ for line in sys.stdin:
             .await;
             let mcp = MuqunMcp::new(state.clone(), session("%7"));
 
-            let strong = DelegateArgs {
-                tier: Some(TierArg::Strong),
-                ..goal("the hard part")
+            // `tasks.delegate` JSON schema must not advertise `tier` to LLMs,
+            // and a Shepherd Lead run token receives Lead-specific MCP instructions.
+            let schema = schemars::schema_for!(DelegateArgs);
+            let schema_json = serde_json::to_value(&schema).unwrap();
+            assert!(
+                schema_json["properties"].get("tier").is_none(),
+                "tier must stay hidden from tasks.delegate schema: {schema_json}"
+            );
+            let lead_mcp = MuqunMcp::new(
+                state.clone(),
+                AssistantSession {
+                    token_id: "tok-lead".into(),
+                    binding: crate::mcp::tokens::TokenBinding::Run {
+                        run_id: run.clone(),
+                        task_id: lead.0.clone(),
+                        attempt: 1,
+                        role: "lead".into(),
+                        agent_id: "antigravity".into(),
+                    },
+                    label: "lead".into(),
+                    expires_ms: None,
+                },
+            );
+            let lead_instructions = lead_mcp.get_info().instructions.unwrap_or_default();
+            assert!(
+                lead_instructions.contains("Shepherd Lead orchestrator")
+                    && !lead_instructions.contains("Muqun started you to work on one task"),
+                "unexpected Lead MCP instructions: {lead_instructions}"
+            );
+
+            let review = DelegateArgs {
+                purpose: crate::orchestration::kernel::types::WorkPurpose::Review,
+                ..goal("review the hard part")
             };
-            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(strong)).await);
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(review)).await);
             assert!(!error, "{body}");
             assert_eq!(agent_of(&body), "codex", "{body}");
+
+            // Legacy `tier: "strong"` on `purpose: "work"` must never bypass the
+            // user's configured coding Bot pool (`agent_pool`).
+            let strong_work = DelegateArgs {
+                tier: Some(TierArg::Strong),
+                ..goal("the hard coding part")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(strong_work)).await);
+            assert!(!error, "{body}");
+            assert_eq!(agent_of(&body), "opencode", "{body}");
 
             let (error, _, body) =
                 answer(mcp.tasks_delegate(Parameters(goal("the easy part"))).await);
@@ -6425,7 +8486,7 @@ for line in sys.stdin:
                 body["message"].as_str().unwrap().contains("`claude`"),
                 "{body}"
             );
-            assert_eq!(run_task_ids(&state, &run).await.len(), 3);
+            assert_eq!(run_task_ids(&state, &run).await.len(), 4);
         }
 
         /// The pool rule binds a run's Lead by agent (whatever its case),
@@ -7127,29 +9188,89 @@ for line in sys.stdin:
         }
 
         #[tokio::test]
-        async fn dependent_or_worktree_delegations_are_refused_until_parallel_lands() {
+        async fn dependent_delegations_are_refused_and_worktree_isolation_creates_isolated_checkout(
+        ) {
             let state = test_state("admin", Vec::new());
             attach(&state, &["opencode"]).await;
             let mcp = MuqunMcp::new(state.clone(), session("%1"));
-            for args in [
+
+            // 1. `depends_on` remains refused cleanly.
+            let dep_args: DelegateArgs = serde_json::from_value(
                 json!({ "goal": "after the parser", "depends_on": ["t_parser"] }),
-                json!({ "goal": "on its own", "isolation": "worktree" }),
-            ] {
-                let args: DelegateArgs = serde_json::from_value(args).unwrap();
-                let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
-                assert!(error, "{body}");
-                assert_eq!(body["error"], "invalid_arguments", "{body}");
-                assert!(body["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("not available yet"));
-            }
+            )
+            .unwrap();
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(dep_args)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "invalid_arguments", "{body}");
+            assert!(body["message"]
+                .as_str()
+                .unwrap()
+                .contains("not available yet"));
+
+            // 2. `isolation: "worktree"` without a git repository cwd is refused cleanly.
+            let non_git = tempfile::tempdir().unwrap();
+            let bad_wt: DelegateArgs = serde_json::from_value(json!({
+                "goal": "on its own",
+                "cwd": non_git.path().to_string_lossy(),
+                "isolation": "worktree",
+            }))
+            .unwrap();
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(bad_wt)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "invalid_arguments", "{body}");
+            assert!(body["message"].as_str().unwrap().contains("Git repository"));
+
             assert!(state
                 .tasks
                 .list_for(None, None, 10)
                 .await
                 .unwrap()
                 .is_empty());
+
+            // 3. `isolation: "worktree"` inside a real git repo creates an isolated worktree & branch.
+            let repo = tempfile::tempdir().unwrap();
+            for cmd in [
+                &["init"][..],
+                &["config", "user.email", "test@example.com"][..],
+                &["config", "user.name", "Test"][..],
+                &["commit", "--allow-empty", "-m", "init"][..],
+            ] {
+                let status = tokio::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo.path())
+                    .args(cmd)
+                    .status()
+                    .await
+                    .unwrap();
+                assert!(status.success());
+            }
+            let ok_wt: DelegateArgs = serde_json::from_value(json!({
+                "goal": "fix orders module",
+                "cwd": repo.path().to_string_lossy(),
+                "isolation": "worktree",
+            }))
+            .unwrap();
+            let (error, _, created) = answer(mcp.tasks_delegate(Parameters(ok_wt)).await);
+            assert!(!error, "{created}");
+            let wt_dir = created["worktree"]["dir"].as_str().expect("worktree.dir");
+            let wt_branch = created["worktree"]["branch"]
+                .as_str()
+                .expect("worktree.branch");
+            assert_eq!(created["effective_cwd"].as_str(), Some(wt_dir));
+            assert_eq!(created["shared_cwd"], json!(false));
+            assert!(wt_branch.starts_with("muqun/fix-orders-module-"));
+            assert!(std::path::Path::new(wt_dir).join(".git").exists());
+            let _ = crate::orchestration::workspace::remove(
+                &crate::orchestration::kernel::types::WorktreeRef {
+                    dir: wt_dir.to_owned(),
+                    branch: wt_branch.to_owned(),
+                    base: created["worktree"]["base"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                },
+            )
+            .await;
         }
 
         /// A Bot says what it changed and checked, and asks its question,
@@ -7797,6 +9918,702 @@ for line in sys.stdin:
                 "cancellation notice must name the new task title: {notice}"
             );
         }
+    }
+
+    #[test]
+    fn ok_hub_call_attaches_native_image_content_without_truncating_base64() {
+        let big_jpeg_b64 = "A".repeat(180_000);
+        let upstream = json!({
+            "server": "freefall",
+            "tool": "freefall_observe",
+            "isError": false,
+            "result": {
+                "content": [
+                    { "type": "text", "text": "{\"seq\":1,\"width\":1280,\"height\":720}" },
+                    { "type": "image", "data": big_jpeg_b64, "mimeType": "image/jpeg" }
+                ],
+                "structuredContent": { "seq": 1, "width": 1280, "height": 720 }
+            }
+        });
+        let flat = crate::mcp::hub::present_call_result(&upstream);
+        let res = ok_hub_call(flat);
+        assert_ne!(res.is_error, Some(true));
+        let structured = res.structured_content.expect("structured summary");
+        assert!(
+            structured.get("truncated").is_none(),
+            "metadata summary must not be marked truncated: {structured}"
+        );
+        assert_eq!(structured["images"][0]["mimeType"], "image/jpeg");
+        assert_eq!(structured["images"][0]["base64Bytes"], 180_000);
+        assert_eq!(
+            res.content.len(),
+            2,
+            "expected 1 JSON text block + 1 native ImageContent"
+        );
+        match &res.content[1] {
+            ContentBlock::Image(img) => {
+                assert_eq!(img.mime_type, "image/jpeg");
+                assert_eq!(img.data.len(), 180_000);
+            }
+            other => panic!("expected ContentBlock::Image, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn omitted_idempotency_key_auto_deduplicates_active_delegate_and_send_and_reports_undelivered_errors(
+    ) {
+        use crate::tasks::service::Outcome;
+        let state = test_state("admin", Vec::new());
+        state
+            .agent_runtime
+            .attach_for_test(FakeAgent::new("opencode").manager())
+            .await;
+        let mcp = MuqunMcp::new(state.clone(), session("%9"));
+
+        // 1. Retrying tasks.delegate without idempotency_key while open deduplicates.
+        let (err1, _, d1) = answer(
+            mcp.tasks_delegate(Parameters(DelegateArgs {
+                goal: "Refactor refund sheet state".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!err1, "{d1}");
+        let tid = d1["task_id"].as_str().unwrap().to_owned();
+        assert!(d1.get("deduplicated").is_none(), "{d1}");
+
+        let (err2, _, d2) = answer(
+            mcp.tasks_delegate(Parameters(DelegateArgs {
+                goal: "Refactor refund sheet state".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!err2, "{d2}");
+        assert_eq!(d2["task_id"], tid);
+        assert_eq!(d2["deduplicated"], true);
+
+        // 2. Retrying tasks.send without idempotency_key while the Bot turn is active deduplicates.
+        state
+            .tasks
+            .complete(&TaskId(tid.clone()), "round 1 done", Outcome::Done)
+            .await
+            .unwrap();
+        let (err_s1, _, s1) = answer(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: tid.clone(),
+                message: "Please also cover concurrent cancel-return versions".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!err_s1, "{s1}");
+        assert!(s1.get("deduplicated").is_none(), "{s1}");
+
+        let (err_s2, _, s2) = answer(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: tid.clone(),
+                message: "Please also cover concurrent cancel-return versions".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!err_s2, "{s2}");
+        assert_eq!(s2["deduplicated"], true);
+
+        // Once the Bot finishes Round 2, an intentional new round with the same text is NOT blocked.
+        state
+            .tasks
+            .complete(&TaskId(tid.clone()), "round 2 done", Outcome::Done)
+            .await
+            .unwrap();
+        let (err_s3, _, s3) = answer(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: tid.clone(),
+                message: "Please also cover concurrent cancel-return versions".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!err_s3, "{s3}");
+        assert!(s3.get("deduplicated").is_none(), "{s3}");
+
+        // 3. A failed tasks.send explicitly tells the caller nothing was delivered or queued.
+        let (err_missing, _, missing_body) = answer(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: "t_nonexistent_123".into(),
+                message: "follow up".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(err_missing);
+        assert_eq!(missing_body["delivered"], false, "{missing_body}");
+        assert!(
+            missing_body["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("No message was delivered or queued"),
+            "{missing_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unnamed_model_delegation_skips_unlisted_pool_model_and_names_agent_and_model_on_error()
+    {
+        use crate::agents::domain::ModelInfo;
+        use crate::orchestration::{settings, ReviewerSpec};
+
+        let state = test_state("admin", Vec::new());
+        let mut opencode = FakeAgent::new("opencode");
+        opencode.catalog.models = vec![ModelInfo {
+            provider_id: "nexus-fireworks".into(),
+            id: "auto".into(),
+            name: "Nexus Auto".into(),
+            family: None,
+            limit: None,
+            variants: None,
+            cost: None,
+            enabled: true,
+            status: None,
+        }];
+        state
+            .agent_runtime
+            .attach_for_test(opencode.manager())
+            .await;
+
+        // Pool entry 0 names a stale model not in opencode's catalog; entry 1 names a valid model.
+        settings::write(
+            &state.db,
+            settings::Patch {
+                enabled: Some(true),
+                agent_pool: Some(vec![
+                    ReviewerSpec {
+                        agent: "opencode".into(),
+                        model: Some("removed-provider/stale-model".into()),
+                        variant: None,
+                        machine: None,
+                    },
+                    ReviewerSpec {
+                        agent: "opencode".into(),
+                        model: Some("nexus-fireworks/auto".into()),
+                        variant: None,
+                        machine: None,
+                    },
+                ]),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .await
+        .unwrap();
+
+        let mcp = MuqunMcp::new(state.clone(), session("%11"));
+        // 1. Unnamed-model delegation automatically skips the stale pool entry and succeeds on entry 1.
+        let (error, _, body) = answer(
+            mcp.tasks_delegate(Parameters(DelegateArgs {
+                goal: "Verify merchant import counters".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!error, "{body}");
+        assert_eq!(body["effective_agent"], "opencode");
+        assert_eq!(body["effective_model"], "nexus-fireworks/auto");
+
+        // 2. Explicitly requesting an unknown model names both the agent and the model in the error.
+        settings::write(
+            &state.db,
+            settings::Patch {
+                enabled: Some(false),
+                agent_pool: Some(Vec::new()),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .await
+        .unwrap();
+        let (err_bad, _, bad_body) = answer(
+            mcp.tasks_delegate(Parameters(DelegateArgs {
+                goal: "Run with bad model".into(),
+                agent_id: Some("opencode".into()),
+                model: Some("nonexistent-provider/ghost-v9".into()),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(err_bad, "{bad_body}");
+        let msg = bad_body["message"].as_str().unwrap_or("");
+        assert!(msg.contains("nonexistent-provider/ghost-v9"), "{bad_body}");
+        assert!(msg.contains("opencode"), "{bad_body}");
+    }
+
+    #[tokio::test]
+    async fn mid_turn_unread_completed_tasks_piggyback_and_clear_on_read_and_reappear_on_rework() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let cwd = scratch.path().to_string_lossy().into_owned();
+        let state = test_state("admin", Vec::new());
+        let agent = FakeAgent::new("opencode").with_sessions(&[
+            ("lead-asid", 1),
+            ("bot-1-asid", 1),
+            ("bot-2-asid", 1),
+        ]);
+        agent
+            .next_asids
+            .lock()
+            .unwrap()
+            .extend(["bot-1-asid".into(), "bot-2-asid".into()]);
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let issued = state
+            .mcp_tokens
+            .issue(
+                TokenBinding::Runtime {
+                    agent_id: "opencode".into(),
+                },
+                "opencode (lead)".into(),
+                crate::mcp::tokens::NO_EXPIRY,
+            )
+            .await
+            .unwrap();
+        let tok_id = issued.session.token_id.clone();
+        state
+            .db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+                     VALUES(?1, 'opencode', 'lead-asid', 1)",
+                    [tok_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let mcp_call = |tool: &str, args: Value| {
+            let state = state.clone();
+            let token = issued.token.clone();
+            let tool = tool.to_owned();
+            async move {
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool,
+                        "arguments": args,
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+                            "io.modelcontextprotocol/clientCapabilities": {}
+                        }
+                    }
+                });
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("host", "127.0.0.1:23999")
+                    .header("mcp-protocol-version", "2026-07-28")
+                    .header("mcp-method", "tools/call")
+                    .header("mcp-name", &tool)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    "127.0.0.1:5".parse::<std::net::SocketAddr>().unwrap(),
+                ));
+                let response = crate::mcp::mount(axum::Router::new())
+                    .with_state(state)
+                    .oneshot(req)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let raw = String::from_utf8_lossy(&bytes);
+                let json_line = raw
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap_or(raw.trim());
+                let rpc: Value = serde_json::from_str(json_line)
+                    .unwrap_or_else(|err| panic!("jsonrpc reply ({status}): {err}: {raw}"));
+                let text = rpc["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("expected text content ({status}): {rpc}"));
+                serde_json::from_str::<Value>(text).expect("tool json")
+            }
+        };
+
+        // Delegate two child tasks from Lead session `lead-asid`.
+        let d1 = mcp_call(
+            "tasks.delegate",
+            json!({ "goal": "Audit API layer", "cwd": cwd, "agent_id": "opencode" }),
+        )
+        .await;
+        let t1 = d1["task_id"].as_str().unwrap().to_owned();
+        let d2 = mcp_call(
+            "tasks.delegate",
+            json!({ "goal": "Audit billing layer", "cwd": cwd, "agent_id": "opencode" }),
+        )
+        .await;
+        let t2 = d2["task_id"].as_str().unwrap().to_owned();
+
+        // While both are still working, `fleet.list` carries no `unread_completed_tasks`.
+        let before = mcp_call("fleet.list", json!({})).await;
+        assert!(
+            before.get("unread_completed_tasks").is_none(),
+            "running tasks should not appear as unread completed: {before}"
+        );
+
+        // Bot 1 finishes mid-turn while Lead is still making tool calls.
+        state
+            .tasks
+            .complete_with(
+                &TaskId(t1.clone()),
+                "API layer audit passed with 0 errors",
+                Outcome::Done,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 1. Next unrelated MCP tool call (`fleet.list`) piggybacks `unread_completed_tasks`.
+        let mid_turn = mcp_call("fleet.list", json!({})).await;
+        let unread = mid_turn["unread_completed_tasks"]
+            .as_array()
+            .expect("expected unread_completed_tasks on mid-turn tool call");
+        assert_eq!(unread.len(), 1, "{mid_turn}");
+        assert_eq!(unread[0]["task_id"], t1);
+        assert_eq!(unread[0]["state"], "done");
+        assert!(unread[0]["completed_ms"].as_u64().unwrap_or(0) > 0);
+        assert!(unread[0]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("API layer audit passed"));
+
+        // 2. `tasks.read` without `task_id` also highlights `unread_completed_tasks`.
+        let no_id = mcp_call("tasks.read", json!({})).await;
+        assert_eq!(no_id["unread_completed_tasks"][0]["task_id"], t1, "{no_id}");
+
+        // 3. Reading `t1` with `what: "timeline"` does not redundantly list `t1` in `unread_completed_tasks`.
+        let tl = mcp_call("tasks.read", json!({ "task_id": t1, "what": "timeline" })).await;
+        assert!(
+            tl.get("unread_completed_tasks").is_none(),
+            "reading t1 directly must exclude t1 from piggybacked unread list: {tl}"
+        );
+
+        // 4. Reading `t1` with `what: "result"` marks it read, so subsequent tool calls clear it.
+        let res1 = mcp_call("tasks.read", json!({ "task_id": t1, "what": "result" })).await;
+        assert_eq!(res1["state"], "done", "{res1}");
+        let after_read = mcp_call("fleet.list", json!({})).await;
+        assert!(
+            after_read.get("unread_completed_tasks").is_none(),
+            "read task must disappear from unread_completed_tasks: {after_read}"
+        );
+
+        // 5. Reopen `t1` via `tasks.send` for a rework round, then complete round 2 -> re-appears!
+        let sent = mcp_call(
+            "tasks.send",
+            json!({ "task_id": t1, "message": "Also check rate limiting." }),
+        )
+        .await;
+        assert_eq!(sent["delivery_state"], "started_new_turn", "{sent}");
+        state
+            .tasks
+            .complete_with(
+                &TaskId(t1.clone()),
+                "Rate limiting verified and covered by tests",
+                Outcome::Done,
+                None,
+            )
+            .await
+            .unwrap();
+        let after_rework = mcp_call("fleet.list", json!({})).await;
+        let unread_rework = after_rework["unread_completed_tasks"]
+            .as_array()
+            .expect("rework completion must re-appear in unread_completed_tasks");
+        assert_eq!(unread_rework.len(), 1, "{after_rework}");
+        assert_eq!(unread_rework[0]["task_id"], t1);
+        assert!(unread_rework[0]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Rate limiting verified"));
+
+        // 6. Reading `t1` with `what: "summary"` clears round 2 as well; `t2` never spuriously appeared.
+        let sum1 = mcp_call("tasks.read", json!({ "task_id": t1, "what": "summary" })).await;
+        assert_eq!(sum1["state"], "done", "{sum1}");
+        let final_check = mcp_call("fleet.list", json!({})).await;
+        assert!(
+            final_check.get("unread_completed_tasks").is_none(),
+            "expected empty unread_completed_tasks after reading rework summary (t2={t2}): {final_check}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tasks_read_run_surfaces_latest_closed_run_and_rework_tasks_instead_of_no_run() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cwd = scratch.path().to_string_lossy().into_owned();
+        let state = test_state("admin", Vec::new());
+        let agent = FakeAgent::new("opencode").with_sessions(&[
+            ("lead-closed-asid", 1),
+            ("bot-rework-1", 1),
+            ("bot-rework-2", 1),
+            ("solo-lead-asid", 1),
+            ("solo-bot-1", 1),
+            ("empty-asid", 1),
+        ]);
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        // A. Closed Shepherd run where Lead's token was downgraded to Runtime,
+        //    the user sent a follow-up prompt after the run ended (releasing run
+        //    standing so `admission::standing` is `None`), and rework tasks in a
+        //    barrier_group have completed.
+        let run_id = "run_closed_rework_1";
+        let now = crate::tasks::domain::now_ms();
+        let ended_at = now.saturating_sub(10_000);
+        let lead_task_id = state
+            .tasks
+            .insert_for_test(&crate::tasks::domain::Task {
+                id: TaskId::new(),
+                kind: crate::tasks::domain::TaskKind::Delegation,
+                goal: "Ship release".into(),
+                cwd: Some(cwd.clone()),
+                binding: TaskBinding::AgentSession {
+                    agent_id: "opencode".into(),
+                    asid: "lead-closed-asid".into(),
+                },
+                state: crate::tasks::domain::TaskState::Done,
+                summary: Some("Initial round done".into()),
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: crate::tasks::domain::PrincipalKind::Device,
+                    id: "d1".into(),
+                },
+                created_ms: ended_at,
+                updated_ms: ended_at,
+                seq: 1,
+                parent: None,
+                origin: crate::tasks::domain::TaskOrigin::Device,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: Vec::new(),
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+        let lead_tid = lead_task_id.0.clone();
+        let cwd_db = cwd.clone();
+        state
+            .db
+            .call(move |c| {
+                let req = json!({
+                    "client_ref": "c-closed",
+                    "goal": "Ship release",
+                    "cwd": cwd_db,
+                    "coordinator": "opencode",
+                })
+                .to_string();
+                let st = json!({
+                    "mao_phase": "approved",
+                    "lead_task_id": lead_tid,
+                    "ended_ms": ended_at,
+                })
+                .to_string();
+                c.execute(
+                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, task_id, state_json) \
+                     VALUES(?1, 'device:d1', 'c-closed', ?2, ?3, ?4, ?5)",
+                    rusqlite::params![run_id, req, ended_at as i64, lead_tid, st],
+                )?;
+                c.execute(
+                    "UPDATE tasks SET run_id = ?2 WHERE id = ?1",
+                    rusqlite::params![lead_tid, run_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // Fresh user follow-up prompt releases the closed run's standing.
+        state.tasks.person_prompted("lead-closed-asid");
+
+        let lead_tok = state
+            .mcp_tokens
+            .issue(
+                TokenBinding::Runtime {
+                    agent_id: "opencode".into(),
+                },
+                "opencode (downgraded lead)".into(),
+                crate::mcp::tokens::NO_EXPIRY,
+            )
+            .await
+            .unwrap();
+        let tok_id = lead_tok.session.token_id.clone();
+        state
+            .db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+                     VALUES(?1, 'opencode', 'lead-closed-asid', 1)",
+                    [tok_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let lead_mcp = MuqunMcp::new(state.clone(), lead_tok.session.clone());
+        // Simulate two rework tasks in a barrier_group belonging to `lead-closed-asid`.
+        let (err1, _, d1) = answer(
+            lead_mcp
+                .tasks_delegate(Parameters(DelegateArgs {
+                    goal: "Rework iOS build".into(),
+                    cwd: Some(cwd.clone()),
+                    agent_id: Some("opencode".into()),
+                    barrier_group: Some("rework-round-2".into()),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(!err1, "{d1}");
+        let rt1 = TaskId(d1["task_id"].as_str().unwrap().to_owned());
+        state
+            .tasks
+            .complete_with(&rt1, "iOS rework green", Outcome::Done, None)
+            .await
+            .unwrap();
+
+        let (run_err, _, run_body) = answer(
+            lead_mcp
+                .tasks_read(Parameters(ReadArgs {
+                    what: What::Run,
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(
+            !run_err,
+            "must not return no_run for closed run + rework: {run_body}"
+        );
+        assert_eq!(run_body["run_id"], run_id, "{run_body}");
+        assert!(
+            run_body["unread_completed_tasks"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|item| item["task_id"] == rt1.0)),
+            "expected completed rework task in unread_completed_tasks: {run_body}"
+        );
+
+        // B. Session with NO orchestration run at all, only delegated child tasks -> returns dashboard, not `no_run`.
+        let solo_tok = state
+            .mcp_tokens
+            .issue(
+                TokenBinding::Runtime {
+                    agent_id: "opencode".into(),
+                },
+                "opencode (solo)".into(),
+                crate::mcp::tokens::NO_EXPIRY,
+            )
+            .await
+            .unwrap();
+        let solo_tok_id = solo_tok.session.token_id.clone();
+        state
+            .db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+                     VALUES(?1, 'opencode', 'solo-lead-asid', 1)",
+                    [solo_tok_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let solo_mcp = MuqunMcp::new(state.clone(), solo_tok.session.clone());
+        let (err_s, _, ds) = answer(
+            solo_mcp
+                .tasks_delegate(Parameters(DelegateArgs {
+                    goal: "Standalone check".into(),
+                    cwd: Some(cwd.clone()),
+                    agent_id: Some("opencode".into()),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(!err_s, "{ds}");
+        let st1 = TaskId(ds["task_id"].as_str().unwrap().to_owned());
+        state
+            .tasks
+            .complete_with(&st1, "Standalone check done", Outcome::Done, None)
+            .await
+            .unwrap();
+        let (solo_err, _, solo_run) = answer(
+            solo_mcp
+                .tasks_read(Parameters(ReadArgs {
+                    what: What::Run,
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(
+            !solo_err,
+            "session with delegated child must not error no_run: {solo_run}"
+        );
+        assert!(
+            solo_run["prior_run_tasks"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|t| t["task_id"] == st1.0)),
+            "{solo_run}"
+        );
+        assert!(
+            solo_run["unread_completed_tasks"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|t| t["task_id"] == st1.0)),
+            "{solo_run}"
+        );
+
+        // C. Fresh session with zero runs and zero delegated sub-tasks still returns `no_run`.
+        let empty_tok = state
+            .mcp_tokens
+            .issue(
+                TokenBinding::Runtime {
+                    agent_id: "opencode".into(),
+                },
+                "opencode (empty)".into(),
+                crate::mcp::tokens::NO_EXPIRY,
+            )
+            .await
+            .unwrap();
+        let empty_tok_id = empty_tok.session.token_id.clone();
+        state
+            .db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+                     VALUES(?1, 'opencode', 'empty-asid', 1)",
+                    [empty_tok_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let empty_mcp = MuqunMcp::new(state.clone(), empty_tok.session.clone());
+        let (empty_err, _, empty_body) = answer(
+            empty_mcp
+                .tasks_read(Parameters(ReadArgs {
+                    what: What::Run,
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(empty_err, "{empty_body}");
+        assert_eq!(empty_body["error"], "no_run", "{empty_body}");
     }
 }
 

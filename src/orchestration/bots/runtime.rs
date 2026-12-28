@@ -105,7 +105,7 @@ fn active_bot_tasks_filter(asid: String) -> TaskFilter {
     }
 }
 
-fn bot_lock(generation: &str, bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn bot_lock(generation: &str, bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -187,6 +187,7 @@ struct ExistingHome {
     manager: Arc<AgentManager>,
     info: AgentSessionInfo,
     pending_role_block: Option<String>,
+    pending_handoff: Option<store::PendingHandoff>,
 }
 
 enum HomeLookup {
@@ -195,25 +196,252 @@ enum HomeLookup {
         manager: Arc<AgentManager>,
         agent_kind: String,
         target_cwd: Option<String>,
+        migration_from: Option<(String, String)>,
         migration_context: Option<String>,
     },
 }
 
-async fn read_session_handoff_context(state: &AppState, asid: &str) -> Option<(String, String)> {
-    let manager = state.agent_runtime.manager_for_session(asid).await?;
-    let agent_id = manager.agent().kind().to_owned();
-    let sid = AgentSessionId(asid.to_owned());
-    let (info, timeline) = match manager.sessions().get_snapshot(&sid).await {
-        Ok(snap) => (snap.info, snap.timeline),
-        Err(_) => (manager.sessions().get_session(asid).await.ok()?, Vec::new()),
-    };
-    let ctx = build_handoff_context(&info, &timeline);
-    Some((agent_id, ctx.unwrap_or_default()))
+/// Pending Bot role and/or cross-agent `<handoff_context>` to inject into a
+/// direct user prompt (`POST /api/agent-sessions/{asid}/prompt` or `/handoff`)
+/// targeting a Named Bot's active resident session.
+pub(crate) struct DirectBotPromptInjection {
+    pub bot_id: String,
+    pub agent_id: String,
+    pub asid: String,
+    pub role_rev_to_mark: Option<u64>,
+    pub pending_handoff_created_ms: Option<u64>,
+    pub appendix: String,
 }
 
-/// Inspect whether `bot` already has a live resident session on `bot.spec.agent`.
-/// Does not create an empty session yet, so `dispatch_bot` can atomically create
-/// and prompt on the first turn via `TaskService::delegate_with(..., None, ...)`.
+fn has_meaningful_handoff_content(timeline: &[crate::agents::domain::TimelineItem]) -> bool {
+    use crate::agents::domain::{AgentPart, TimelineRole};
+    timeline.iter().any(|item| {
+        if crate::tasks::transcript::is_always_hidden_row(item) {
+            return false;
+        }
+        match &item.part {
+            AgentPart::Text { text } => {
+                matches!(item.role, TimelineRole::User | TimelineRole::Assistant)
+                    && !text.trim().is_empty()
+            }
+            AgentPart::Tool(_) | AgentPart::ToolGroup(_) | AgentPart::Diff { .. } => true,
+            _ => false,
+        }
+    })
+}
+
+async fn read_session_handoff_context(
+    state: &AppState,
+    agent_hint: &str,
+    asid: &str,
+) -> Option<(String, String)> {
+    let manager = match state.agent_runtime.manager_for_session(asid).await {
+        Some(mgr) => mgr,
+        None => {
+            let mgr = state.agent_runtime.manager_for_agent(agent_hint).await?;
+            state
+                .agent_runtime
+                .record_session_route(asid, mgr.agent().kind())
+                .await;
+            mgr
+        }
+    };
+    let agent_id = manager.agent().kind().to_owned();
+    let sid = AgentSessionId(asid.to_owned());
+    let mut snap = manager.sessions().get_snapshot(&sid).await.ok()?;
+    let plumbing = crate::tasks::transcript::for_session(state, asid).await;
+    crate::tasks::transcript::hide_in_items(&mut snap.timeline, plumbing);
+    if !has_meaningful_handoff_content(&snap.timeline) {
+        return None;
+    }
+    let ctx = build_handoff_context(&snap.info, &snap.timeline)?;
+    (!ctx.trim().is_empty()).then_some((agent_id, ctx))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn adopt_existing_home_locked(
+    state: &AppState,
+    bot: &Bot,
+    manager: Arc<AgentManager>,
+    agent_kind: String,
+    existing_home: &store::BotHome,
+    target_cwd: Option<&str>,
+    explicit_cwd: bool,
+    wanted_model: Option<&ModelRef>,
+    block: &str,
+    pending_handoff_from: Option<(String, String, String)>,
+    switched_home: bool,
+) -> ApiResult<Option<ExistingHome>> {
+    let Ok(mut info) = manager.sessions().get_session(&existing_home.asid).await else {
+        return Ok(None);
+    };
+    state
+        .agent_runtime
+        .record_session_route(&info.asid.0, &agent_kind)
+        .await;
+    state.tasks.mark_task_session(&info.asid.0);
+    let mut effective_cwd = existing_home.cwd.clone();
+    if info.title.trim() != bot.name
+        && manager
+            .agent()
+            .rename_session(&info.asid.0, &bot.name)
+            .await
+            .is_ok()
+    {
+        info.title = bot.name.clone();
+        manager.publish_session_updated(info.clone()).await;
+    }
+    if info.status == AgentSessionStatus::Idle {
+        if explicit_cwd {
+            if let Some(dir) = target_cwd {
+                if info.directory.as_deref() != Some(dir) {
+                    match manager.agent().move_session(&info.asid.0, dir).await {
+                        Ok(()) => {
+                            effective_cwd = dir.to_owned();
+                            let native_matches = manager
+                                .agent()
+                                .get_session(&info.asid.0)
+                                .await
+                                .ok()
+                                .and_then(|n| n.directory)
+                                .as_deref()
+                                == Some(dir);
+                            super::cwd_tracker::note_explicit_move(
+                                &state.generation,
+                                &info.asid.0,
+                                dir,
+                                !native_matches,
+                            );
+                            crate::agents::routes::sync_session_cwd_bindings(
+                                state,
+                                &info.asid.0,
+                                dir,
+                            )
+                            .await;
+                            if let Ok(refreshed) =
+                                manager.sessions().get_session(&info.asid.0).await
+                            {
+                                info = refreshed;
+                                manager.publish_session_updated(info.clone()).await;
+                            }
+                        }
+                        Err(crate::agents::ports::agent::AgentError::Unsupported(_)) => {
+                            effective_cwd = dir.to_owned();
+                            super::cwd_tracker::set_active_cwd_override(&info.asid.0, dir);
+                            super::cwd_tracker::note_explicit_move(
+                                &state.generation,
+                                &info.asid.0,
+                                dir,
+                                true,
+                            );
+                            crate::agents::routes::sync_session_cwd_bindings(
+                                state,
+                                &info.asid.0,
+                                dir,
+                            )
+                            .await;
+                            if let Ok(refreshed) =
+                                manager.sessions().get_session(&info.asid.0).await
+                            {
+                                info = refreshed;
+                                manager.publish_session_updated(info.clone()).await;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                } else {
+                    effective_cwd = dir.to_owned();
+                }
+            }
+        }
+        if let Some(target_m) = wanted_model {
+            let needs_switch = info.model.as_ref().is_none_or(|cur| {
+                !cur.model_id.eq_ignore_ascii_case(&target_m.model_id)
+                    || cur.variant != target_m.variant
+            });
+            if needs_switch
+                && manager
+                    .sessions()
+                    .switch_model(&info.asid, target_m)
+                    .await
+                    .is_ok()
+            {
+                if let Ok(refreshed) = manager.sessions().get_session(&info.asid.0).await {
+                    info = refreshed;
+                }
+            }
+        }
+    }
+    let mut role_rev = existing_home.role_rev;
+    let pending_role_block = if role_rev != bot.rev {
+        if manager.agent().takes_session_instructions()
+            && manager
+                .agent()
+                .set_session_instruction(&info.asid.0, BOT_INSTRUCTION_KEY, block)
+                .await
+                .unwrap_or(false)
+        {
+            role_rev = bot.rev;
+            None
+        } else {
+            Some(block.to_owned())
+        }
+    } else {
+        None
+    };
+    let updated_bot = store::set_bot_home(
+        &state.db,
+        &bot.id,
+        &agent_kind,
+        &info.asid.0,
+        &effective_cwd,
+        role_rev,
+    )
+    .await
+    .map_err(super::super::routes::internal)?
+    .unwrap_or_else(|| bot.clone());
+    super::cwd_tracker::register_bot_home(
+        &state.generation,
+        &bot.id,
+        &agent_kind,
+        &info.asid.0,
+        &effective_cwd,
+        false,
+    );
+    if let Some((from_agent, from_asid, ctx)) = pending_handoff_from {
+        if !ctx.trim().is_empty() && from_asid != info.asid.0 {
+            store::set_pending_handoff(
+                &state.db,
+                &info.asid.0,
+                &bot.id,
+                &from_agent,
+                &from_asid,
+                &ctx,
+            )
+            .await
+            .map_err(super::super::routes::internal)?;
+        }
+    }
+    if switched_home {
+        publish_bot(state, &updated_bot);
+    }
+    let pending_handoff = store::pending_handoff(&state.db, &info.asid.0)
+        .await
+        .map_err(super::super::routes::internal)?;
+    Ok(Some(ExistingHome {
+        bot: updated_bot,
+        manager,
+        info,
+        pending_role_block,
+        pending_handoff,
+    }))
+}
+
+/// Inspect whether `bot` already has a live resident session on `bot.spec.agent`
+/// (either currently active in `bot_homes` or previously active on that agent
+/// in `bot_agent_homes`). Does not create an empty session yet, so
+/// `dispatch_bot` can atomically create and prompt on the first turn via
+/// `TaskService::delegate_with(..., None, ...)`.
 async fn lookup_home_locked(
     state: &AppState,
     bot: &Bot,
@@ -242,118 +470,90 @@ async fn lookup_home_locked(
     );
     let block = role_block(&bot.name, &bot.role);
 
+    // Case A: active `bot_homes` row already matches `agent_kind`.
     if let Some(ref existing_home) = home {
         if existing_home.agent_id.eq_ignore_ascii_case(&agent_kind) {
-            if let Ok(mut info) = manager.sessions().get_session(&existing_home.asid).await {
-                state
-                    .agent_runtime
-                    .record_session_route(&info.asid.0, &agent_kind)
-                    .await;
-                state.tasks.mark_task_session(&info.asid.0);
-                let mut effective_cwd = existing_home.cwd.clone();
-                if info.title.trim() != bot.name
-                    && manager
-                        .agent()
-                        .rename_session(&info.asid.0, &bot.name)
-                        .await
-                        .is_ok()
-                {
-                    info.title = bot.name.clone();
-                    manager.publish_session_updated(info.clone()).await;
-                }
-                if info.status == AgentSessionStatus::Idle {
-                    if explicit_cwd {
-                        if let Some(ref dir) = target_cwd {
-                            if info.directory.as_deref() != Some(dir.as_str())
-                                && matches!(agent_kind.as_str(), "opencode" | "pi")
-                                && manager
-                                    .agent()
-                                    .move_session(&info.asid.0, dir)
-                                    .await
-                                    .is_ok()
-                            {
-                                effective_cwd = dir.clone();
-                                if let Ok(refreshed) =
-                                    manager.sessions().get_session(&info.asid.0).await
-                                {
-                                    info = refreshed;
-                                    manager.publish_session_updated(info.clone()).await;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(ref target_m) = wanted_model {
-                        let needs_switch = info.model.as_ref().is_none_or(|cur| {
-                            !cur.model_id.eq_ignore_ascii_case(&target_m.model_id)
-                                || cur.variant != target_m.variant
-                        });
-                        if needs_switch
-                            && manager
-                                .sessions()
-                                .switch_model(&info.asid, target_m)
-                                .await
-                                .is_ok()
-                        {
-                            if let Ok(refreshed) =
-                                manager.sessions().get_session(&info.asid.0).await
-                            {
-                                info = refreshed;
-                            }
-                        }
-                    }
-                }
-                let mut role_rev = existing_home.role_rev;
-                let pending_role_block = if role_rev != bot.rev {
-                    if manager.agent().takes_session_instructions()
-                        && manager
-                            .agent()
-                            .set_session_instruction(&info.asid.0, BOT_INSTRUCTION_KEY, &block)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        role_rev = bot.rev;
-                        None
-                    } else {
-                        Some(block)
-                    }
-                } else {
-                    None
-                };
-                let updated_bot = store::set_bot_home(
-                    &state.db,
-                    &bot.id,
-                    &agent_kind,
-                    &info.asid.0,
-                    &effective_cwd,
-                    role_rev,
-                )
-                .await
-                .map_err(super::super::routes::internal)?
-                .unwrap_or_else(|| bot.clone());
-                return Ok(HomeLookup::Existing(Box::new(ExistingHome {
-                    bot: updated_bot,
-                    manager,
-                    info,
-                    pending_role_block,
-                })));
+            if let Some(adopted) = adopt_existing_home_locked(
+                state,
+                bot,
+                manager.clone(),
+                agent_kind.clone(),
+                existing_home,
+                target_cwd.as_deref(),
+                explicit_cwd,
+                wanted_model.as_ref(),
+                &block,
+                None,
+                false,
+            )
+            .await?
+            {
+                return Ok(HomeLookup::Existing(Box::new(adopted)));
             }
         }
     }
 
-    let migration_context = match home {
+    // Case B: switching agents (or active home vanished). Capture bounded
+    // `<handoff_context>` from the prior active agent session before replacing
+    // `bot_homes`, carrying forward an undelivered pending handoff if `prev`
+    // itself never received any turns.
+    let migration = match home {
         Some(ref prev) if !prev.agent_id.eq_ignore_ascii_case(&agent_kind) => {
-            read_session_handoff_context(state, &prev.asid)
-                .await
-                .map(|(_, ctx)| ctx)
-                .filter(|ctx| !ctx.is_empty())
+            if let Some((from_agent, ctx)) =
+                read_session_handoff_context(state, &prev.agent_id, &prev.asid).await
+            {
+                Some((from_agent, prev.asid.clone(), ctx))
+            } else {
+                store::pending_handoff(&state.db, &prev.asid)
+                    .await
+                    .map_err(super::super::routes::internal)?
+                    .filter(|h| !h.context.trim().is_empty())
+                    .map(|h| (h.from_agent_id, h.from_asid, h.context))
+            }
         }
         _ => None,
+    };
+
+    // Re-adopt this Bot's existing primary resident session for `agent_kind`
+    // (for instance `pi` -> `opencode` -> `pi`) instead of spawning a 3rd session.
+    if let Some(prior_home) = store::bot_agent_home(&state.db, &bot.id, &agent_kind)
+        .await
+        .map_err(super::super::routes::internal)?
+    {
+        if home.as_ref().is_none_or(|h| h.asid != prior_home.asid) {
+            let handoff_for_prior = migration
+                .clone()
+                .filter(|(_, from_asid, _)| from_asid != &prior_home.asid);
+            if let Some(adopted) = adopt_existing_home_locked(
+                state,
+                bot,
+                manager.clone(),
+                agent_kind.clone(),
+                &prior_home,
+                target_cwd.as_deref(),
+                explicit_cwd,
+                wanted_model.as_ref(),
+                &block,
+                handoff_for_prior,
+                true,
+            )
+            .await?
+            {
+                return Ok(HomeLookup::Existing(Box::new(adopted)));
+            }
+        }
+    }
+
+    let (migration_from, migration_context) = match migration {
+        Some((from_agent, from_asid, ctx)) => (Some((from_agent, from_asid)), Some(ctx)),
+        None => (None, None),
     };
 
     Ok(HomeLookup::NeedsCreate {
         manager,
         agent_kind,
         target_cwd,
+        migration_from,
         migration_context,
     })
 }
@@ -373,7 +573,8 @@ async fn ensure_home_locked(
             manager,
             agent_kind,
             target_cwd,
-            ..
+            migration_from,
+            migration_context,
         } => {
             let wanted_model = parse_spec_model(
                 &agent_kind,
@@ -446,14 +647,114 @@ async fn ensure_home_locked(
             .await
             .map_err(super::super::routes::internal)?
             .unwrap_or_else(|| bot.clone());
+            super::cwd_tracker::register_bot_home(
+                &state.generation,
+                &bot.id,
+                &agent_kind,
+                &info.asid.0,
+                target_cwd.as_deref().unwrap_or(""),
+                false,
+            );
+            if let (Some((from_agent, from_asid)), Some(ctx)) = (migration_from, migration_context)
+            {
+                if !ctx.trim().is_empty() && from_asid != info.asid.0 {
+                    store::set_pending_handoff(
+                        &state.db,
+                        &info.asid.0,
+                        &bot.id,
+                        &from_agent,
+                        &from_asid,
+                        &ctx,
+                    )
+                    .await
+                    .map_err(super::super::routes::internal)?;
+                }
+            }
+            let pending_handoff = store::pending_handoff(&state.db, &info.asid.0)
+                .await
+                .map_err(super::super::routes::internal)?;
             publish_bot(state, &updated_bot);
             Ok(ExistingHome {
                 bot: updated_bot,
                 manager,
                 info,
                 pending_role_block,
+                pending_handoff,
             })
         }
+    }
+}
+
+/// Inspect a direct prompt targeting `asid`: if `asid` is a Named Bot's active
+/// resident session, gather any deferred cross-agent `<handoff_context>` and
+/// undelivered Bot role block to append to the wire prompt while leaving the
+/// user-visible `display_text` untouched.
+pub(crate) async fn prepare_direct_bot_prompt(
+    state: &AppState,
+    manager: &Arc<AgentManager>,
+    asid: &str,
+) -> Option<DirectBotPromptInjection> {
+    let (bot, home) = store::bot_for_home_asid(&state.db, asid).await.ok()??;
+    let agent_id = manager.agent().kind().to_owned();
+    let pending_handoff = store::pending_handoff(&state.db, asid)
+        .await
+        .ok()
+        .flatten()
+        .filter(|h| !h.context.trim().is_empty());
+
+    let mut role_rev_to_mark = None;
+    let mut role_appendix = None;
+    if home.role_rev != bot.rev {
+        let block = role_block(&bot.name, &bot.role);
+        if manager.agent().takes_session_instructions()
+            && manager
+                .agent()
+                .set_session_instruction(asid, BOT_INSTRUCTION_KEY, &block)
+                .await
+                .unwrap_or(false)
+        {
+            let _ = store::mark_role_delivered(&state.db, &bot.id, &agent_id, asid, bot.rev).await;
+        } else {
+            role_rev_to_mark = Some(bot.rev);
+            role_appendix = Some(block);
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let pending_handoff_created_ms = pending_handoff.as_ref().map(|h| h.created_ms);
+    if let Some(handoff) = pending_handoff {
+        parts.push(handoff.context);
+    }
+    // Keep the single-line `Bot role — ` paragraph last so transcript stripping
+    // peels it off cleanly before peeling any multi-line `<handoff_context>`.
+    if let Some(block) = role_appendix {
+        parts.push(block);
+    }
+
+    if parts.is_empty() && role_rev_to_mark.is_none() && pending_handoff_created_ms.is_none() {
+        return None;
+    }
+
+    Some(DirectBotPromptInjection {
+        bot_id: bot.id,
+        agent_id,
+        asid: asid.to_owned(),
+        role_rev_to_mark,
+        pending_handoff_created_ms,
+        appendix: parts.join("\n\n"),
+    })
+}
+
+/// Commit a direct Bot prompt injection after `send_with_receipt` succeeds.
+/// Leaving this until after send guarantees a failed turn never drops deferred
+/// cross-agent `<handoff_context>` or an undelivered Bot role block.
+pub(crate) async fn finish_direct_bot_prompt(state: &AppState, inj: DirectBotPromptInjection) {
+    if let Some(created_ms) = inj.pending_handoff_created_ms {
+        let _ = store::clear_pending_handoff(&state.db, &inj.asid, Some(created_ms)).await;
+    }
+    if let Some(rev) = inj.role_rev_to_mark {
+        let _ =
+            store::mark_role_delivered(&state.db, &inj.bot_id, &inj.agent_id, &inj.asid, rev).await;
     }
 }
 
@@ -666,6 +967,14 @@ async fn launch_bot_task_locked(
         )
         .await
         {
+            super::cwd_tracker::register_bot_home(
+                &state.generation,
+                &bot.id,
+                agent_kind,
+                &bound_asid,
+                cwd.as_deref().unwrap_or(""),
+                false,
+            );
             updated_bot = saved;
             publish_bot(state, &updated_bot);
         }
@@ -879,6 +1188,7 @@ pub(crate) async fn dispatch_bot(
             agent_kind,
             target_cwd,
             migration_context,
+            ..
         } => {
             let wire_goal = compose_wire_goal(
                 &clean_goal,
@@ -946,8 +1256,17 @@ pub(crate) async fn dispatch_bot(
                 .unwrap_or_default();
             let is_busy =
                 prepared.info.status != AgentSessionStatus::Idle || !open_on_bot.is_empty();
-            let wire_goal = compose_wire_goal(&clean_goal, None, source_context.as_deref());
-            if !valid_goal(&wire_goal) {
+            let pending_handoff_ms = prepared.pending_handoff.as_ref().map(|h| h.created_ms);
+            let base_wire_goal = compose_wire_goal(&clean_goal, None, source_context.as_deref());
+            let immediate_wire_goal = compose_wire_goal(
+                &clean_goal,
+                prepared
+                    .pending_handoff
+                    .as_ref()
+                    .map(|h| h.context.as_str()),
+                source_context.as_deref(),
+            );
+            if !valid_goal(&immediate_wire_goal) {
                 return Err(api_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
@@ -963,7 +1282,7 @@ pub(crate) async fn dispatch_bot(
                     Some(&bot_asid),
                     prepared.pending_role_block.as_deref(),
                     &clean_goal,
-                    wire_goal,
+                    immediate_wire_goal,
                     effective_cwd,
                     body.attachments,
                     body.computer_ids,
@@ -976,6 +1295,10 @@ pub(crate) async fn dispatch_bot(
                 )
                 .await
                 .map_err(map_task_err)?;
+                if let Some(created_ms) = pending_handoff_ms {
+                    let _ =
+                        store::clear_pending_handoff(&state.db, &bot_asid, Some(created_ms)).await;
+                }
                 if let (Some(mgr), Some(ref src)) = (&source_manager, &source_asid) {
                     let notice =
                         format_assignment_notice(&updated_bot.name, &bot_asid, &clean_goal, None);
@@ -1067,7 +1390,7 @@ pub(crate) async fn dispatch_bot(
             // Busy path 2: Different caller session (or standalone) -> enqueue FIFO for this Bot.
             let queued = QueuedBotDispatch {
                 clean_goal: clean_goal.clone(),
-                wire_goal,
+                wire_goal: base_wire_goal,
                 cwd: effective_cwd,
                 attachments: body.attachments,
                 computer_ids: body.computer_ids,
@@ -1285,7 +1608,14 @@ pub(crate) async fn drain_one(state: &AppState, bot_id: &str) -> bool {
             if prepared.info.status != AgentSessionStatus::Idle || !open.is_empty() {
                 return false;
             }
-            launch_bot_task_locked(
+            let pending_handoff_ms = prepared.pending_handoff.as_ref().map(|h| h.created_ms);
+            let wire_goal = match prepared.pending_handoff.as_ref() {
+                Some(h) if !h.context.trim().is_empty() => {
+                    format!("{}\n\n{}", queued.wire_goal, h.context)
+                }
+                _ => queued.wire_goal.clone(),
+            };
+            let launched = launch_bot_task_locked(
                 state,
                 &prepared.bot,
                 &prepared.manager,
@@ -1293,7 +1623,7 @@ pub(crate) async fn drain_one(state: &AppState, bot_id: &str) -> bool {
                 Some(&bot_asid),
                 prepared.pending_role_block.as_deref(),
                 &queued.clean_goal,
-                queued.wire_goal.clone(),
+                wire_goal,
                 queued.cwd.clone(),
                 queued.attachments.clone(),
                 queued.computer_ids.clone(),
@@ -1306,13 +1636,21 @@ pub(crate) async fn drain_one(state: &AppState, bot_id: &str) -> bool {
             )
             .await
             .map(|_| ())
-            .map_err(map_task_err)
+            .map_err(map_task_err);
+            if launched.is_ok() {
+                if let Some(created_ms) = pending_handoff_ms {
+                    let _ =
+                        store::clear_pending_handoff(&state.db, &bot_asid, Some(created_ms)).await;
+                }
+            }
+            launched
         }
         Ok(HomeLookup::NeedsCreate {
             manager,
             agent_kind,
             target_cwd,
             migration_context,
+            ..
         }) => {
             let wire_goal = if let Some(mig) = migration_context.as_deref() {
                 format!("{}\n\n{mig}", queued.wire_goal)

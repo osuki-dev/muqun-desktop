@@ -1368,7 +1368,11 @@ async fn asset_response(
     headers: HeaderMap,
     download: bool,
 ) -> ApiResult<Response> {
-    require_device(&state, &headers)?;
+    let caller = crate::platform::http::require_device_or_peer(&state, &headers)?;
+    let is_peer_gateway = caller.kind == crate::connectivity::authority::DeviceKind::Gateway;
+    if is_peer_gateway && !state.peers.accepts_delegations() {
+        return Err(crate::platform::http::peer_forbidden());
+    }
 
     let mut entry = lock_assets(&state)?.get(&asset_id);
     // An image agent text embeds by path, which this gateway resolved for a
@@ -1381,7 +1385,7 @@ async fn asset_response(
             return serve_message_image(asset_id, image, download, headers).await;
         }
     }
-    if entry.is_none() {
+    if entry.is_none() && !is_peer_gateway {
         // Cold start: the app may hold an id from before a restart, so rebuild
         // the index from the live sessions once before answering. Uploads
         // are not under any pane's cwd -- they are the gateway's own
@@ -2480,6 +2484,92 @@ mod tests {
     }
 
     #[test]
+    fn preview_lookup_roots_resolve_home_and_symlinked_skill_files_while_blocking_private_paths() {
+        let base = asset_test_dir("skill-preview");
+        let home = base.join("home");
+        let workspace = home.join("workspace");
+        let extra_repo = base.join("extra-skill-repo");
+        let outside = base.join("outside");
+        let direct_skill = home.join(".agents/skills/release-checklist/SKILL.md");
+        let home_repo_skill = home.join("repos/skills/linked-home/SKILL.md");
+        let candidate_skill = extra_repo.join("linked-candidate/SKILL.md");
+        let outside_skill = outside.join("escape/SKILL.md");
+
+        for p in [
+            &workspace,
+            direct_skill.parent().unwrap(),
+            home_repo_skill.parent().unwrap(),
+            candidate_skill.parent().unwrap(),
+            outside_skill.parent().unwrap(),
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(&direct_skill, b"# Release Checklist\n").unwrap();
+        std::fs::write(&home_repo_skill, b"# Linked Home Skill\n").unwrap();
+        std::fs::write(&candidate_skill, b"# Linked Candidate Skill\n").unwrap();
+        std::fs::write(&outside_skill, b"# Outside Skill\n").unwrap();
+
+        let scan_roots = vec![AssetRoot {
+            path: workspace,
+            session_id: "default".into(),
+            workspace_id: Some("wA".into()),
+            tab_id: None,
+            pane_id: None,
+        }];
+        let roots = preview_lookup_roots(scan_roots, "default", Some(&home), [extra_repo.clone()]);
+
+        let direct = asset_entry_for_path(&direct_skill.to_string_lossy(), &roots)
+            .expect("direct ~/.agents/skills/<name>/SKILL.md should resolve");
+        assert_eq!(direct.name, "SKILL.md");
+        assert_eq!(direct.path, std::fs::canonicalize(&direct_skill).unwrap());
+
+        #[cfg(unix)]
+        {
+            let link_home = home.join(".agents/skills/linked-home/SKILL.md");
+            std::fs::create_dir_all(link_home.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&home_repo_skill, &link_home).unwrap();
+            let resolved_home = asset_entry_for_path(&link_home.to_string_lossy(), &roots)
+                .expect("symlinked skill inside home should resolve");
+            assert_eq!(
+                resolved_home.path,
+                std::fs::canonicalize(&home_repo_skill).unwrap()
+            );
+
+            let link_candidate = home.join(".agents/skills/linked-candidate/SKILL.md");
+            std::fs::create_dir_all(link_candidate.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&candidate_skill, &link_candidate).unwrap();
+            let resolved_candidate =
+                asset_entry_for_path(&link_candidate.to_string_lossy(), &roots)
+                    .expect("symlinked skill inside candidate root should resolve");
+            assert_eq!(
+                resolved_candidate.path,
+                std::fs::canonicalize(&candidate_skill).unwrap()
+            );
+
+            let link_escape = home.join(".agents/skills/escape/SKILL.md");
+            std::fs::create_dir_all(link_escape.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_skill, &link_escape).unwrap();
+            assert!(
+                asset_entry_for_path(&link_escape.to_string_lossy(), &roots).is_none(),
+                "symlink escaping home and candidate roots must be blocked"
+            );
+        }
+
+        // Gateway private config/state files must still be refused even when included in roots.
+        let cfg_dir = crate::platform::store::config_dir().unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let private_file = cfg_dir.join(format!("secret-skill-test-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&private_file, b"{}").unwrap();
+        let roots_with_cfg = preview_lookup_roots(roots, "default", Some(&home), [cfg_dir.clone()]);
+        assert!(
+            asset_entry_for_path(&private_file.to_string_lossy(), &roots_with_cfg).is_none(),
+            "gateway private paths must remain blocked"
+        );
+        std::fs::remove_file(&private_file).ok();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn an_exact_path_lookup_answers_one_asset_or_none_and_never_leaves_the_roots() {
         let base = asset_test_dir("lookup");
         let workspace = base.join("workspace");
@@ -2721,5 +2811,55 @@ mod tests {
         }
         assert_eq!(index.roots.len(), before);
         assert_eq!(index.roots.len(), index.roots_order.len());
+    }
+    #[tokio::test]
+    async fn peer_gateway_asset_content_respects_delegation_and_missing_assets() {
+        let root = asset_test_dir("peer-trust");
+        let path = root.join("report.md");
+        std::fs::write(&path, b"# report\n").unwrap();
+        let entry = test_asset_entry(&path, &root, 1_000);
+        let state = asset_listing_state(vec![entry.clone()]);
+        state
+            .devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("peer-1", "peer-token"));
+
+        assert!(state.peers.accepts_delegations());
+        let response = asset_content(
+            State(state.clone()),
+            Path(entry.id.clone()),
+            bearer_headers("peer-token"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"# report\n");
+
+        state.peers.set_accepts_delegations(false).unwrap();
+        let denied = asset_content(
+            State(state.clone()),
+            Path(entry.id.clone()),
+            bearer_headers("peer-token"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+        assert_eq!(denied.1["error"]["code"], "peer_forbidden");
+
+        state.peers.set_accepts_delegations(true).unwrap();
+        let missing = asset_content(
+            State(state),
+            Path("as_unknown_asset".into()),
+            bearer_headers("peer-token"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

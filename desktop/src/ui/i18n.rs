@@ -6,7 +6,11 @@
 
 use crate::config::Language;
 
-include!(concat!(env!("OUT_DIR"), "/i18n.rs"));
+#[allow(dead_code)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/i18n.rs"));
+}
+use generated::*;
 
 pub static I18N: rune_i18n::I18n = rune_i18n::I18n::new(&CATALOG);
 

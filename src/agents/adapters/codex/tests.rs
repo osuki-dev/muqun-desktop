@@ -1927,3 +1927,73 @@ async fn codex_compact_command_uses_native_rpc_and_rejects_arguments_and_deliver
         assert!(fixture.requests.try_recv().is_err());
     }
 }
+
+#[tokio::test]
+async fn codex_move_session_updates_directory_and_sends_cwd_on_next_turn_start() {
+    let target_dir = tempfile::tempdir().unwrap();
+    let canonical_target = std::fs::canonicalize(target_dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let seen_turn_cwds = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let seen_clone = seen_turn_cwds.clone();
+    let mut fixture = Fixture::new(move |request| match request["method"].as_str().unwrap() {
+        "thread/start" | "thread/read" | "thread/resume" => {
+            json!({"thread": golden()["thread"]})
+        }
+        "turn/start" => {
+            seen_clone
+                .lock()
+                .unwrap()
+                .push(request["params"]["cwd"].as_str().map(str::to_owned));
+            json!({"turn": {"id": "turn-moved-1"}})
+        }
+        other => panic!("unexpected method {other}"),
+    })
+    .await;
+    fixture.ready().await;
+    let driver = CodexDriver::new(fixture.client.clone());
+    let created = driver.create_session(None, None, None).await.unwrap();
+    let id = created.asid.0.clone();
+    assert_eq!(fixture.next().await["method"], "thread/start");
+
+    // Relative path is rejected as InvalidRequest; missing path is WorkspaceMissing.
+    assert!(matches!(
+        driver.move_session(&id, "relative/dir").await,
+        Err(AgentError::InvalidRequest(_))
+    ));
+    let missing_target =
+        std::env::temp_dir().join(format!("nonexistent-muqun-codex-{}", uuid::Uuid::new_v4()));
+    assert!(matches!(
+        driver
+            .move_session(&id, &missing_target.to_string_lossy())
+            .await,
+        Err(AgentError::WorkspaceMissing(_))
+    ));
+
+    // Moving an idle thread updates projected `get_session().directory`.
+    driver
+        .move_session(&id, &canonical_target)
+        .await
+        .expect("move_session succeeds");
+    assert_eq!(fixture.next().await["method"], "thread/read");
+
+    let info = driver.get_session(&id).await.unwrap();
+    assert_eq!(fixture.next().await["method"], "thread/read");
+    assert_eq!(info.directory.as_deref(), Some(canonical_target.as_str()));
+
+    // Next turn carries `cwd` on `turn/start`, and a following turn clears the one-shot `next_cwds`.
+    driver
+        .send_prompt(&id, "hello from moved workspace", &[], None)
+        .await
+        .unwrap();
+    assert_eq!(fixture.next().await["method"], "turn/start");
+    driver
+        .send_prompt(&id, "second turn", &[], None)
+        .await
+        .unwrap();
+    assert_eq!(fixture.next().await["method"], "turn/start");
+
+    let recorded = seen_turn_cwds.lock().unwrap().clone();
+    assert_eq!(recorded, vec![Some(canonical_target), None]);
+}

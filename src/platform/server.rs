@@ -271,6 +271,7 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
         preview_cache: Arc::default(),
         mcp_tokens: Arc::new(crate::mcp::tokens_sqlite::SqliteTokenStore::new(db.clone())),
         mcp_hub,
+        agent_messaging: Arc::default(),
         fleet: Arc::default(),
         peers,
         tasks,

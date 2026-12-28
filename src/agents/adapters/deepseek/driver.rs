@@ -79,6 +79,7 @@ pub struct DeepseekDriver {
     /// calls consume successive disjoint pages.
     history: tokio::sync::Mutex<()>,
     cursors: std::sync::Mutex<HistoryCursors>,
+    cwd_overrides: std::sync::Mutex<HashMap<String, String>>,
     skills_available: AtomicBool,
     commands_available: AtomicBool,
     #[cfg(test)]
@@ -91,6 +92,7 @@ impl DeepseekDriver {
             client: Arc::new(DeepseekClient::new(endpoint)),
             history: tokio::sync::Mutex::new(()),
             cursors: std::sync::Mutex::new(HistoryCursors::default()),
+            cwd_overrides: std::sync::Mutex::new(HashMap::new()),
             skills_available: AtomicBool::new(false),
             commands_available: AtomicBool::new(false),
             #[cfg(test)]
@@ -108,9 +110,23 @@ impl DeepseekDriver {
             client: Arc::new(client),
             history: tokio::sync::Mutex::new(()),
             cursors: std::sync::Mutex::new(HistoryCursors::default()),
+            cwd_overrides: std::sync::Mutex::new(HashMap::new()),
             skills_available: AtomicBool::new(false),
             commands_available: AtomicBool::new(false),
             balance_override: None,
+        }
+    }
+
+    fn apply_cwd_override(&self, info: &mut AgentSessionInfo) {
+        if let Some(override_dir) = self
+            .cwd_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&info.asid.0)
+            .cloned()
+        {
+            info.directory = Some(override_dir.clone());
+            info.git_info = crate::agents::domain::session::inspect_session_git_info(&override_dir);
         }
     }
 
@@ -355,6 +371,10 @@ impl AgentPort for DeepseekDriver {
         Box::pin(async { Ok(super::account_limits::read_account_limits(None).await) })
     }
 
+    fn invalidate_account_limits(&self) {
+        crate::agents::adapters::nexus_limits::invalidate_cache();
+    }
+
     fn probe(&self) -> AgentFuture<'_, bool> {
         Box::pin(async move {
             let Ok(req_client) = reqwest::Client::builder()
@@ -403,6 +423,9 @@ impl AgentPort for DeepseekDriver {
                 .filter_map(mapper::map_session)
                 .filter(|s| query.keeps_parent(s.parent_id.as_deref()))
                 .collect();
+            for session in &mut sessions {
+                self.apply_cwd_override(session);
+            }
             if let Some(dir) = query.directory.as_deref().map(|d| d.trim_end_matches('/')) {
                 sessions.retain(|s| {
                     s.directory
@@ -515,8 +538,38 @@ impl AgentPort for DeepseekDriver {
             }
             let mut info = mapper::map_session(&summary)
                 .ok_or_else(|| AgentError::Protocol("session summary is unreadable".to_string()))?;
+            self.apply_cwd_override(&mut info);
             super::child_usage::roll_up(&summaries, std::slice::from_mut(&mut info)).await;
             Ok(info)
+        })
+    }
+
+    fn move_session<'a>(&'a self, session_id: &'a str, directory: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            let trimmed = directory.trim();
+            if trimmed.is_empty() || !std::path::Path::new(trimmed).is_absolute() {
+                return Err(AgentError::InvalidRequest(
+                    "DeepSeek move_session directory must be an absolute path".into(),
+                ));
+            }
+            let path = std::path::Path::new(trimmed);
+            if !path.is_dir() {
+                return Err(AgentError::WorkspaceMissing(trimmed.to_owned()));
+            }
+            let info = self.get_session(session_id).await?;
+            if info.status == AgentSessionStatus::Busy {
+                return Err(AgentError::InvalidRequest(
+                    "cannot move a running DeepSeek session".into(),
+                ));
+            }
+            let normalized = std::fs::canonicalize(path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| trimmed.to_owned());
+            self.cwd_overrides
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_id.to_owned(), normalized);
+            Ok(())
         })
     }
 
@@ -552,6 +605,15 @@ impl AgentPort for DeepseekDriver {
     fn interrupt<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             self.client.cancel(session_id).await?;
+            Ok(())
+        })
+    }
+
+    fn release_session_runtime<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(error) = self.client.cancel(session_id).await {
+                tracing::debug!(session_id, %error, "deepseek release cancel ignored");
+            }
             Ok(())
         })
     }
@@ -1433,6 +1495,7 @@ mod tests {
             client: Arc::new(client),
             history: tokio::sync::Mutex::new(()),
             cursors: std::sync::Mutex::new(HistoryCursors::default()),
+            cwd_overrides: std::sync::Mutex::new(HashMap::new()),
             skills_available: AtomicBool::new(false),
             commands_available: AtomicBool::new(false),
             balance_override: None,
