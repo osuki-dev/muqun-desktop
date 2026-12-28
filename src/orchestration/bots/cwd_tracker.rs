@@ -488,6 +488,9 @@ fn infer_workspace_root_with_config(
     if !candidate.is_absolute() {
         return None;
     }
+    if crate::agents::domain::session::is_fs_path_stalled(candidate) {
+        return None;
+    }
     // Check raw path first so symlinks inside `.agents/skills/...` are rejected.
     if is_ignored_with_config(candidate, cfg) {
         return None;

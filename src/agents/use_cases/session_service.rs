@@ -138,9 +138,7 @@ impl SessionService {
 
     fn overlay_git_info(&self, info: &mut AgentSessionInfo) {
         if let Some(dir) = info.directory.as_deref() {
-            if std::path::Path::new(dir).exists() {
-                info.git_info = crate::agents::domain::session::inspect_session_git_info(dir);
-            }
+            info.git_info = crate::agents::domain::session::inspect_session_git_info(dir);
         }
     }
 

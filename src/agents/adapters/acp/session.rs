@@ -2192,17 +2192,38 @@ impl<P: AcpProvider> AcpDriver<P> {
             Some(names) => names,
             None => {
                 let scan = cwd.clone();
-                let Ok(names) = tokio::task::spawn_blocking(move || {
-                    let home = dirs::home_dir();
-                    super::skills::skill_names(layout, &scan, home.as_deref(), |key| {
-                        std::env::var_os(key)
-                    })
-                })
-                .await
-                else {
-                    return;
+                let stalled = crate::agents::domain::session::is_fs_path_stalled(&scan);
+                let found = if stalled {
+                    tokio::time::timeout(
+                        Duration::from_millis(500),
+                        tokio::task::spawn_blocking(move || {
+                            let home = dirs::home_dir();
+                            let fallback = home.clone().unwrap_or_default();
+                            super::skills::skill_names(layout, &fallback, home.as_deref(), |key| {
+                                std::env::var_os(key)
+                            })
+                        }),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+                } else {
+                    tokio::time::timeout(
+                        Duration::from_millis(500),
+                        tokio::task::spawn_blocking(move || {
+                            let home = dirs::home_dir();
+                            super::skills::skill_names(layout, &scan, home.as_deref(), |key| {
+                                std::env::var_os(key)
+                            })
+                        }),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
                 };
-                let names = Arc::new(names);
+                let names = Arc::new(found);
                 let mut cache = self.skill_names.lock().unwrap();
                 if cache.len() >= MAX_SKILL_SCANS && !cache.contains_key(&cwd) {
                     cache.clear();
