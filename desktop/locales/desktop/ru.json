@@ -1557,6 +1557,7 @@
   "Pause": "Приостановить",
   "Freeze": "Заморозить",
   "Skip": "Пропустить",
+  "Skip all": "Пропустить все",
   "Retry with": "Повторить с",
   "Optional note for the agents when they resume…": "Необязательная заметка для агентов при продолжении…",
   "Shepherd action failed": "Действие Shepherd не выполнено",

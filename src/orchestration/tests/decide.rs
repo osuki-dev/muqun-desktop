@@ -787,6 +787,8 @@ fn each_takeover_of_one_task_is_its_own_action() {
 
 #[test]
 fn the_takeover_cap_fails_the_item() {
+    // When a Lead exists, a Bot exhausting takeovers escalates to the Lead
+    // instead of bypassing it straight onto the human.
     let mut state = running_run();
     state.items[1].takeovers = 3;
     let decision = decide(
@@ -798,12 +800,70 @@ fn the_takeover_cap_fails_the_item() {
         },
         10,
     );
-    assert!(decision.actions.is_empty());
-    assert!(matches!(
+    assert_eq!(decision.cause, "item_escalated");
+    assert_eq!(
+        sends_to(&decision, "lead").len(),
+        1,
+        "{:?}",
+        decision.actions
+    );
+    assert_eq!(
         find(&decision.state, "bot").status,
+        ItemStatus::Settled {
+            state: "escalated_failed".into()
+        }
+    );
+    assert_ne!(code_of(&decision.state), "item_failed");
+    // A repeated AttemptEnded for the already-escalated Bot is a no-op.
+    let again = decide(
+        &decision.state,
+        &Input::AttemptEnded {
+            task_id: "bot".into(),
+            n: 1,
+            end: AttemptEnd::Quota { resets_at_ms: None },
+        },
+        11,
+    );
+    assert!(again.actions.is_empty());
+
+    // When the Lead itself hits the takeover cap, it fails directly to the person.
+    let mut lead_cap = running_run();
+    lead_cap.items[0].takeovers = 3;
+    let lead_failed = decide(
+        &lead_cap,
+        &Input::AttemptEnded {
+            task_id: "lead".into(),
+            n: 1,
+            end: AttemptEnd::Quota { resets_at_ms: None },
+        },
+        10,
+    );
+    assert!(lead_failed.actions.is_empty());
+    assert!(matches!(
+        find(&lead_failed.state, "lead").status,
         ItemStatus::Failed { .. }
     ));
-    assert_eq!(code_of(&decision.state), "item_failed");
+    assert_eq!(code_of(&lead_failed.state), "item_failed");
+
+    // When there is no Lead at all, a Bot hitting the takeover cap fails directly.
+    let mut no_lead = run_state(vec![item("bot", Role::Bot, ItemStatus::Running)]);
+    no_lead.lead_task_id = None;
+    no_lead.items[0].takeovers = 3;
+    let bot_failed = decide(
+        &no_lead,
+        &Input::AttemptEnded {
+            task_id: "bot".into(),
+            n: 1,
+            end: AttemptEnd::Quota { resets_at_ms: None },
+        },
+        10,
+    );
+    assert!(bot_failed.actions.is_empty());
+    assert!(matches!(
+        find(&bot_failed.state, "bot").status,
+        ItemStatus::Failed { .. }
+    ));
+    assert_eq!(code_of(&bot_failed.state), "item_failed");
 }
 
 #[test]
@@ -1799,7 +1859,8 @@ fn a_failed_send_or_a_lost_review_needs_the_person() {
     let failure = ActionOutcome::Failed {
         reason: "session gone".into(),
     };
-    // The "fix it" message cannot reach the Bot.
+    // The "fix it" message cannot reach the Bot while a Lead exists: escalate
+    // to the Lead so it can delegate a replacement or handle it itself.
     let state = run_state(vec![
         item("lead", Role::Lead, ItemStatus::Running),
         with_verify(item("a", Role::Bot, ItemStatus::Running), "cargo test"),
@@ -1809,11 +1870,32 @@ fn a_failed_send_or_a_lost_review_needs_the_person() {
     let fix = decide(&settle.state, &done(&verify, verified(1)), 20);
     let send = key_of(&fix, |a| matches!(a, Action::Send { .. }));
     let lost = decide(&fix.state, &done(&send, failure.clone()), 30);
-    assert!(matches!(
+    assert_eq!(lost.cause, "item_escalated");
+    assert_eq!(sends_to(&lost, "lead").len(), 1, "{:?}", lost.actions);
+    assert_eq!(
         find(&lost.state, "a").status,
+        ItemStatus::Settled {
+            state: "escalated_failed".into()
+        }
+    );
+    assert_ne!(code_of(&lost.state), "item_failed");
+
+    // Without a Lead, an unreachable Bot still fails directly to the person.
+    let mut no_lead = run_state(vec![with_verify(
+        item("a", Role::Bot, ItemStatus::Running),
+        "cargo test",
+    )]);
+    no_lead.lead_task_id = None;
+    let settle_nl = decide(&no_lead, &settled("a", "done"), 10);
+    let verify_nl = key_of(&settle_nl, |a| matches!(a, Action::RunVerify { .. }));
+    let fix_nl = decide(&settle_nl.state, &done(&verify_nl, verified(1)), 20);
+    let send_nl = key_of(&fix_nl, |a| matches!(a, Action::Send { .. }));
+    let lost_nl = decide(&fix_nl.state, &done(&send_nl, failure.clone()), 30);
+    assert!(matches!(
+        find(&lost_nl.state, "a").status,
         ItemStatus::Failed { .. }
     ));
-    assert_eq!(code_of(&lost.state), "item_failed");
+    assert_eq!(code_of(&lost_nl.state), "item_failed");
 
     // A requirement cannot reach the Lead.
     let asked = decide(
@@ -4123,4 +4205,229 @@ fn bot_failing_claim_is_cleared_when_final_gate_or_lead_proves_it_passes_on_inte
         "Lead's passing verification claim on integrated branch must supersede Bot's failing claim"
     );
     assert_eq!(find(&lead_verified.state, "lead").fix_rounds, 0);
+}
+
+#[test]
+fn verify_failed_bot_is_superseded_by_newer_bot_delegated_during_lead_turn() {
+    let mut state = run_state(vec![
+        item("lead", Role::Lead, ItemStatus::Running),
+        with_verify(
+            item("old_bot", Role::Bot, ItemStatus::Running),
+            "cargo test",
+        ),
+    ]);
+    // Exhaust fix rounds so `old_bot` escalates to Lead as `verify_failed`.
+    for round in 0..3 {
+        let settle = decide(&state, &settled("old_bot", "done"), 10 + round);
+        let verify = key_of(&settle, |a| matches!(a, Action::RunVerify { .. }));
+        state = decide(&settle.state, &done(&verify, verified(1)), 11 + round).state;
+    }
+    assert_eq!(
+        find(&state, "old_bot").status,
+        ItemStatus::Settled {
+            state: "verify_failed".into()
+        }
+    );
+
+    // Lead delegates a replacement Bot during its turn.
+    let created = decide(
+        &state,
+        &Input::ItemCreated {
+            task_id: "new_bot".into(),
+            role: Role::Bot,
+            title: "Replacement bot".into(),
+            spec: WorkSpec::default(),
+            agent: Some(spec("fast")),
+        },
+        30,
+    );
+    // Lead ends its turn while `new_bot` is still running: `old_bot` must NOT
+    // prematurely fail onto the human.
+    let lead_ended = decide(&created.state, &settled("lead", "done"), 40);
+    assert_eq!(lead_ended.cause, "waiting_children");
+    assert_ne!(code_of(&lead_ended.state), "item_failed");
+    assert_eq!(
+        find(&lead_ended.state, "old_bot").status,
+        ItemStatus::Settled {
+            state: "verify_failed".into()
+        }
+    );
+
+    // Once `new_bot` settles `done`, `old_bot` is superseded -> `Skipped`.
+    let replacement_done = decide(&lead_ended.state, &settled("new_bot", "done"), 50);
+    assert_eq!(
+        find(&replacement_done.state, "old_bot").status,
+        ItemStatus::Skipped
+    );
+    assert_ne!(code_of(&replacement_done.state), "item_failed");
+}
+
+#[test]
+fn new_requirement_archives_stale_bot_failures_and_resets_failed_lead() {
+    // Prior-round failed and verify_failed Bots are archived as Skipped on a
+    // new human requirement, unblocking the run.
+    let state = run_state(vec![
+        item(
+            "lead",
+            Role::Lead,
+            ItemStatus::Settled {
+                state: "done".into(),
+            },
+        ),
+        item(
+            "bot1",
+            Role::Bot,
+            ItemStatus::Failed {
+                reason: "old 1".into(),
+            },
+        ),
+        item(
+            "bot2",
+            Role::Bot,
+            ItemStatus::Settled {
+                state: "verify_failed".into(),
+            },
+        ),
+    ]);
+    assert_eq!(code_of(&state), "item_failed");
+    let asked = decide(&state, &requirement("Install on my phone", false), 10);
+    assert_eq!(find(&asked.state, "bot1").status, ItemStatus::Skipped);
+    assert_eq!(find(&asked.state, "bot2").status, ItemStatus::Skipped);
+    assert_eq!(find(&asked.state, "lead").status, ItemStatus::Running);
+    assert_eq!(sends_to(&asked, "lead").len(), 1);
+    assert_ne!(code_of(&asked.state), "item_failed");
+
+    // When the Lead itself was Failed, a new requirement resets the Lead (never
+    // skips it) so the new turn runs.
+    let lead_failed = run_state(vec![
+        item(
+            "lead",
+            Role::Lead,
+            ItemStatus::Failed {
+                reason: "transient disconnect".into(),
+            },
+        ),
+        item(
+            "bot1",
+            Role::Bot,
+            ItemStatus::Failed {
+                reason: "old".into(),
+            },
+        ),
+    ]);
+    let resumed_via_req = decide(&lead_failed, &requirement("Try again", false), 20);
+    assert_eq!(
+        find(&resumed_via_req.state, "lead").status,
+        ItemStatus::Running
+    );
+    assert_eq!(
+        find(&resumed_via_req.state, "bot1").status,
+        ItemStatus::Skipped
+    );
+    assert_eq!(sends_to(&resumed_via_req, "lead").len(), 1);
+    assert_ne!(code_of(&resumed_via_req.state), "item_failed");
+
+    // Direct native-adapter LeadPromptAccepted also archives stale Bot failures
+    // and marks a previously Failed Lead as Running.
+    let accepted = decide(
+        &lead_failed,
+        &Input::LeadPromptAccepted {
+            text: "Direct follow-up".into(),
+        },
+        30,
+    );
+    assert_eq!(find(&accepted.state, "lead").status, ItemStatus::Running);
+    assert_eq!(find(&accepted.state, "bot1").status, ItemStatus::Skipped);
+    assert_ne!(code_of(&accepted.state), "item_failed");
+}
+
+#[test]
+fn skip_all_offered_for_multiple_failed_bots_and_skips_them_in_one_shot() {
+    // Only 1 failed Bot: `skip_all` is NOT offered and `SkipAllFailed` is refused.
+    let one_failed = run_state(vec![
+        item(
+            "lead",
+            Role::Lead,
+            ItemStatus::Settled {
+                state: "done".into(),
+            },
+        ),
+        item("a", Role::Bot, ItemStatus::Failed { reason: "x".into() }),
+    ]);
+    let shown_one = attention(&as_run(one_failed.clone()), &[]);
+    assert_eq!(
+        shown_one.actions,
+        vec!["retry_item", "skip_item", "cancel", "requirement"]
+    );
+    let refused = decide(&one_failed, &Input::SkipAllFailed, 10);
+    assert_eq!(refused.refused, Some("action_unavailable"));
+
+    // 2+ failed Bots: `skip_all` IS offered and skips every failed Bot in one shot.
+    let two_failed = run_state(vec![
+        item(
+            "lead",
+            Role::Lead,
+            ItemStatus::Settled {
+                state: "done".into(),
+            },
+        ),
+        item("a", Role::Bot, ItemStatus::Failed { reason: "x".into() }),
+        item("b", Role::Bot, ItemStatus::Failed { reason: "y".into() }),
+        item(
+            "c",
+            Role::Bot,
+            ItemStatus::Settled {
+                state: "done".into(),
+            },
+        ),
+    ]);
+    let shown_two = attention(&as_run(two_failed.clone()), &[]);
+    assert_eq!(
+        shown_two.actions,
+        vec![
+            "retry_item",
+            "skip_item",
+            "skip_all",
+            "cancel",
+            "requirement"
+        ]
+    );
+    let skipped = decide(&two_failed, &Input::SkipAllFailed, 20);
+    assert_eq!(skipped.refused, None);
+    assert_eq!(skipped.cause, "skip_all");
+    assert_eq!(find(&skipped.state, "a").status, ItemStatus::Skipped);
+    assert_eq!(find(&skipped.state, "b").status, ItemStatus::Skipped);
+    assert_eq!(
+        find(&skipped.state, "c").status,
+        ItemStatus::Settled {
+            state: "done".into()
+        }
+    );
+    assert_ne!(code_of(&skipped.state), "item_failed");
+
+    // If Lead is also Failed alongside 2 failed Bots, `SkipAllFailed` skips the
+    // Bots only and never skips the Lead.
+    let lead_and_bots = run_state(vec![
+        item(
+            "lead",
+            Role::Lead,
+            ItemStatus::Failed {
+                reason: "lead err".into(),
+            },
+        ),
+        item("a", Role::Bot, ItemStatus::Failed { reason: "x".into() }),
+        item("b", Role::Bot, ItemStatus::Failed { reason: "y".into() }),
+    ]);
+    let shown_both = attention(&as_run(lead_and_bots.clone()), &[]);
+    assert_eq!(
+        shown_both.actions,
+        vec!["retry_item", "skip_all", "cancel", "requirement"]
+    );
+    let skipped_bots = decide(&lead_and_bots, &Input::SkipAllFailed, 30);
+    assert!(matches!(
+        find(&skipped_bots.state, "lead").status,
+        ItemStatus::Failed { .. }
+    ));
+    assert_eq!(find(&skipped_bots.state, "a").status, ItemStatus::Skipped);
+    assert_eq!(find(&skipped_bots.state, "b").status, ItemStatus::Skipped);
 }

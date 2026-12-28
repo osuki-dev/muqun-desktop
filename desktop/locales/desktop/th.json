@@ -1557,6 +1557,7 @@
   "Pause": "หยุดชั่วคราว",
   "Freeze": "ระงับทั้งหมด",
   "Skip": "ข้าม",
+  "Skip all": "ข้ามทั้งหมด",
   "Retry with": "ลองอีกครั้งด้วย",
   "Optional note for the agents when they resume…": "บันทึกถึงเอเจนต์เมื่อทำต่อ (ไม่บังคับ)…",
   "Shepherd action failed": "การทำงานของ Shepherd ล้มเหลว",

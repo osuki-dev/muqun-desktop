@@ -197,6 +197,7 @@ pub struct MaoSubtaskView {
     pub summary: Option<String>,
     pub progress: Option<String>,
     pub updated_ms: u64,
+    pub superseded: bool,
 }
 
 impl MaoSubtaskView {

@@ -1019,6 +1019,122 @@ pub(crate) async fn verify(
     verify_item(state, run, key, None, command, limit).await
 }
 
+async fn run_verify_target(
+    state: &AppState,
+    run: &Run,
+    reference: &str,
+    existing: Option<Task>,
+    place: &feed::Workspace,
+    command: &str,
+    limit: std::time::Duration,
+) -> Result<(String, i32), ActionOutcome> {
+    // Armed before dispatch so an abort after the command task row is recorded
+    // in SQLite (while terminal typing or initial poll is still in flight)
+    // still cancels the spawned command.
+    let mut guard = CancelOnDrop::by_reference(state, owner(run), &run.id, reference);
+    let id = match existing {
+        Some(task) => task.id,
+        None => {
+            let started = match &place.machine {
+                None => state
+                    .tasks
+                    .run(
+                        state,
+                        requested(run),
+                        RunRequest {
+                            cwd: Path::new(&place.cwd).to_path_buf(),
+                            command: command.to_owned(),
+                            timeout: std::time::Duration::ZERO,
+                            client_ref: Some(reference.to_owned()),
+                            name: None,
+                            ready: None,
+                        },
+                    )
+                    .await
+                    .map(|handle| handle.task.id),
+                Some(machine) => state
+                    .tasks
+                    .run_on(
+                        state,
+                        requested(run),
+                        machine,
+                        command.to_owned(),
+                        Some(place.cwd.clone()),
+                        std::time::Duration::ZERO,
+                        None,
+                        None,
+                        Some(reference.to_owned()),
+                    )
+                    .await
+                    .map(|remote| TaskId(remote.task.task_id)),
+            };
+            match started {
+                Ok(id) => id,
+                Err(error) => {
+                    guard.disarm();
+                    return Err(failed(format!(
+                        "the verification could not be run where the work is: {error}"
+                    )));
+                }
+            }
+        }
+    };
+    guard.set_task(id.clone());
+    let task = loop {
+        let task = match state.tasks.task(&id).await {
+            Ok(Some(task)) => task,
+            _ => return Err(failed("the verification's task could not be read")),
+        };
+        if task.state.is_terminal() {
+            break task;
+        }
+        // The limit counts from the command's start, also for a command
+        // found already running.
+        let ends_ms = task.created_ms.saturating_add(limit.as_millis() as u64);
+        let left = ends_ms.saturating_sub(crate::tasks::domain::now_ms());
+        if left == 0 {
+            match state.tasks.cancel(state, &owner(run), &id).await {
+                Ok(_) | Err(TaskError::NotFound) => drop(guard.disarm()),
+                // The guard asks again when it is dropped.
+                Err(error) => {
+                    tracing::warn!(task = %id.0, %error, "a timed-out check was not stopped")
+                }
+            }
+            return Err(ActionOutcome::Verified {
+                exit_code: TIMED_OUT,
+                fingerprint: None,
+                changed: false,
+                task_id: id.0,
+            });
+        }
+        let wait = std::time::Duration::from_millis(left).clamp(
+            std::time::Duration::from_secs(1),
+            crate::tasks::run_command::MAX_WAIT,
+        );
+        match state.tasks.wait(state, &owner(run), &id, wait).await {
+            Ok(waited) if waited.task.state.is_terminal() => {
+                let mut task = task;
+                task.state = waited.task.state;
+                task.exit_code = task.exit_code.or(waited.task.exit_code);
+                break match state.tasks.task(&id).await {
+                    Ok(Some(now)) if now.exit_code.is_some() => now,
+                    _ => task,
+                };
+            }
+            Ok(_) => {}
+            Err(error) => return Err(failed(error.to_string())),
+        }
+    };
+    guard.disarm();
+    let Some(exit_code) = task
+        .exit_code
+        .filter(|_| task.state != TaskState::Cancelled)
+    else {
+        return Err(failed("the verification ended without an exit code"));
+    };
+    Ok((id.0, exit_code))
+}
+
 pub(crate) async fn verify_item(
     state: &AppState,
     run: &Run,
@@ -1031,6 +1147,81 @@ pub(crate) async fn verify_item(
     let command = &gate_command(raw_command);
     if let Err(error) = stop_earlier_copies(state, run, key).await {
         return failed(format!("an earlier check could not be stopped: {error}"));
+    }
+    if key.starts_with("recheck/") {
+        if let Some(item_id) = item.map(str::trim).filter(|s| !s.is_empty()) {
+            let targets = feed::recheck_targets(state, run, item_id).await;
+            let mut first_verified: Option<ActionOutcome> = None;
+            let mut last_outcome: Option<ActionOutcome> = None;
+            for (idx, target) in targets.into_iter().enumerate() {
+                let sub_key = if idx == 0 {
+                    key.to_owned()
+                } else {
+                    format!("{key}/lead")
+                };
+                let reference = kernel_store::effect_ref(&run.id, &sub_key);
+                let existing = match state
+                    .tasks
+                    .kernel_created(&reference, &run.id, TaskKind::Command, &owner(run))
+                    .await
+                {
+                    Ok(existing) => existing,
+                    Err(error) => {
+                        return failed(format!("the run's commands could not be read: {error}"))
+                    }
+                };
+                let reattached = existing.is_some();
+                let before = if reattached {
+                    None
+                } else {
+                    feed::fingerprint_at(state, run, &target.place).await
+                };
+                match run_verify_target(
+                    state,
+                    run,
+                    &reference,
+                    existing,
+                    &target.place,
+                    command,
+                    limit,
+                )
+                .await
+                {
+                    Ok((task_id, exit_code)) => {
+                        let after = feed::fingerprint_at(state, run, &target.place).await;
+                        let changed = reattached || before != after;
+                        let outcome = ActionOutcome::Verified {
+                            exit_code,
+                            fingerprint: if changed { None } else { after },
+                            changed,
+                            task_id,
+                        };
+                        if exit_code == 0 {
+                            return outcome;
+                        }
+                        if first_verified.is_none() {
+                            first_verified = Some(outcome.clone());
+                        }
+                        last_outcome = Some(outcome);
+                    }
+                    Err(outcome) => {
+                        if matches!(
+                            outcome,
+                            ActionOutcome::Verified {
+                                exit_code: TIMED_OUT,
+                                ..
+                            }
+                        ) {
+                            return outcome;
+                        }
+                        last_outcome = Some(outcome);
+                    }
+                }
+            }
+            return first_verified
+                .or(last_outcome)
+                .unwrap_or_else(|| failed("the verification could not be run"));
+        }
     }
     let targets = feed::verify_targets(state, run, item, raw_command).await;
     let mut existing_tasks = Vec::with_capacity(targets.len());
@@ -1063,111 +1254,13 @@ pub(crate) async fn verify_item(
     let mut last_id = String::new();
     for (target, (reference, existing)) in targets.into_iter().zip(existing_tasks) {
         let place = target.place;
-        // Armed before dispatch so an abort after the command task row is recorded
-        // in SQLite (while terminal typing or initial poll is still in flight)
-        // still cancels the spawned command.
-        let mut guard = CancelOnDrop::by_reference(state, owner(run), &run.id, &reference);
-        let id = match existing {
-            Some(task) => task.id,
-            None => {
-                let started = match &place.machine {
-                    None => state
-                        .tasks
-                        .run(
-                            state,
-                            requested(run),
-                            RunRequest {
-                                cwd: Path::new(&place.cwd).to_path_buf(),
-                                command: command.to_owned(),
-                                timeout: std::time::Duration::ZERO,
-                                client_ref: Some(reference.clone()),
-                                name: None,
-                                ready: None,
-                            },
-                        )
-                        .await
-                        .map(|handle| handle.task.id),
-                    Some(machine) => state
-                        .tasks
-                        .run_on(
-                            state,
-                            requested(run),
-                            machine,
-                            command.to_owned(),
-                            Some(place.cwd.clone()),
-                            std::time::Duration::ZERO,
-                            None,
-                            None,
-                            Some(reference.clone()),
-                        )
-                        .await
-                        .map(|remote| TaskId(remote.task.task_id)),
-                };
-                match started {
-                    Ok(id) => id,
-                    Err(error) => {
-                        guard.disarm();
-                        return failed(format!(
-                            "the verification could not be run where the work is: {error}"
-                        ));
-                    }
-                }
-            }
-        };
-        guard.set_task(id.clone());
-        let task = loop {
-            let task = match state.tasks.task(&id).await {
-                Ok(Some(task)) => task,
-                _ => return failed("the verification's task could not be read"),
+        let (task_id, exit_code) =
+            match run_verify_target(state, run, &reference, existing, &place, command, limit).await
+            {
+                Ok(result) => result,
+                Err(outcome) => return outcome,
             };
-            if task.state.is_terminal() {
-                break task;
-            }
-            // The limit counts from the command's start, also for a command
-            // found already running.
-            let ends_ms = task.created_ms.saturating_add(limit.as_millis() as u64);
-            let left = ends_ms.saturating_sub(crate::tasks::domain::now_ms());
-            if left == 0 {
-                match state.tasks.cancel(state, &owner(run), &id).await {
-                    Ok(_) | Err(TaskError::NotFound) => drop(guard.disarm()),
-                    // The guard asks again when it is dropped.
-                    Err(error) => {
-                        tracing::warn!(task = %id.0, %error, "a timed-out check was not stopped")
-                    }
-                }
-                return ActionOutcome::Verified {
-                    exit_code: TIMED_OUT,
-                    fingerprint: None,
-                    changed: false,
-                    task_id: id.0,
-                };
-            }
-            let wait = std::time::Duration::from_millis(left).clamp(
-                std::time::Duration::from_secs(1),
-                crate::tasks::run_command::MAX_WAIT,
-            );
-            match state.tasks.wait(state, &owner(run), &id, wait).await {
-                Ok(waited) if waited.task.state.is_terminal() => {
-                    let mut task = task;
-                    task.state = waited.task.state;
-                    task.exit_code = task.exit_code.or(waited.task.exit_code);
-                    break match state.tasks.task(&id).await {
-                        Ok(Some(now)) if now.exit_code.is_some() => now,
-                        _ => task,
-                    };
-                }
-                Ok(_) => {}
-                Err(error) => return failed(error.to_string()),
-            }
-        };
-        guard.disarm();
-        let Some(exit_code) = task
-            .exit_code
-            .filter(|_| task.state != TaskState::Cancelled)
-        else {
-            return failed("the verification ended without an exit code");
-        };
-        last_id = id.0.clone();
+        last_id = task_id;
         if exit_code != 0 {
             let after = if item.is_none() {
                 feed::fingerprint_of(state, run).await

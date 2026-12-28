@@ -1557,6 +1557,7 @@
   "Pause": "Pausar",
   "Freeze": "Congelar",
   "Skip": "Omitir",
+  "Skip all": "Omitir todo",
   "Retry with": "Reintentar con",
   "Optional note for the agents when they resume…": "Nota opcional para los agentes al reanudar…",
   "Shepherd action failed": "Falló la acción de Shepherd",

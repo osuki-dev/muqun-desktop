@@ -1557,6 +1557,7 @@
   "Pause": "一時停止",
   "Freeze": "凍結",
   "Skip": "スキップ",
+  "Skip all": "すべてスキップ",
   "Retry with": "次で再試行",
   "Optional note for the agents when they resume…": "再開時にエージェントへ伝えるメモ（任意）…",
   "Shepherd action failed": "Shepherd の操作に失敗しました",

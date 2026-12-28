@@ -68,6 +68,10 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
             post(commands::skip_item),
         )
         .route(
+            "/api/orchestrations/{id}/items/skip-all",
+            post(commands::skip_all_failed),
+        )
+        .route(
             "/api/orchestrations/{id}/requirement",
             post(intake::requirement),
         )

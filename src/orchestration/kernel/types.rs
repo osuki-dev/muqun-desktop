@@ -230,6 +230,10 @@ pub(crate) struct Gates {
     /// Lead turns begun in the run; only grows.
     #[serde(skip_serializing_if = "is_zero")]
     pub lead_turns: u32,
+    /// Snapshot of `items.len()` when a Bot item escalated to `verify_failed`,
+    /// so newer Bot sub-tasks delegated afterwards can supersede it cleanly.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verify_escalations: Vec<VerifyEscalation>,
 }
 
 impl Gates {
@@ -341,6 +345,12 @@ pub(crate) struct FailingClaim {
 pub(crate) struct FailedAgent {
     pub task_id: String,
     pub agent: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VerifyEscalation {
+    pub task_id: String,
+    pub items_len: usize,
 }
 
 /// A verification run waiting for its answer; `id` is the tag of its key.
@@ -506,6 +516,7 @@ pub(crate) enum Input {
     SkipItem {
         task_id: String,
     },
+    SkipAllFailed,
     ItemCreated {
         task_id: String,
         role: Role,

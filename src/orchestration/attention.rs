@@ -25,7 +25,7 @@ pub(crate) struct Attention {
     pub state: &'static str,
     pub line: String,
     /// What the user may do now: `pause`, `freeze`, `resume`, `approve`,
-    /// `rework`, `cancel`, `retry_item`, `skip_item`, `requirement`.
+    /// `rework`, `cancel`, `retry_item`, `skip_item`, `skip_all`, `requirement`.
     pub actions: Vec<&'static str>,
     /// Which situation `line` describes, so a client can show its own text.
     pub code: &'static str,
@@ -372,10 +372,20 @@ fn decided_by_state(state: &RunState) -> Option<Attention> {
     // The Lead cannot be skipped: nothing would be left to finish the run.
     let is_lead =
         failed.role == Role::Lead || state.lead_task_id.as_deref() == Some(&failed.task_id);
-    let actions: &[&'static str] = if is_lead {
-        &["retry_item", "cancel"]
-    } else {
-        &["retry_item", "skip_item", "cancel"]
+    let failed_bots = state
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(item.status, ItemStatus::Failed { .. })
+                && item.role != Role::Lead
+                && state.lead_task_id.as_deref() != Some(item.task_id.as_str())
+        })
+        .count();
+    let actions: &[&'static str] = match (is_lead, failed_bots > 1) {
+        (true, true) => &["retry_item", "skip_all", "cancel"],
+        (true, false) => &["retry_item", "cancel"],
+        (false, true) => &["retry_item", "skip_item", "skip_all", "cancel"],
+        (false, false) => &["retry_item", "skip_item", "cancel"],
     };
     Some(make(
         "needs_you",

@@ -1557,6 +1557,7 @@
   "Pause": "暂停",
   "Freeze": "冻结",
   "Skip": "跳过",
+  "Skip all": "全部跳过",
   "Retry with": "改用以下重试",
   "Optional note for the agents when they resume…": "恢复时给智能体的备注（可选）…",
   "Shepherd action failed": "Shepherd 操作失败",

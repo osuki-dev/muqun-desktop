@@ -512,6 +512,57 @@ pub(crate) struct VerifyTarget {
     pub owners: Vec<(String, String)>,
 }
 
+/// Resolve the ordered workspaces to check for a `"recheck"` of a `Role::Bot`
+/// item after the Lead's turn:
+/// - If the Bot's local workspace directory is missing on disk and the Lead's
+///   workspace exists, run directly in the Lead's workspace.
+/// - If the Bot's workspace exists and differs from the Lead's workspace (e.g.
+///   an isolated child worktree), check the Bot's workspace first and include
+///   the Lead's workspace as a fallback so fixing the issue in the main
+///   workspace passes the recheck.
+/// - Otherwise check only the item's own workspace.
+pub(crate) async fn recheck_targets(
+    state: &AppState,
+    run: &Run,
+    item_id: &str,
+) -> Vec<VerifyTarget> {
+    let bot_place = item_workspace(state, run, Some(item_id)).await;
+    let lead_place = workspace(state, run).await;
+    let item = run.state.items.iter().find(|it| it.task_id == item_id);
+    let title = item
+        .map(|it| it.title.trim().to_owned())
+        .unwrap_or_default();
+    let owners = vec![(item_id.to_owned(), title)];
+    let is_bot = item.is_some_and(|it| it.role == super::types::Role::Bot);
+    if !is_bot || bot_place == lead_place {
+        return vec![VerifyTarget {
+            place: bot_place,
+            owners,
+        }];
+    }
+    let bot_missing_locally =
+        bot_place.machine.is_none() && !std::path::Path::new(&bot_place.cwd).is_dir();
+    let lead_exists =
+        lead_place.machine.is_some() || std::path::Path::new(&lead_place.cwd).is_dir();
+    if bot_missing_locally && lead_exists {
+        return vec![VerifyTarget {
+            place: lead_place,
+            owners,
+        }];
+    }
+    let mut targets = vec![VerifyTarget {
+        place: bot_place,
+        owners: owners.clone(),
+    }];
+    if lead_exists {
+        targets.push(VerifyTarget {
+            place: lead_place,
+            owners,
+        });
+    }
+    targets
+}
+
 /// Resolve every workspace where a verification `command` must execute:
 /// - for a specific Bot item (`Some(task_id)`), that item's own `effective_cwd`
 ///   workspace;
@@ -541,6 +592,8 @@ pub(crate) async fn verify_targets(
         }];
     }
     let lead_place = workspace(state, run).await;
+    let lead_exists =
+        lead_place.machine.is_some() || std::path::Path::new(&lead_place.cwd).is_dir();
     let needle = raw_command.trim();
     if needle.is_empty() {
         return vec![VerifyTarget {
@@ -553,15 +606,22 @@ pub(crate) async fn verify_targets(
         if matches!(
             it.status,
             super::types::ItemStatus::Skipped | super::types::ItemStatus::Failed { .. }
+        ) || matches!(
+            &it.status,
+            super::types::ItemStatus::Settled { state } if state == "escalated_failed"
         ) {
             continue;
         }
         if it.spec.verify.iter().any(|c| c.trim() == needle) {
-            let place = if it.role == super::types::Role::Lead {
+            let mut place = if it.role == super::types::Role::Lead {
                 lead_place.clone()
             } else {
                 item_workspace(state, run, Some(&it.task_id)).await
             };
+            if place.machine.is_none() && !std::path::Path::new(&place.cwd).is_dir() && lead_exists
+            {
+                place = lead_place.clone();
+            }
             let owner = (it.task_id.clone(), it.title.trim().to_owned());
             if let Some(existing) = targets.iter_mut().find(|t| t.place == place) {
                 if !existing.owners.contains(&owner) {
@@ -1551,5 +1611,139 @@ mod tests {
         std::fs::write(repo_b.path().join("README.md"), "modified\n").unwrap();
         let fp_dirty = fingerprint_of(&state, &run).await.unwrap();
         assert_ne!(fp_initial, fp_dirty);
+    }
+
+    #[tokio::test]
+    async fn recheck_targets_and_verify_item_fall_back_to_lead_workspace() {
+        let state = crate::orchestration::tests::state();
+        let lead_dir = tempfile::tempdir().unwrap();
+        let bot_dir = tempfile::tempdir().unwrap();
+        let missing_dir = lead_dir.path().join("deleted-worktree");
+
+        let lead_cwd = lead_dir.path().to_string_lossy().into_owned();
+        let bot_cwd = bot_dir.path().to_string_lossy().into_owned();
+        let missing_cwd = missing_dir.to_string_lossy().into_owned();
+
+        // Create a marker only in lead_dir so `test -f fixed.ok` fails in
+        // `bot_dir` and passes in `lead_dir`.
+        std::fs::write(lead_dir.path().join("fixed.ok"), "ok\n").unwrap();
+
+        let now = crate::tasks::domain::now_ms();
+        let isolated_bot = state
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_recheck_isolated".into()),
+                kind: TaskKind::Delegation,
+                goal: "isolated bot".into(),
+                cwd: Some(bot_cwd.clone()),
+                binding: TaskBinding::None,
+                state: TaskState::Done,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "dev".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+        let missing_bot = state
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId("t_recheck_missing".into()),
+                kind: TaskKind::Delegation,
+                goal: "deleted worktree bot".into(),
+                cwd: Some(missing_cwd),
+                binding: TaskBinding::None,
+                state: TaskState::Done,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "dev".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Agent,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await;
+
+        let run: crate::orchestration::Run = serde_json::from_value(serde_json::json!({
+            "id": "o_recheck",
+            "owner": "dev",
+            "request": {
+                "client_ref": "test-recheck",
+                "goal": "fix in lead workspace",
+                "cwd": lead_cwd,
+                "coordinator": "claude",
+                "model": null,
+                "variant": null,
+            },
+            "created_ms": now,
+            "task_id": null,
+            "state": {
+                "items": [
+                    {
+                        "task_id": isolated_bot.0,
+                        "role": "bot",
+                        "title": "Isolated Bot",
+                        "status": { "kind": "settled", "state": "verify_failed" },
+                        "attempt": 1,
+                        "spec": { "verify": ["test -f fixed.ok"] }
+                    },
+                    {
+                        "task_id": missing_bot.0,
+                        "role": "bot",
+                        "title": "Deleted Worktree Bot",
+                        "status": { "kind": "settled", "state": "verify_failed" },
+                        "attempt": 1,
+                        "spec": { "verify": ["test -f fixed.ok"] }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        // Missing worktree falls back directly to Lead workspace.
+        let missing_targets = recheck_targets(&state, &run, &missing_bot.0).await;
+        assert_eq!(
+            missing_targets
+                .iter()
+                .map(|t| t.place.cwd.as_str())
+                .collect::<Vec<_>>(),
+            vec![lead_cwd.as_str()]
+        );
+
+        // Existing isolated worktree checks Bot worktree first, then Lead workspace.
+        let isolated_targets = recheck_targets(&state, &run, &isolated_bot.0).await;
+        assert_eq!(
+            isolated_targets
+                .iter()
+                .map(|t| t.place.cwd.as_str())
+                .collect::<Vec<_>>(),
+            vec![bot_cwd.as_str(), lead_cwd.as_str()]
+        );
     }
 }

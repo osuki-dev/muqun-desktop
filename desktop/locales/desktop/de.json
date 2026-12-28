@@ -1557,6 +1557,7 @@
   "Pause": "Pausieren",
   "Freeze": "Einfrieren",
   "Skip": "Überspringen",
+  "Skip all": "Alle überspringen",
   "Retry with": "Erneut versuchen mit",
   "Optional note for the agents when they resume…": "Optionale Notiz für die Agenten beim Fortsetzen…",
   "Shepherd action failed": "Shepherd-Aktion fehlgeschlagen",

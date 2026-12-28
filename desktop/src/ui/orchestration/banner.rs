@@ -411,6 +411,7 @@ pub(super) fn banner_summary(
 
 /// What the banner and the inspector headline word: the situation the
 /// gateway names in `attention.code`, or the run's phase when it sends none.
+#[derive(Debug)]
 pub(super) enum Shown {
     /// Worded as the desktop words this phase.
     Phase(MaoPhase),
@@ -545,9 +546,13 @@ fn worded(
             let sub_failed = run
                 .subtasks
                 .iter()
-                .filter(|sub| sub.state == "failed")
+                .filter(|sub| sub.state == "failed" && !sub.superseded && sub.kind != "command")
                 .count();
-            let failed_count = v2_failed.max(sub_failed);
+            let failed_count = if !run.v2.items.is_empty() {
+                v2_failed
+            } else {
+                sub_failed
+            };
             let mut base = match title.as_deref() {
                 Some(t) if failed_count > 1 => format!(
                     "{} (1/{failed_count})",

@@ -1557,6 +1557,7 @@
   "Pause": "일시 정지",
   "Freeze": "동결",
   "Skip": "건너뛰기",
+  "Skip all": "모두 건너뛰기",
   "Retry with": "다음으로 재시도",
   "Optional note for the agents when they resume…": "재개할 때 에이전트에게 전할 메모 (선택)…",
   "Shepherd action failed": "Shepherd 작업 실패",

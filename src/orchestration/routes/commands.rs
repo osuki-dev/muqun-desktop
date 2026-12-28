@@ -197,3 +197,21 @@ pub(super) async fn skip_item(
     )
     .await
 }
+
+/// `POST /api/orchestrations/{id}/items/skip-all`
+pub(super) async fn skip_all_failed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let request: RefBody = body(&bytes)?;
+    command(
+        &state,
+        &id,
+        Input::SkipAllFailed,
+        client_ref(request.client_ref)?,
+    )
+    .await
+}

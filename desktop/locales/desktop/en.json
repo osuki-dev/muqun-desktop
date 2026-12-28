@@ -1557,6 +1557,7 @@
   "Pause": "Pause",
   "Freeze": "Freeze",
   "Skip": "Skip",
+  "Skip all": "Skip all",
   "Retry with": "Retry with",
   "Optional note for the agents when they resume…": "Optional note for the agents when they resume…",
   "Shepherd action failed": "Shepherd action failed",
