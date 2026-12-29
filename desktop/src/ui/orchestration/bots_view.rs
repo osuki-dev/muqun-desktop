@@ -197,7 +197,7 @@ fn picker(
             current: current_model.as_ref(),
             allow_agent_default: true,
             agent_default_selected: current.is_some_and(|c| c.agent == agent && c.model.is_none()),
-            toggle_active_variant: key == MODEL_MENU,
+            toggle_active_variant: true,
         },
         move |s, aid| {
             ensure_reviewer_catalog(s, &aid);

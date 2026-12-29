@@ -2265,22 +2265,17 @@ impl<P: AcpProvider> AcpDriver<P> {
         model: &str,
         effort: Option<&str>,
     ) {
-        let (model_choice, effort_choice) = {
+        let model_choice = {
             let state = session.state.lock().await;
-            let values = |key: &str| -> Vec<String> {
-                mapper::config_option(&state.config, key)
-                    .map(|option| {
-                        mapper::select_options(option)
-                            .into_iter()
-                            .filter_map(|native| native["value"].as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            (
-                mapper::recorded_choice(model, &values("model")),
-                effort.filter(|effort| values(P::EFFORT_CONFIG).iter().any(|v| v == effort)),
-            )
+            let values: Vec<String> = mapper::config_option(&state.config, "model")
+                .map(|option| {
+                    mapper::select_options(option)
+                        .into_iter()
+                        .filter_map(|native| native["value"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            mapper::recorded_choice(model, &values)
         };
         match &model_choice {
             Some(choice) => {
@@ -2297,7 +2292,21 @@ impl<P: AcpProvider> AcpDriver<P> {
                 "recorded model is not offered; keeping the agent's default"
             ),
         }
-        if let Some(effort) = effort_choice {
+        let effort_choice = {
+            let state = session.state.lock().await;
+            let values: Vec<String> = mapper::config_option(&state.config, P::EFFORT_CONFIG)
+                .map(|option| {
+                    mapper::select_options(option)
+                        .into_iter()
+                        .filter_map(|native| native["value"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            effort
+                .filter(|effort| values.iter().any(|v| v == effort))
+                .map(str::to_owned)
+        };
+        if let Some(effort) = effort_choice.as_deref() {
             if let Err(error) = self.select_config(session, P::EFFORT_CONFIG, effort).await {
                 tracing::warn!(session = id, %error, "could not restore the recorded effort");
             }
@@ -2494,7 +2503,12 @@ impl<P: AcpProvider> AcpDriver<P> {
 
         // Validate against the session's currently offered options up front
         // whenever no provider switch is needed, so invalid model/effort ids
-        // still fail immediately even while a turn is busy.
+        // still fail immediately even while a turn is busy. Effort options
+        // (`reasoning_effort` / `effort` / `thought_level`) are model-dependent
+        // in providers like Grok Build (whose initial `default` Auto model omits
+        // `reasoning_effort` from `configOptions` until `model` switches to a
+        // reasoning-capable model such as `gemini-4-neon`), so `state.config`
+        // can only validate effort up front when `model` is already selected.
         {
             let state = session.state.lock().await;
             let same_provider = !P::PROVIDER_CONFIG
@@ -2504,19 +2518,45 @@ impl<P: AcpProvider> AcpDriver<P> {
                     .as_ref()
                     .is_some_and(|m| m.provider_id == model.provider_id);
             if same_provider {
-                let _ = mapper::resolve_model_value(&state.config, &model.model_id)?;
-                if let Some(effort) = &model.variant {
-                    if mapper::config_option(&state.config, P::EFFORT_CONFIG).is_none() {
-                        return Err(AgentError::Unsupported(format!(
-                            "ACP {} selection",
-                            P::EFFORT_CONFIG
-                        )));
+                let resolved_model = mapper::resolve_model_value(&state.config, &model.model_id)?;
+                let same_model = mapper::config_option(&state.config, "model")
+                    .and_then(|o| o["currentValue"].as_str())
+                    == Some(resolved_model.as_str());
+                if same_model {
+                    if let Some(effort) = &model.variant {
+                        if mapper::config_option(&state.config, P::EFFORT_CONFIG).is_none() {
+                            if allow_busy_defer {
+                                return Err(AgentError::Unsupported(format!(
+                                    "ACP {} selection",
+                                    P::EFFORT_CONFIG
+                                )));
+                            }
+                        } else if !mapper::offers_config_value(
+                            &state.config,
+                            P::EFFORT_CONFIG,
+                            effort,
+                        ) {
+                            return Err(AgentError::InvalidRequest(format!(
+                                "ACP {} choice is not offered by this session",
+                                P::EFFORT_CONFIG
+                            )));
+                        }
                     }
-                    if !mapper::offers_config_value(&state.config, P::EFFORT_CONFIG, effort) {
-                        return Err(AgentError::InvalidRequest(format!(
-                            "ACP {} choice is not offered by this session",
-                            P::EFFORT_CONFIG
-                        )));
+                } else if let Some(effort) = &model.variant {
+                    if let Some(known_variants) = state
+                        .catalog
+                        .models
+                        .iter()
+                        .find(|m| m.id == resolved_model)
+                        .and_then(|m| m.variants.as_ref())
+                        .filter(|v| !v.is_empty())
+                    {
+                        if !known_variants.iter().any(|v| v.id == *effort) {
+                            return Err(AgentError::InvalidRequest(format!(
+                                "ACP {} choice is not offered by this session",
+                                P::EFFORT_CONFIG
+                            )));
+                        }
                     }
                 }
             }
@@ -2541,9 +2581,28 @@ impl<P: AcpProvider> AcpDriver<P> {
                 changed = true;
             }
             if let Some(effort) = &model.variant {
-                if Self::select_config_locked(session, mirror, tx, P::EFFORT_CONFIG, effort).await?
-                {
-                    changed = true;
+                let has_effort_option = {
+                    let state = session.state.lock().await;
+                    mapper::config_option(&state.config, P::EFFORT_CONFIG).is_some()
+                };
+                if has_effort_option {
+                    if Self::select_config_locked(session, mirror, tx, P::EFFORT_CONFIG, effort)
+                        .await?
+                    {
+                        changed = true;
+                    }
+                } else if !allow_busy_defer {
+                    tracing::info!(
+                        provider = P::KIND,
+                        model = %native_model,
+                        effort,
+                        "selected ACP model exposes no effort option; ignoring variant on session creation"
+                    );
+                } else {
+                    return Err(AgentError::Unsupported(format!(
+                        "ACP {} selection",
+                        P::EFFORT_CONFIG
+                    )));
                 }
             }
             Ok(())
@@ -2599,7 +2658,25 @@ impl<P: AcpProvider> AcpDriver<P> {
     }
 
     async fn select_model(&self, session: &Session, model: &ModelRef) -> Result<(), AgentError> {
-        let result = Self::apply_model_on(session, &self.mirror, &self.tx, model, true).await;
+        self.select_model_with(session, model, true).await
+    }
+
+    async fn select_model_on_create(
+        &self,
+        session: &Session,
+        model: &ModelRef,
+    ) -> Result<(), AgentError> {
+        self.select_model_with(session, model, false).await
+    }
+
+    async fn select_model_with(
+        &self,
+        session: &Session,
+        model: &ModelRef,
+        allow_busy_defer: bool,
+    ) -> Result<(), AgentError> {
+        let result =
+            Self::apply_model_on(session, &self.mirror, &self.tx, model, allow_busy_defer).await;
         match result {
             Ok(true) => {
                 self.invalidate_session_lists().await;
@@ -3603,7 +3680,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             self.save_launch_bypass(&id, true).await;
         }
         if let Some(model) = model {
-            if let Err(error) = self.select_model(&session, model).await {
+            if let Err(error) = self.select_model_on_create(&session, model).await {
                 let id = session.state.lock().await.info.asid.0.clone();
                 return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but model selection failed: {error}; do not retry creation")));
             }
@@ -9791,5 +9868,137 @@ for line in sys.stdin:
             deferred[2]["update"]["currentModeId"].as_str(),
             Some("plan")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_dependent_reasoning_effort_is_applied_after_model_switch_and_ignored_when_target_model_has_none(
+    ) {
+        struct TestGrokProvider;
+        impl AcpProvider for TestGrokProvider {
+            const KIND: &'static str = "grok";
+            const LABEL: &'static str = "Grok Build";
+            const ARGS: &'static [&'static str] = &[];
+            const REQUIRE_MESSAGE_ID: bool = false;
+            const MODEL_SELECTION: bool = true;
+            const PROVIDER_CONFIG: bool = false;
+            const EFFORT_CONFIG: &'static str = "reasoning_effort";
+        }
+        type TestGrokDriver = AcpDriver<TestGrokProvider>;
+
+        let script = r#"
+import json, sys
+current_model = "default"
+current_effort = "high"
+MODELS = [
+    {"value": "default", "name": "Auto"},
+    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+    {"value": "composer-2.5", "name": "Composer 2.5"},
+]
+EFFORTS = [
+    {"value": "low", "name": "Low"},
+    {"value": "medium", "name": "Medium"},
+    {"value": "high", "name": "High"},
+    {"value": "xhigh", "name": "Extra High"},
+]
+def config_options():
+    opts = [{"id": "model", "name": "Model", "type": "select", "currentValue": current_model, "options": MODELS}]
+    if current_model == "gemini-4-neon":
+        opts.append({"id": "reasoning_effort", "name": "Reasoning Effort", "type": "select", "currentValue": current_effort, "options": EFFORTS})
+    return opts
+
+n = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}}
+    elif method == "session/new":
+        n += 1
+        current_model = "default"
+        current_effort = "high"
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"grok-ses-{n}", "configOptions": config_options()}}
+    elif method == "session/set_config_option":
+        p = req["params"]
+        if p["configId"] == "model":
+            current_model = p["value"]
+            if current_model == "gemini-4-neon":
+                current_effort = "high"
+        elif p["configId"] == "reasoning_effort":
+            current_effort = p["value"]
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"configOptions": config_options()}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        let dir = std::env::temp_dir().join(format!("muqun-grok-effort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-grok.py");
+        std::fs::write(&bin, format!("#!/usr/bin/env python3\n{script}")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (tx, _rx) = broadcast::channel(64);
+        let mirror = Arc::new(crate::agents::adapters::memory_mirror::MemoryMirror::new());
+        let driver = TestGrokDriver::new(
+            bin.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+            mirror,
+            tx,
+        );
+
+        // 1. `session/new` starts on `default` (no `reasoning_effort` in `configOptions`);
+        //    selecting `gemini-4-neon` + `xhigh` switches model first, discovers
+        //    `reasoning_effort`, and applies `xhigh`.
+        let neon = driver
+            .create_session(
+                Some(&dir.to_string_lossy()),
+                Some(&ModelRef {
+                    provider_id: "grok".into(),
+                    model_id: "gemini-4-neon".into(),
+                    variant: Some("xhigh".into()),
+                }),
+                None,
+            )
+            .await
+            .expect("gemini-4-neon + xhigh must succeed after model switch");
+        assert_eq!(
+            neon.model,
+            Some(ModelRef {
+                provider_id: "grok".into(),
+                model_id: "gemini-4-neon".into(),
+                variant: Some("xhigh".into()),
+            })
+        );
+
+        // 2. Selecting `composer-2.5` (which exposes no `reasoning_effort` even after
+        //    model switch) with a pool `variant` ignores the inapplicable variant
+        //    instead of failing session creation.
+        let composer = driver
+            .create_session(
+                Some(&dir.to_string_lossy()),
+                Some(&ModelRef {
+                    provider_id: "grok".into(),
+                    model_id: "composer-2.5".into(),
+                    variant: Some("high".into()),
+                }),
+                None,
+            )
+            .await
+            .expect("model without effort option must ignore pool variant on create");
+        assert_eq!(
+            composer.model,
+            Some(ModelRef {
+                provider_id: "grok".into(),
+                model_id: "composer-2.5".into(),
+                variant: None,
+            })
+        );
+
+        driver.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

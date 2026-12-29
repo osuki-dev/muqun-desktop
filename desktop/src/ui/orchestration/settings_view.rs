@@ -437,7 +437,7 @@ fn tier_pool_add_menu(
             current: preview_model.as_ref(),
             allow_agent_default: true,
             agent_default_selected: false,
-            toggle_active_variant: false,
+            toggle_active_variant: true,
         },
         move |s, aid| {
             ensure_reviewer_catalog(s, &aid);
