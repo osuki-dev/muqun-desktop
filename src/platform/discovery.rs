@@ -493,6 +493,41 @@ async fn fill_cached_models(state: &AppState, id: &str, agent: &mut Value) {
     agent["models"] = json!(models);
 }
 
+/// Fast, zero-I/O capability negotiation payload for linked peer gateways
+/// (`DeviceKind::Gateway` on `GET /api/capabilities`). Avoids terminal socket
+/// probes, `config.json` reads, `$PATH` walks, `statvfs`, and SQLite lookups
+/// so peer transport/capability negotiation succeeds immediately under load.
+pub(crate) fn build_peer_capabilities(state: &AppState) -> Value {
+    let legacy_capabilities: Vec<String> = crate::gateway_capabilities(
+        state.config.mcp.enabled && crate::mcp::serves_agents(&state.config.listen),
+        state.config.history.checkpoints(),
+        crate::platform::metadata::herdr_core_ready(&state.config),
+    )
+    .into_iter()
+    .map(String::from)
+    .collect();
+    json!({
+        "transport_versions": crate::connectivity::transport::SUPPORTED_VERSIONS,
+        "ok": true,
+        "gatewayVersion": env!("CARGO_PKG_VERSION"),
+        "apiVersion": crate::GATEWAY_API_VERSION,
+        "apiMajor": crate::GATEWAY_API_MAJOR,
+        "platform": std::env::consts::OS,
+        "generation": &*state.generation,
+        "serverId": state.config.server_id,
+        "label": state.current_label(),
+        "transports": transports_discovery(
+            state
+                .config
+                .mcp
+                .enabled
+                .then(crate::mcp::hosts::helper_for_this_gateway)
+                .as_deref(),
+        ),
+        "capabilities": legacy_capabilities,
+    })
+}
+
 /// Build complete capability discovery response. An unauthenticated caller
 /// gets each agent's id, kind, status and features, without endpoints or versions.
 pub(crate) async fn build_discovery(state: &AppState, _sealed: bool, authenticated: bool) -> Value {

@@ -242,10 +242,14 @@ fn task_error(error: TaskError) -> CallToolResult {
                 &format!("Unknown machine. Known: {}.", known.join(", ")),
             )
         }
-        TaskError::MachineUnreachable(name) => fail(
-            "machine_unreachable",
-            &format!("{name} has not answered in the last 2 minutes; nothing was started there."),
-        ),
+        TaskError::MachineUnreachable(detail) => {
+            let sentence = if detail.contains(' ') {
+                format!("{detail}; nothing was started there.")
+            } else {
+                format!("{detail} has not answered in the last 2 minutes; nothing was started there.")
+            };
+            fail("machine_unreachable", &sentence)
+        }
         TaskError::DelegationsDisabled(name) => fail(
             "delegations_disabled",
             &format!("{name} does not take work from other computers (its owner switched it off)."),

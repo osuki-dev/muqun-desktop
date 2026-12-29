@@ -158,7 +158,23 @@ pub async fn api_capabilities(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    discovery_for(&state, &headers).await
+    let caller = require_discovery_reader(&state, &headers)?;
+    if caller
+        .as_ref()
+        .is_some_and(|caller| caller.kind == crate::DeviceKind::Gateway)
+    {
+        return Ok(Json(super::discovery::build_peer_capabilities(&state)));
+    }
+    let app = caller
+        .as_ref()
+        .filter(|caller| caller.kind == crate::DeviceKind::App);
+    let sealed = app
+        .map(|caller| device_seals_its_transport(&state, &caller.device_id))
+        .unwrap_or(false);
+    let unredacted = caller.is_none() || app.is_some();
+    Ok(Json(
+        super::discovery::build_discovery(&state, sealed, unredacted).await,
+    ))
 }
 
 pub async fn api_discovery(

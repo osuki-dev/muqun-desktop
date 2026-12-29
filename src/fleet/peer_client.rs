@@ -30,7 +30,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const WS_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const BUSY_PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const WS_OPEN_TIMEOUT: Duration = Duration::from_secs(25);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAIM_AAD: &[u8] = b"POST /api/pair/claim";
 
@@ -439,6 +440,13 @@ impl PeerClient {
         Self::for_peer_with_timeouts(peer, PROBE_CONNECT_TIMEOUT, PROBE_REQUEST_TIMEOUT)
     }
 
+    /// Extended HTTP read deadline (with the same fast 4 s TCP connect bound)
+    /// used when a peer accepted TCP or has active work under heavy CPU/I/O
+    /// load (such as `xcodebuild`), so slow store queues do not look dead.
+    pub(crate) fn for_peer_busy_probe(peer: &Peer) -> anyhow::Result<Self> {
+        Self::for_peer_with_timeouts(peer, PROBE_CONNECT_TIMEOUT, BUSY_PROBE_REQUEST_TIMEOUT)
+    }
+
     pub(crate) fn for_peer_with_timeouts(
         peer: &Peer,
         connect_timeout: Duration,
@@ -734,11 +742,18 @@ impl PeerClient {
         Ok((bytes, content_type))
     }
 
-    /// An authenticated `GET /api/tasks?limit=1`: the link still works.
+    /// An authenticated `GET /api/fleet/ping` (falling back to
+    /// `GET /api/tasks?limit=1` on older gateways): proves the link still works
+    /// without hitting the task SQLite queue on updated peers.
     pub(crate) async fn ping(&self) -> Result<(), PeerError> {
-        self.json(Method::GET, "/api/tasks?limit=1", None)
-            .await
-            .map(|_| ())
+        match self.json(Method::GET, "/api/fleet/ping", None).await {
+            Ok(_) => Ok(()),
+            Err(PeerError::Refused { status: 404, .. }) => self
+                .json(Method::GET, "/api/tasks?limit=1", None)
+                .await
+                .map(|_| ()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Discover through an authenticated envelope whenever the peer issued a
@@ -1307,7 +1322,7 @@ const WS_AAD: &str = "GET /api/ws";
 /// A live gateway pings its sockets every 25 s and answers a ping at once, so
 /// only a half-open connection trips it.
 const PING_AFTER: Duration = Duration::from_secs(25);
-const PONG_TIMEOUT: Duration = Duration::from_secs(15);
+const PONG_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;

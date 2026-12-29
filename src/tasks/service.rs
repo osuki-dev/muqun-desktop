@@ -556,7 +556,13 @@ impl std::fmt::Display for TaskError {
             Self::NotFound => write!(f, "task not found"),
             Self::NotYours => write!(f, "task belongs to someone else"),
             Self::UnknownMachine { wanted, .. } => write!(f, "unknown machine '{wanted}'"),
-            Self::MachineUnreachable(name) => write!(f, "{name} is not reachable"),
+            Self::MachineUnreachable(name) => {
+                if name.contains(' ') {
+                    write!(f, "{name}")
+                } else {
+                    write!(f, "{name} is not reachable")
+                }
+            }
             Self::DelegationsDisabled(name) => {
                 write!(f, "{name} takes no work from other computers")
             }
@@ -4917,6 +4923,9 @@ impl TaskService {
 
     /// [`Self::present`] for a page of tasks, counted in one query.
     pub(super) async fn present_all(&self, tasks: &[Task]) -> anyhow::Result<Vec<TaskView>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
         let ids = tasks.iter().map(|task| task.id.clone()).collect();
         let counts = self.store.child_counts(ids).await?;
         Ok(tasks
