@@ -207,7 +207,10 @@ pub enum Command {
     /// Themes (`theme/service.rs`). The library list, and the gallery index
     /// (from its 1 h cache when fresh) with its card pictures.
     ThemeRefresh,
-    /// Download theme `id` from the gallery, check its SHA-256, install it.
+    /// Fetch historical version entries (`dist/versions/<id>/index.json`, 60 s cache)
+    /// for a gallery theme that declares `history`.
+    ThemeHistory(String),
+    /// Download theme `id` (or `id@version`) from the gallery, check its SHA-256, install it.
     ThemeInstall(String),
     /// Remove an installed theme (built-ins cannot be).
     ThemeRemove(String),
@@ -356,6 +359,8 @@ pub enum Command {
     RefreshTasks,
     CheckDesktopUpdate,
     CheckDesktopUpdateFresh,
+    /// Fetch and verify the shared remote 20-avatar companion catalog.
+    LoadBotAvatarCatalog,
     InstallDesktopUpdate(String),
     CheckGatewayUpdate,
     InstallGatewayUpdate {

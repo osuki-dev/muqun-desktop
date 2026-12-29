@@ -82,7 +82,7 @@ pub struct MaoBotAvatar {
 
 #[derive(Debug, Clone)]
 pub struct PendingAvatar {
-    pub preset_id: Option<&'static str>,
+    pub preset_id: Option<String>,
     pub original_bytes: Arc<[u8]>,
     pub width: u32,
     pub height: u32,
@@ -260,6 +260,11 @@ pub struct Bots {
     pub avatar_originals: HashMap<String, (u32, u32, Arc<[u8]>)>,
     /// Avatar `sha256` keys that failed to load (fall back to name initial).
     pub avatar_failed: HashSet<String>,
+    /// Verified entries from the shared remote 20-avatar companion catalog.
+    pub catalog_avatars: Vec<super::bot_presets::LoadedCatalogAvatar>,
+    pub catalog_loading: bool,
+    pub catalog_failed: bool,
+    pub catalog_loaded: bool,
 }
 
 pub(super) const MAX_NAME_CHARS: usize = 40;
@@ -1269,6 +1274,37 @@ pub(super) fn on_answer(
 fn open_draft(s: &mut UiState, draft: Draft) {
     s.orchestration.bots.draft = Some(draft);
     s.orchestration.bots.spare = TextEdit::default();
+    ensure_avatar_catalog_loaded(s, false);
+}
+
+pub(super) fn ensure_avatar_catalog_loaded(s: &mut UiState, force: bool) {
+    if s.orchestration.bots.catalog_loading {
+        return;
+    }
+    if s.orchestration.bots.catalog_loaded && !force {
+        return;
+    }
+    s.orchestration.bots.catalog_loading = true;
+    s.orchestration.bots.catalog_failed = false;
+    s.send(Command::LoadBotAvatarCatalog);
+}
+
+pub(crate) fn on_avatar_catalog_loaded(
+    s: &mut UiState,
+    result: Result<Vec<super::bot_presets::LoadedCatalogAvatar>, String>,
+) {
+    s.orchestration.bots.catalog_loading = false;
+    match result {
+        Ok(entries) => {
+            s.orchestration.bots.catalog_avatars = entries;
+            s.orchestration.bots.catalog_failed = false;
+            s.orchestration.bots.catalog_loaded = true;
+        }
+        Err(err) => {
+            tracing::debug!("bot avatar catalog load failed: {err}");
+            s.orchestration.bots.catalog_failed = true;
+        }
+    }
 }
 
 /// Open the editor for a new Bot.
@@ -1626,24 +1662,44 @@ pub(crate) fn on_avatar_file_picked(s: &mut UiState, path: std::path::PathBuf) {
     }
 }
 
-/// Select one of the 10 shared companion presets for the current Bot draft.
-/// Uploads the exact preset WebP bytes on Save so Bot identity syncs across
-/// Desktop and Mobile App independently of the active theme.
-pub(super) fn pick_preset_avatar(s: &mut UiState, preset_id: &'static str) {
+/// Select one of the shared companion presets (bundled 10 or verified remote 20)
+/// for the current Bot draft. Uploads normalized `<= 512×512` PNG bytes on Save
+/// so Bot identity syncs across Desktop and Mobile App independently of theme.
+pub(super) fn pick_preset_avatar(s: &mut UiState, preset_id: &str) {
     use base64::Engine as _;
-    let Some(preset) = super::bot_presets::preset_by_id(preset_id) else {
+    let normalized = if let Some(remote) = s
+        .orchestration
+        .bots
+        .catalog_avatars
+        .iter()
+        .find(|item| item.entry.id == preset_id)
+    {
+        Some((
+            remote.normalized_png.clone(),
+            remote.normalized_width,
+            remote.normalized_height,
+        ))
+    } else {
+        super::bot_presets::preset_by_id(preset_id).map(|p| {
+            (
+                p.normalized_png.clone(),
+                p.normalized_width,
+                p.normalized_height,
+            )
+        })
+    };
+    let Some((png_bytes, width, height)) = normalized else {
         return;
     };
-    let crop = MaoAvatarCrop::centered(preset.width, preset.height);
-    let preview_png =
-        render_square_preview(&preset.webp, crop).unwrap_or_else(|| preset.webp.clone());
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&preset.webp[..]);
+    let crop = MaoAvatarCrop::centered(width, height);
+    let preview_png = render_square_preview(&png_bytes, crop).unwrap_or_else(|| png_bytes.clone());
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes[..]);
     if let Some(draft) = s.orchestration.bots.draft.as_mut() {
         draft.pending_avatar = Some(PendingAvatar {
-            preset_id: Some(preset.id),
-            original_bytes: preset.webp.clone(),
-            width: preset.width,
-            height: preset.height,
+            preset_id: Some(preset_id.to_string()),
+            original_bytes: png_bytes,
+            width,
+            height,
             crop,
             preview_png,
             data_base64,
@@ -1653,14 +1709,28 @@ pub(super) fn pick_preset_avatar(s: &mut UiState, preset_id: &'static str) {
     }
 }
 
-pub(super) fn active_draft_preset_id(draft: &Draft) -> Option<&'static str> {
+pub(super) fn active_draft_preset_id<'a>(s: &'a UiState, draft: &'a Draft) -> Option<&'a str> {
     if let Some(pending) = draft.pending_avatar.as_ref() {
-        return pending.preset_id;
+        return pending.preset_id.as_deref();
     }
     if !draft.remove_avatar {
         if let Some(existing) = draft.existing_avatar.as_ref() {
-            return super::bot_presets::preset_by_original_sha256(&existing.original_sha256)
-                .map(|p| p.id);
+            let sha = existing.original_sha256.as_str();
+            if !sha.is_empty() {
+                if let Some(remote) = s
+                    .orchestration
+                    .bots
+                    .catalog_avatars
+                    .iter()
+                    .find(|item| item.entry.sha256 == sha || item.normalized_sha256 == sha)
+                {
+                    return Some(remote.entry.id.as_str());
+                }
+                if let Some(bundled) = super::bot_presets::preset_by_original_sha256(sha) {
+                    return Some(bundled.id);
+                }
+            }
+            return None;
         }
     }
     draft
@@ -1670,10 +1740,11 @@ pub(super) fn active_draft_preset_id(draft: &Draft) -> Option<&'static str> {
         .map(|id| super::bot_presets::default_preset_for_bot_id(id).id)
 }
 
-pub(super) fn preset_avatar_circle(
+pub(super) fn avatar_choice_circle(
     s: &UiState,
     k: &Kit,
-    preset: &super::bot_presets::BotAvatarPreset,
+    bytes: &Arc<[u8]>,
+    fallback_label: &str,
     size: f32,
     selected: bool,
 ) -> El {
@@ -1684,7 +1755,7 @@ pub(super) fn preset_avatar_circle(
         k.c.border_weak
     };
     if let Some(images) = s.images.as_ref() {
-        let img = crate::ui::art::image(images, &preset.webp);
+        let img = crate::ui::art::image(images, bytes);
         if img.size().is_some() {
             return el()
                 .size(size, size)
@@ -1694,7 +1765,7 @@ pub(super) fn preset_avatar_circle(
                 .pixels_fit(img.pixels(), rune::SurfaceFit::Fill);
         }
     }
-    circular_image_or_initial(s, k, None, preset.label, size)
+    circular_image_or_initial(s, k, None, fallback_label, size)
 }
 
 pub(super) fn set_draft_crop_anchor(s: &mut UiState, anchor: CropAnchor) {
@@ -2879,14 +2950,42 @@ mod tests {
         let (mut s, mut rx) = state();
         list_local(&mut s, &mut rx, json!([ada(1, "Partner.")]));
         begin_edit(&mut s, "b_1");
+        assert!(s.orchestration.bots.catalog_loading);
         assert_eq!(
-            active_draft_preset_id(s.orchestration.bots.draft.as_ref().unwrap()),
+            active_draft_preset_id(&s, s.orchestration.bots.draft.as_ref().unwrap()),
             Some("docs")
         );
-        pick_preset_avatar(&mut s, "tape-fox");
+        // Simulate remote 20-avatar catalog landing with a new selectable companion ("ceramic-dragon").
+        let tape = crate::ui::orchestration::bot_presets::preset_by_id("tape-fox").unwrap();
+        let dragon_entry = crate::ui::orchestration::bot_presets::CatalogBotAvatar {
+            id: "ceramic-dragon".into(),
+            name: "Ceramic Dragon".into(),
+            version: "1.0.0".into(),
+            path: "ceramic-dragon/1.0.0.webp".into(),
+            mime: "image/webp".into(),
+            bytes: tape.webp.len() as u64,
+            sha256: tape.sha256.clone(),
+            width: tape.width,
+            height: tape.height,
+        };
+        let loaded_dragon =
+            crate::ui::orchestration::bot_presets::verify_and_normalize_catalog_avatar(
+                &dragon_entry,
+                &tape.webp,
+            )
+            .unwrap();
+        on_avatar_catalog_loaded(&mut s, Ok(vec![loaded_dragon]));
+        assert!(!s.orchestration.bots.catalog_loading);
+        assert!(s.orchestration.bots.catalog_loaded);
+        // Default fallback stays "docs" (% 10), never remapped by remote catalog!
         assert_eq!(
-            active_draft_preset_id(s.orchestration.bots.draft.as_ref().unwrap()),
-            Some("tape-fox")
+            active_draft_preset_id(&s, s.orchestration.bots.draft.as_ref().unwrap()),
+            Some("docs")
+        );
+        pick_preset_avatar(&mut s, "ceramic-dragon");
+        assert_eq!(
+            active_draft_preset_id(&s, s.orchestration.bots.draft.as_ref().unwrap()),
+            Some("ceramic-dragon")
         );
         save(&mut s);
         let [(

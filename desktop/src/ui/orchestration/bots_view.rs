@@ -530,7 +530,7 @@ fn editor(s: &UiState, k: &Kit, layer: &mut Vec<El>, draft: &Draft) -> El {
     let preset_row = if lacks_avatars {
         el()
     } else {
-        let active_preset = bots::active_draft_preset_id(draft);
+        let active_preset = bots::active_draft_preset_id(s, draft).map(str::to_string);
         let mut row_el = row()
             .key("settings-bot-preset-row")
             .w_full()
@@ -544,9 +544,17 @@ fn editor(s: &UiState, k: &Kit, layer: &mut Vec<El>, draft: &Draft) -> El {
             );
         for preset in super::bot_presets::presets() {
             let pid = preset.id;
-            let selected = active_preset == Some(pid);
-            let label = tr(language, preset.label);
-            let thumb = bots::preset_avatar_circle(s, k, preset, 30.0, selected);
+            let remote = s
+                .orchestration
+                .bots
+                .catalog_avatars
+                .iter()
+                .find(|item| item.entry.id == pid);
+            let bytes = remote.map_or(&preset.webp, |r| &r.bytes);
+            let raw_label = remote.map_or(preset.label, |r| r.entry.name.as_str());
+            let selected = active_preset.as_deref() == Some(pid);
+            let label = tr(language, raw_label);
+            let thumb = bots::avatar_choice_circle(s, k, bytes, raw_label, 30.0, selected);
             let btn = if draft.saving {
                 thumb.opacity(0.5)
             } else {
@@ -558,6 +566,45 @@ fn editor(s: &UiState, k: &Kit, layer: &mut Vec<El>, draft: &Draft) -> El {
                     .on_press(move |s: &mut UiState| bots::pick_preset_avatar(s, pid))
             };
             row_el = row_el.child(btn.key(format!("settings-bot-preset-{pid}")));
+        }
+        for remote in s.orchestration.bots.catalog_avatars.iter().filter(|item| {
+            !super::bot_presets::presets()
+                .iter()
+                .any(|p| p.id == item.entry.id)
+        }) {
+            let pid = remote.entry.id.clone();
+            let selected = active_preset.as_deref() == Some(pid.as_str());
+            let label = tr(language, &remote.entry.name);
+            let thumb =
+                bots::avatar_choice_circle(s, k, &remote.bytes, &remote.entry.name, 30.0, selected);
+            let click_id = pid.clone();
+            let btn = if draft.saving {
+                thumb.opacity(0.5)
+            } else {
+                k.interactive(thumb)
+                    .cursor(rune::Cursor::Pointer)
+                    .role("button")
+                    .label(label.clone())
+                    .help(label)
+                    .on_press(move |s: &mut UiState| bots::pick_preset_avatar(s, &click_id))
+            };
+            row_el = row_el.child(btn.key(format!("settings-bot-preset-{pid}")));
+        }
+        if s.orchestration.bots.catalog_loading {
+            row_el = row_el.child(
+                text(tr_ref(language, "Loading…"))
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint),
+            );
+        } else if s.orchestration.bots.catalog_failed {
+            row_el = row_el.child(
+                Button::new(tr_ref(language, "Try again"))
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut UiState| bots::ensure_avatar_catalog_loaded(s, true))
+                    .build(k)
+                    .key("settings-bot-catalog-retry"),
+            );
         }
         row_el
     };
@@ -739,9 +786,21 @@ pub(super) fn section(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("Bots")
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base),
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(crate::ui::art::bots_section_emblem(
+                                    s,
+                                    18.0,
+                                    [160.0, 36.0],
+                                    15.0,
+                                    k.c.text_base,
+                                ))
+                                .child(
+                                    text("Bots")
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base),
+                                ),
                         )
                         .child(
                             text(tr_ref(

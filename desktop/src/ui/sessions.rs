@@ -233,6 +233,7 @@ fn nav(s: &UiState, k: &Kit, label: &str, icon: &'static rune::Icon, mode: Mode)
     let themed = match mode {
         Mode::Inbox => Some("home.attention"),
         Mode::Tasks => Some("home.sessions"),
+        Mode::Mao => Some("home.bots"),
         Mode::Settings => Some("chrome.settings"),
         _ => None,
     }
@@ -2324,11 +2325,22 @@ fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &m
     } else {
         rune::Spring::new(0.3, 0.04)
     };
+    let (create_visual, create_art_sz) = super::art::action_or_glyph_sized(
+        s,
+        "home.session-create.artwork",
+        "chrome.create",
+        &super::icons::PLUS,
+        20.0,
+        [88.0, 26.0],
+        15.0,
+        k.c.icon_muted,
+    );
+    let create_btn_w = create_art_sz.map_or(32.0, |[aw, _]| (aw + 10.0).max(32.0));
     let new_btn = k
         .interactive(
             rune::row()
                 .key("sidebar-new-session-btn")
-                .size(32.0, 32.0)
+                .size(create_btn_w, 32.0)
                 .center()
                 .radius(k.radius.md)
                 .fill(k.c.bg_base.alpha(0.0))
@@ -2336,13 +2348,7 @@ fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &m
                 .role("button")
                 .label(super::copy::tr_ref(language, "New session"))
                 .help(super::copy::tr_ref(language, "New session"))
-                .child(super::art::icon_or_glyph(
-                    s,
-                    "chrome.create",
-                    &super::icons::PLUS,
-                    15.0,
-                    k.c.icon_muted,
-                )),
+                .child(create_visual),
         )
         .on_press(|s: &mut UiState| {
             s.menu = None;
@@ -3202,6 +3208,57 @@ mod tests {
         assert!(group_of(&s, "local", "root-lead").1);
         s.toggle_session_group("local", "root-lead", true, &[]);
         assert!(!group_of(&s, "local", "root-lead").1);
+
+        // Multiple completed review rounds under the same Lead collapse down to
+        // only the single newest Review session instead of listing 6 duplicates.
+        let mut rev_old_1 = session("reviewer-old-1", now - 30);
+        rev_old_1.agent_id = "codex".into();
+        rev_old_1.title = "Review the run's work".into();
+        let mut rev_old_2 = session("reviewer-old-2", now - 20);
+        rev_old_2.agent_id = "codex".into();
+        rev_old_2.title = "Review the run's work".into();
+        let mut rev_latest = session("reviewer-latest", now - 1);
+        rev_latest.agent_id = "codex".into();
+        rev_latest.title = "Review the run's work".into();
+        s.sessions.extend([rev_old_1, rev_old_2, rev_latest]);
+        s.orchestration.runs[0].v2.items = vec![
+            crate::ui::orchestration::MaoItem {
+                task_id: "t-r1".into(),
+                role: "review".into(),
+                title: "Review".into(),
+                asid: Some("reviewer-old-1".into()),
+                ..Default::default()
+            },
+            crate::ui::orchestration::MaoItem {
+                task_id: "t-r2".into(),
+                role: "review".into(),
+                title: "Review".into(),
+                asid: Some("reviewer-old-2".into()),
+                ..Default::default()
+            },
+            crate::ui::orchestration::MaoItem {
+                task_id: "t-r3".into(),
+                role: "review".into(),
+                title: "Review".into(),
+                asid: Some("reviewer-latest".into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            listed(&s),
+            vec!["root-lead"],
+            "older review sessions must stay hidden from top-level roots"
+        );
+        let (collapsed_children, _) = group_of(&s, "local", "root-lead");
+        let collapsed_ids: Vec<_> = collapsed_children
+            .iter()
+            .map(|(_, id, _)| id.as_str())
+            .collect();
+        assert_eq!(
+            collapsed_ids,
+            vec!["worker-1", "reviewer-latest"],
+            "only the latest completed review session may appear in the Lead's child list: {collapsed_ids:?}"
+        );
     }
 
     #[test]

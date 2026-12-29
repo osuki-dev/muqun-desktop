@@ -578,6 +578,21 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             }
             menu = menu.item(item);
         }
+        menu = menu.item(
+            rune_kit::MenuItem::new(tr_ref(language, "Manage"))
+                .lead(super::art::bot_manage_or_glyph(
+                    s,
+                    16.0,
+                    [72.0, 22.0],
+                    15.0,
+                    k.c.icon_muted,
+                ))
+                .on_select(|s: &mut UiState| {
+                    s.menu = None;
+                    s.orchestration.show_global_pools = true;
+                    s.go(super::Mode::Mao);
+                }),
+        );
         menu = menu.separator().group_label(tr_ref(language, "Agents"));
     }
     for agent in usable {
@@ -770,16 +785,25 @@ fn folder(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| tr(language, "Choose a folder"));
+    let themed_project = super::art::themed_glyph(s, "home.project", 14.0, k.c.icon_muted);
+    let themed_disclosure = super::art::themed_glyph(s, "home.disclosure", 11.0, k.c.icon_faint);
     let trigger = Button::new(name.clone())
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .expanded(open)
         .label_with(move |font, ink| {
-            row()
+            let lead = themed_project
+                .clone()
+                .unwrap_or_else(|| rune::icon(&rune_kit::glyphs::FOLDER, 14.0).color(ink));
+            let mut r = row()
                 .gap(6.0)
                 .center_y()
-                .child(rune::icon(&rune_kit::glyphs::FOLDER, 14.0).color(ink))
-                .child(text(super::timeline::clip(&name, 28)).font(font).color(ink))
+                .child(lead)
+                .child(text(super::timeline::clip(&name, 28)).font(font).color(ink));
+            if let Some(disc) = themed_disclosure.clone() {
+                r = r.child(disc);
+            }
+            r
         })
         .help(if cwd.is_empty() {
             tr(language, "Project folder")
@@ -1337,13 +1361,17 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
         .flex_wrap()
         .child(tools)
         .children(s.plugins.render_composer_tools(s, k, layer, Slot::Start));
-    let send_icon = super::art::icon_or_glyph(
+    let (send_icon, send_art_sz) = super::art::action_or_glyph_sized(
         s,
+        "home.reply.artwork",
         "chrome.send",
         &composer::SEND,
+        (composer::SEND_ICON + 4.0).min(24.0),
+        [140.0, 28.0],
         composer::SEND_ICON,
         k.c.submit_fg,
     );
+    let submit_btn_w = send_art_sz.map_or(36.0, |[aw, _]| (aw + 16.0).max(36.0));
     let actions = row()
         .key("start-actions")
         .gap(8.0)
@@ -1351,7 +1379,7 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
         .child(left_tools.grow(1.0).min_w(0.0))
         .child(
             el().key("start-burst-anchor")
-                .size(36.0, 36.0)
+                .size(submit_btn_w, 36.0)
                 .children(s.fx_on().then(|| {
                     super::fx::send_burst_slot("start-send-burst", k.radius.lg, k.c.bg_accent)
                         .inert()
@@ -1481,16 +1509,54 @@ struct Stage {
 /// page before the composer. With no art, the brand mark rests above it.
 fn stage_art(s: &UiState, k: &Kit, look: &Look, stage: Stage) -> Vec<El> {
     let Stage {
-        w, dock, dock_top, ..
+        w,
+        h,
+        dock,
+        dock_top,
     } = stage;
     let mut layers = Vec::new();
     let Some(images) = s.images.as_ref() else {
         return layers;
     };
-    let Some(art) = crate::theme::apply::home_artwork(s.scheme()) else {
+    let regular = w >= 768.0;
+    let Some(art) = crate::theme::apply::home_artwork_for_width(s.scheme(), regular) else {
         layers.extend(mark(s, k, look, w, dock_top));
         return layers;
     };
+    if let Some(comp) = crate::theme::apply::home_composition(regular) {
+        let [fx, fy, fw, fh] = comp.frame(w, h);
+        if fw < 16.0 || fh < ART_MIN_H {
+            return layers;
+        }
+        let mut figure = super::art::place_clean(images, &art, "home-figure-pic", fw, fh)
+            .absolute(fx, fy)
+            .opacity(art.look.opacity)
+            .inert()
+            .a11y_hidden();
+        let edge = comp.effective_fade_edge();
+        if edge != crate::theme::pack::HomeFadeEdge::None && comp.fade_strength > 0.0 {
+            let angle = match edge {
+                crate::theme::pack::HomeFadeEdge::Left => std::f32::consts::FRAC_PI_2,
+                crate::theme::pack::HomeFadeEdge::Right => 3.0 * std::f32::consts::FRAC_PI_2,
+                crate::theme::pack::HomeFadeEdge::Top => std::f32::consts::PI,
+                crate::theme::pack::HomeFadeEdge::Bottom => 0.0,
+                crate::theme::pack::HomeFadeEdge::None => 0.0,
+            };
+            let s_val = comp.fade_strength.clamp(0.0, 1.0);
+            let stops = [(0.0, 1.0 - s_val), (0.55, 1.0 - s_val * 0.65), (1.0, 1.0)];
+            figure = figure.mask_linear(angle, stops);
+        }
+        layers.push(
+            el().key("home-composed-artwork")
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .clip_fade(0.0, 0.0, 0.0, 0.0)
+                .inert()
+                .a11y_hidden()
+                .child(figure),
+        );
+        return layers;
+    }
     if art.look.cover {
         // A painting: edge to edge from the card's top, its foot going
         // under the composer's top and dissolving well before it.

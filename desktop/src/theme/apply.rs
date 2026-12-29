@@ -26,6 +26,10 @@ pub const DRAWN_SLOTS: &[&str] = &[
     "shell.wallpaper",
     "home.composer.background",
     "home.composer.decoration",
+    "home.bots.artwork",
+    "home.reply.artwork",
+    "home.bot-manage.artwork",
+    "home.session-create.artwork",
     "empty.artwork",
     "launch.artwork",
 ];
@@ -120,17 +124,28 @@ pub struct Art {
 
 impl Current {
     fn art(&self, slot: &str, scheme: ColorScheme) -> Option<Art> {
+        self.art_for_width(slot, scheme, true)
+    }
+
+    fn art_for_width(&self, slot: &str, scheme: ColorScheme, regular: bool) -> Option<Art> {
         let dark = scheme == ColorScheme::Dark;
-        let asset = self.manifest.slot_asset(slot, dark)?;
+        let asset = self.manifest.slot_asset_for_width(slot, dark, regular)?;
         let [w, h] = *self.sizes.get(asset)?;
         Some(Art {
             bytes: self.images.get(asset)?.clone(),
-            look: self.manifest.slot_look(slot, dark).unwrap_or_default(),
+            look: self
+                .manifest
+                .slot_look_for_width(slot, dark, regular)
+                .unwrap_or_default(),
             size: [w as f32, h as f32],
         })
     }
 
     fn home_artwork(&self, scheme: ColorScheme) -> Option<Art> {
+        self.home_artwork_for_width(scheme, true)
+    }
+
+    fn home_artwork_for_width(&self, scheme: ColorScheme, regular: bool) -> Option<Art> {
         let hidden = self
             .manifest
             .home_identity
@@ -138,7 +153,7 @@ impl Current {
             .and_then(|h| h.artwork.as_ref())
             .is_some_and(|m| m.mode == "hidden");
         (!hidden)
-            .then(|| self.art("home.artwork", scheme))
+            .then(|| self.art_for_width("home.artwork", scheme, regular))
             .flatten()
     }
 }
@@ -191,10 +206,55 @@ pub fn art(slot: &str, scheme: ColorScheme) -> Option<Art> {
     read(|c| c.art(slot, scheme))
 }
 
+/// Whether `slot` was explicitly set to `null` in `scheme`, disabling fallback
+/// to another artwork slot.
+pub fn slot_explicitly_disabled(slot: &str, scheme: ColorScheme) -> bool {
+    read(|c| {
+        Some(
+            c.manifest
+                .slot_explicitly_null(slot, scheme == ColorScheme::Dark),
+        )
+    })
+    .unwrap_or(false)
+}
+
 /// The Home foreground (`home.artwork`), unless the pack turned it off
 /// (`homeIdentity.artwork: hidden`).
 pub fn home_artwork(scheme: ColorScheme) -> Option<Art> {
     read(|c| c.home_artwork(scheme))
+}
+
+/// Width-resolved Home foreground (`regular == true` for >= 768 pt, else `compact`).
+pub fn home_artwork_for_width(scheme: ColorScheme, regular: bool) -> Option<Art> {
+    read(|c| c.home_artwork_for_width(scheme, regular))
+}
+
+/// Resolved `homeActionSizes[slot]` (`[width, height]` in logical points),
+/// proportionally clamped to `max_bounds`.
+pub fn action_size(
+    slot: &str,
+    regular: bool,
+    default_size: [f32; 2],
+    max_bounds: [f32; 2],
+) -> [f32; 2] {
+    read(|c| {
+        Some(
+            c.manifest
+                .resolve_action_size(slot, regular, default_size, max_bounds),
+        )
+    })
+    .unwrap_or_else(|| super::pack::clamp_proportional_box(default_size, max_bounds))
+}
+
+/// Resolved `homeComposition` placement for Desktop (`desktop` profile, else
+/// `default`), or `None` when the theme leaves legacy Home composition active.
+pub fn home_composition(regular: bool) -> Option<super::pack::ResolvedHomeComposition> {
+    read(|c| {
+        c.manifest
+            .home_composition
+            .as_ref()?
+            .resolve(super::pack::HomeCompositionLayout::Desktop, regular)
+    })
 }
 
 /// The wallpaper behind the window: on Home `home.wallpaper`, else the

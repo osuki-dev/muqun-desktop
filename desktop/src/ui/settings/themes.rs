@@ -260,24 +260,67 @@ fn matches(query: &str, fields: &[Option<&str>]) -> bool {
             .any(|f| f.to_lowercase().contains(&q))
 }
 
+/// Whether `entry` in `library` is the theme currently active for `selected_id`
+/// (`"<id>@<version>"` matches that exact version; bare `"<id>"` matches the
+/// built-in or the primary/newest installed entry for `<id>`).
+pub(crate) fn is_library_entry_current(
+    selected_id: &str,
+    entry: &ThemeEntry,
+    library: &[ThemeEntry],
+) -> bool {
+    if selected_id.contains('@') {
+        return entry.install_id() == selected_id
+            || crate::theme::store::install_key(&entry.id, &entry.version) == selected_id;
+    }
+    if entry.id != selected_id {
+        return false;
+    }
+    library
+        .iter()
+        .find(|cand| cand.id == selected_id)
+        .is_none_or(|primary| primary.version == entry.version && primary.origin == entry.origin)
+}
+
+fn is_catalogue_version_current(
+    selected_id: &str,
+    entry: &IndexEntry,
+    library: &[ThemeEntry],
+) -> bool {
+    let key = entry.install_key();
+    if selected_id.contains('@') {
+        return selected_id == key;
+    }
+    if selected_id != entry.id {
+        return false;
+    }
+    library
+        .iter()
+        .find(|cand| cand.id == entry.id)
+        .is_some_and(|primary| primary.version == entry.version)
+}
+
 fn library_tile(s: &UiState, k: &Kit, entry: &ThemeEntry, w: f32) -> El {
     let language = s.cfg.general.language;
-    let current = entry.id == s.cfg.appearance.theme_id;
+    let current = is_library_entry_current(&s.cfg.appearance.theme_id, entry, &s.theme_library);
     let mut about = vec![format!("v{}", entry.version)];
     about.extend(entry.author.clone());
-    let (apply_id, remove_id) = (entry.id.clone(), entry.id.clone());
+    let install_id = entry.install_id();
+    let (apply_id, remove_id) = (install_id.clone(), install_id.clone());
     let remove = entry.origin.removable().then(|| {
         IconButton::new(&crate::ui::icons::DELETE)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .label(tr_ref(language, "Remove"))
-            .help(tr(language, &format!("Remove {}", entry.name)))
+            .help(tr(
+                language,
+                &format!("Remove {} v{}", entry.name, entry.version),
+            ))
             .on_press(move |s: &mut UiState| s.send(Command::ThemeRemove(remove_id.clone())))
             .build(k)
-            .key(format!("remove-{}", entry.id))
+            .key(format!("remove-{install_id}"))
     });
     let trailing = if !current {
-        let btn_apply_id = entry.id.clone();
+        let btn_apply_id = install_id.clone();
         let apply_btn = Button::new(tr_ref(language, "Apply"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
@@ -290,7 +333,7 @@ fn library_tile(s: &UiState, k: &Kit, entry: &ThemeEntry, w: f32) -> El {
                 s.send(Command::ThemeApply(btn_apply_id.clone(), scheme));
             })
             .build(k)
-            .key(format!("apply-{}", entry.id));
+            .key(format!("apply-{install_id}"));
         if let Some(rm) = remove {
             Some(hrow().gap(6.0).center_y().child(apply_btn).child(rm))
         } else {
@@ -303,7 +346,7 @@ fn library_tile(s: &UiState, k: &Kit, entry: &ThemeEntry, w: f32) -> El {
         s,
         k,
         Tile {
-            key: format!("theme-{}", entry.id),
+            key: format!("theme-{install_id}"),
             name: entry.name.clone(),
             about: about.join(" · "),
             picture: picture(
@@ -347,21 +390,40 @@ fn job_label(language: Language, job: &Job) -> (Tone, String) {
     }
 }
 
-fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
+fn gallery_tile(s: &UiState, k: &Kit, head_entry: &IndexEntry, w: f32) -> El {
     let language = s.cfg.general.language;
-    let current = entry.id == s.cfg.appearance.theme_id;
-    let installed = s.theme_library.iter().any(|t| t.id == entry.id);
-    let job = s.theme_jobs.get(&entry.id);
+    let history_rows = s.theme_histories.get(&head_entry.id);
+    let active_entry = s
+        .theme_selected_versions
+        .get(&head_entry.id)
+        .and_then(|ver| {
+            history_rows
+                .and_then(|rows| rows.iter().find(|r| &r.version == ver))
+                .or_else(|| (&head_entry.version == ver).then_some(head_entry))
+        })
+        .unwrap_or(head_entry);
+    let install_key = active_entry.install_key();
+    let current =
+        is_catalogue_version_current(&s.cfg.appearance.theme_id, active_entry, &s.theme_library);
+    let installed = s
+        .theme_library
+        .iter()
+        .any(|t| t.id == active_entry.id && t.version == active_entry.version);
+    let job = s.theme_jobs.get(&install_key).or_else(|| {
+        (active_entry.version == head_entry.version)
+            .then(|| s.theme_jobs.get(&active_entry.id))
+            .flatten()
+    });
     let running = job.is_some_and(|j| {
         matches!(
             j,
             Job::Downloading { .. } | Job::Verifying | Job::Installing
         )
     });
-    let mut about = vec![format!("v{}", entry.version)];
-    about.extend(entry.author.clone());
-    about.push(format!("{} KB", entry.bytes / 1024));
-    let id = entry.id.clone();
+    let mut about = vec![format!("v{}", active_entry.version)];
+    about.extend(active_entry.author.clone());
+    about.push(format!("{} KB", active_entry.bytes / 1024));
+    let id = install_key.clone();
 
     let trailing = if running {
         Some(
@@ -370,10 +432,10 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
                 .control_size(ControlSize::Small)
                 .disabled(true)
                 .build(k)
-                .key(format!("install-{}", entry.id)),
+                .key(format!("install-{install_key}")),
         )
     } else if current {
-        let reinstall_id = entry.id.clone();
+        let reinstall_id = install_key.clone();
         Some(
             hrow()
                 .gap(6.0)
@@ -391,12 +453,12 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
                             s.send(Command::ThemeInstall(reinstall_id.clone()))
                         })
                         .build(k)
-                        .key(format!("reinstall-{}", entry.id)),
+                        .key(format!("reinstall-{install_key}")),
                 ),
         )
     } else if installed {
-        let apply_id = entry.id.clone();
-        let reinstall_id = entry.id.clone();
+        let apply_id = install_key.clone();
+        let reinstall_id = install_key.clone();
         Some(
             hrow()
                 .gap(6.0)
@@ -414,7 +476,7 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
                             s.send(Command::ThemeApply(apply_id.clone(), scheme));
                         })
                         .build(k)
-                        .key(format!("apply-{}", entry.id)),
+                        .key(format!("apply-{install_key}")),
                 )
                 .child(
                     Button::new(tr_ref(language, "Reinstall"))
@@ -424,7 +486,7 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
                             s.send(Command::ThemeInstall(reinstall_id.clone()))
                         })
                         .build(k)
-                        .key(format!("reinstall-{}", entry.id)),
+                        .key(format!("reinstall-{install_key}")),
                 ),
         )
     } else {
@@ -434,12 +496,12 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut UiState| s.send(Command::ThemeInstall(id.clone())))
                 .build(k)
-                .key(format!("install-{}", entry.id)),
+                .key(format!("install-{install_key}")),
         )
     };
 
     let apply: Option<Apply> = (installed && !current).then(|| {
-        let apply_id = entry.id.clone();
+        let apply_id = install_key.clone();
         Box::new(move |s: &mut UiState| {
             let scheme = s.cfg.appearance.scheme;
             s.edit(ConfigEdit::ComputerTheme {
@@ -450,26 +512,102 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
         }) as Apply
     });
 
+    let has_history =
+        head_entry.history.is_some() || history_rows.is_some_and(|rows| rows.len() > 1);
+    let expanded = s.theme_expanded_histories.contains(&head_entry.id);
+    let version_status = has_history.then(|| {
+        let toggle_id = head_entry.id.clone();
+        let needs_fetch = !s.theme_histories.contains_key(&head_entry.id);
+        let toggle_label = if expanded {
+            format!("v{} ▴", active_entry.version)
+        } else {
+            format!("v{} ▾", active_entry.version)
+        };
+        let mut box_col = col()
+            .key(format!("history-{}", head_entry.id))
+            .w_full()
+            .gap(6.0);
+        let toggle_btn = Button::new(toggle_label)
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut UiState| {
+                if s.theme_expanded_histories.contains(&toggle_id) {
+                    s.theme_expanded_histories.remove(&toggle_id);
+                } else {
+                    s.theme_expanded_histories.insert(toggle_id.clone());
+                    if needs_fetch {
+                        s.send(Command::ThemeHistory(toggle_id.clone()));
+                    }
+                }
+            })
+            .build(k)
+            .key(format!("history-toggle-{}", head_entry.id));
+        let mut top_row = hrow().gap(6.0).center_y().flex_wrap().child(toggle_btn);
+        if expanded {
+            if let Some(rows) = history_rows {
+                for ver_entry in rows {
+                    let ver = ver_entry.version.clone();
+                    let theme_id = head_entry.id.clone();
+                    let selected_ver = ver == active_entry.version;
+                    let pill = Button::new(format!("v{ver}"))
+                        .variant(if selected_ver {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut UiState| {
+                            s.theme_selected_versions
+                                .insert(theme_id.clone(), ver.clone());
+                        })
+                        .build(k)
+                        .key(format!(
+                            "history-ver-{}-{}",
+                            head_entry.id, ver_entry.version
+                        ));
+                    top_row = top_row.child(pill);
+                }
+            } else {
+                top_row = top_row.child(
+                    text(tr_ref(language, "Loading…"))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                );
+            }
+        }
+        box_col = box_col.child(top_row);
+        if let Some(job) = job {
+            let (tone, words) = job_label(language, job);
+            box_col = box_col.child(status(k, "job", tone, words));
+        }
+        box_col
+    });
+
+    let status_el = match version_status {
+        Some(vs) => Some(vs),
+        None => job.map(|job| {
+            let (tone, words) = job_label(language, job);
+            status(k, "job", tone, words)
+        }),
+    };
+
+    let preview_path = s
+        .theme_previews
+        .get(&install_key)
+        .or_else(|| s.theme_previews.get(&active_entry.id))
+        .map(PathBuf::as_path);
+
     tile(
         s,
         k,
         Tile {
-            key: format!("gallery-{}", entry.id),
-            name: entry.name.clone(),
+            key: format!("gallery-{}", head_entry.id),
+            name: active_entry.name.clone(),
             about: about.join(" · "),
-            picture: picture(
-                k,
-                s.images.as_ref(),
-                s.theme_previews.get(&entry.id).map(PathBuf::as_path),
-                None,
-                w,
-            ),
+            picture: picture(k, s.images.as_ref(), preview_path, None, w),
             chips: None,
             trailing,
-            status: job.map(|job| {
-                let (tone, words) = job_label(language, job);
-                status(k, "job", tone, words)
-            }),
+            status: status_el,
             current,
             apply,
         },

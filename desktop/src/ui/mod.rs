@@ -885,7 +885,13 @@ pub struct UiState {
     /// Themes: the library, the gallery, running installs, the link field.
     pub theme_library: Arc<Vec<ThemeEntry>>,
     pub theme_gallery: Arc<GalleryView>,
-    /// Gallery card pictures keyed by theme id (`ThemeUpdate::Preview`).
+    /// Loaded historical version entries per gallery theme `id`.
+    pub theme_histories: HashMap<String, Vec<crate::theme::gallery::IndexEntry>>,
+    /// Currently inspected version (`version` string) on an expanded gallery card.
+    pub theme_selected_versions: HashMap<String, String>,
+    /// Gallery theme cards whose historical version strip is currently expanded.
+    pub theme_expanded_histories: HashSet<String>,
+    /// Gallery card pictures keyed by `id@version` and `id` (`ThemeUpdate::Preview`).
     pub theme_previews: HashMap<String, PathBuf>,
     pub theme_jobs: HashMap<String, Job>,
     pub theme_url: TextEdit,
@@ -1246,6 +1252,9 @@ impl UiState {
             cwd_input,
             theme_library: Arc::new(Vec::new()),
             theme_gallery: Arc::new(GalleryView::default()),
+            theme_histories: HashMap::new(),
+            theme_selected_versions: HashMap::new(),
+            theme_expanded_histories: HashSet::new(),
             theme_previews: HashMap::new(),
             theme_jobs: HashMap::new(),
             theme_url: TextEdit::new(""),
@@ -7257,6 +7266,9 @@ impl UiState {
         match update {
             ThemeUpdate::Library(list) => self.theme_library = list,
             ThemeUpdate::Gallery(view) => self.theme_gallery = view,
+            ThemeUpdate::History { id, entries } => {
+                self.theme_histories.insert(id, entries);
+            }
             ThemeUpdate::Preview { id, path } => {
                 self.theme_previews.insert(id, path);
             }
@@ -7285,15 +7297,32 @@ impl UiState {
                 self.dark = self.effective_dark();
             }
             ThemeUpdate::Applied(applied) => {
-                let (id, scheme) = (applied.manifest.id.clone(), applied.scheme);
+                let (base_id, ver, scheme) = (
+                    applied.manifest.id.clone(),
+                    applied.manifest.version.clone(),
+                    applied.scheme,
+                );
+                let versioned_key = crate::theme::store::install_key(&base_id, &ver);
+                let active_key = if base_id == crate::theme::omarchy::ID {
+                    base_id.clone()
+                } else if self.cfg.appearance.theme_id == versioned_key
+                    || self
+                        .theme_library
+                        .iter()
+                        .any(|e| e.install_id() == versioned_key)
+                {
+                    versioned_key
+                } else {
+                    base_id.clone()
+                };
                 match crate::theme::apply::activate(applied) {
                     Ok(_) => {
-                        self.cfg.appearance.theme_id = id.clone();
-                        if id != crate::theme::omarchy::ID {
+                        self.cfg.appearance.theme_id = active_key;
+                        if base_id != crate::theme::omarchy::ID {
                             self.cfg.appearance.scheme = scheme;
                         }
                         self.dark = self.effective_dark();
-                        self.status = format!("Theme: {id}");
+                        self.status = format!("Theme: {base_id}");
                         self.arm_splash(splash::SplashKind::Theme);
                         fx::trigger_theme_reveal();
                     }
@@ -8622,6 +8651,9 @@ impl UiState {
             UiAction::ThemeFilePicked(path) => self.send(Command::ThemeImportFile(path)),
             UiAction::BotAvatarFilePicked(path) => {
                 orchestration::bots::on_avatar_file_picked(self, path);
+            }
+            UiAction::BotAvatarCatalogLoaded(result) => {
+                orchestration::bots::on_avatar_catalog_loaded(self, result);
             }
             UiAction::ViewerLoaded { path, loaded } => self.viewer_loaded(&path, *loaded),
             UiAction::FileSaved(result) => self.file_saved(result),

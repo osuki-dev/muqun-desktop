@@ -128,6 +128,15 @@ pub struct Manifest {
     pub variant_decorations: VariantDecorations,
     #[serde(default)]
     pub home_identity: Option<HomeIdentity>,
+    /// Optional top-level Home artwork placement (`homeComposition`) shared across
+    /// App (`classic`, `editorial`) and Desktop (`desktop`, falling back to `default`).
+    #[serde(default)]
+    pub home_composition: Option<HomeComposition>,
+    /// Optional top-level theme-authored dimensions (`homeActionSizes`) for
+    /// wordless Home action artwork (`home.reply.artwork`, `home.bots.artwork`,
+    /// `home.bot-manage.artwork`, `home.session-create.artwork`).
+    #[serde(default)]
+    pub home_action_sizes: BTreeMap<String, Option<HomeActionSizeProfile>>,
     /// Chrome glyphs the pack replaces (`chrome.settings`, `home.arrow` …);
     /// a malformed entry is dropped, never fatal, as in the App.
     #[serde(default, deserialize_with = "lenient")]
@@ -276,9 +285,20 @@ impl Default for SlotLook {
 
 impl Slot {
     /// The image a wide window shows: the `regular` replacement when the
-    /// author made one (a desktop window is the App's regular width class).
+    /// author made one (a desktop window >= 768 pt is the App's regular width class).
     pub fn asset(&self) -> &str {
-        self.regular.as_ref().map_or(&self.asset, |r| &r.asset)
+        self.asset_for_width(true)
+    }
+
+    /// The image for the given width class (`regular == true` for >= 768 pt,
+    /// `compact` for < 768 pt), falling back to the base `asset`.
+    pub fn asset_for_width(&self, regular: bool) -> &str {
+        let specific = if regular {
+            self.regular.as_ref()
+        } else {
+            self.compact.as_ref()
+        };
+        specific.map_or(&self.asset, |r| &r.asset)
     }
 
     /// How the wide window shows it: the `regular` replacement's own fit,
@@ -291,20 +311,30 @@ impl Slot {
     /// base slot specifies an explicit `opacity` (e.g. `0.18` for
     /// `home.composer.decoration`).
     pub fn look_with_default_opacity(&self, default_opacity: f32) -> SlotLook {
-        let r = self.regular.as_ref();
-        let fit = r.and_then(|r| r.fit.as_deref()).or(self.fit.as_deref());
+        self.look_for_width(true, default_opacity)
+    }
+
+    pub fn look_for_width(&self, regular: bool, default_opacity: f32) -> SlotLook {
+        let specific = if regular {
+            self.regular.as_ref()
+        } else {
+            self.compact.as_ref()
+        };
+        let fit = specific
+            .and_then(|r| r.fit.as_deref())
+            .or(self.fit.as_deref());
         SlotLook {
             cover: fit == Some("cover"),
-            opacity: r
+            opacity: specific
                 .and_then(|r| r.opacity)
                 .or(self.opacity)
                 .filter(|o| o.is_finite())
                 .map_or(default_opacity, |o| o.clamp(0.0, 1.0)),
-            focal: r
+            focal: specific
                 .and_then(|r| r.focal_point)
                 .or(self.focal_point)
                 .map_or([0.5, 0.5], |f| [f.x.clamp(0.0, 1.0), f.y.clamp(0.0, 1.0)]),
-            outset: r
+            outset: specific
                 .and_then(|r| r.outset)
                 .or(self.outset)
                 .map_or([0.0; 3], Outset::bounded),
@@ -343,6 +373,425 @@ pub struct HomeIdentity {
     pub logo: Option<Mode>,
     #[serde(default)]
     pub artwork: Option<Mode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum HomeAnchor {
+    #[serde(rename = "top-left")]
+    TopLeft,
+    #[serde(rename = "top")]
+    Top,
+    #[serde(rename = "top-right")]
+    TopRight,
+    #[serde(rename = "left")]
+    Left,
+    #[serde(rename = "center")]
+    Center,
+    #[serde(rename = "right")]
+    Right,
+    #[serde(rename = "bottom-left")]
+    BottomLeft,
+    #[serde(rename = "bottom")]
+    Bottom,
+    #[serde(rename = "bottom-right")]
+    BottomRight,
+}
+
+impl HomeAnchor {
+    pub const fn x_factor(self) -> f32 {
+        match self {
+            Self::TopLeft | Self::Left | Self::BottomLeft => 0.0,
+            Self::TopRight | Self::Right | Self::BottomRight => 1.0,
+            Self::Top | Self::Center | Self::Bottom => 0.5,
+        }
+    }
+
+    pub const fn y_factor(self) -> f32 {
+        match self {
+            Self::TopLeft | Self::Top | Self::TopRight => 0.0,
+            Self::BottomLeft | Self::Bottom | Self::BottomRight => 1.0,
+            Self::Left | Self::Center | Self::Right => 0.5,
+        }
+    }
+
+    pub const fn has_left(self) -> bool {
+        matches!(self, Self::TopLeft | Self::Left | Self::BottomLeft)
+    }
+
+    pub const fn has_top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::Top | Self::TopRight)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HomeFade {
+    Auto,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeFadeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    None,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HomePlacementPatch {
+    #[serde(default)]
+    pub anchor: Option<HomeAnchor>,
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+    #[serde(default)]
+    pub offset_x: Option<f32>,
+    #[serde(default)]
+    pub offset_y: Option<f32>,
+    #[serde(default)]
+    pub fade: Option<HomeFade>,
+    #[serde(default)]
+    pub fade_strength: Option<f32>,
+}
+
+impl HomePlacementPatch {
+    fn check(&self, base: &str, issue: &mut dyn FnMut(&str, &str)) {
+        if let Some(w) = self.width {
+            if !w.is_finite() || !(0.2..=1.5).contains(&w) {
+                issue(&format!("{base}.width"), "Expected a number in 0.2..=1.5");
+            }
+        }
+        if let Some(h) = self.height {
+            if !h.is_finite() || !(0.2..=1.5).contains(&h) {
+                issue(&format!("{base}.height"), "Expected a number in 0.2..=1.5");
+            }
+        }
+        if let Some(ox) = self.offset_x {
+            if !ox.is_finite() || !(-0.5..=0.5).contains(&ox) {
+                issue(
+                    &format!("{base}.offsetX"),
+                    "Expected a number in -0.5..=0.5",
+                );
+            }
+        }
+        if let Some(oy) = self.offset_y {
+            if !oy.is_finite() || !(-0.5..=0.5).contains(&oy) {
+                issue(
+                    &format!("{base}.offsetY"),
+                    "Expected a number in -0.5..=0.5",
+                );
+            }
+        }
+        if let Some(fs) = self.fade_strength {
+            if !fs.is_finite() || !(0.0..=1.0).contains(&fs) {
+                issue(
+                    &format!("{base}.fadeStrength"),
+                    "Expected a number in 0..=1",
+                );
+            }
+        }
+    }
+
+    fn apply_to(&self, out: &mut ResolvedHomeComposition) {
+        if let Some(anchor) = self.anchor {
+            out.anchor = anchor;
+        }
+        if let Some(w) = self.width.filter(|v| v.is_finite()) {
+            out.width = w.clamp(0.2, 1.5);
+        }
+        if let Some(h) = self.height.filter(|v| v.is_finite()) {
+            out.height = h.clamp(0.2, 1.5);
+        }
+        if let Some(ox) = self.offset_x.filter(|v| v.is_finite()) {
+            out.offset_x = ox.clamp(-0.5, 0.5);
+        }
+        if let Some(oy) = self.offset_y.filter(|v| v.is_finite()) {
+            out.offset_y = oy.clamp(-0.5, 0.5);
+        }
+        if let Some(fade) = self.fade {
+            out.fade = fade;
+        }
+        if let Some(fs) = self.fade_strength.filter(|v| v.is_finite()) {
+            out.fade_strength = fs.clamp(0.0, 1.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HomeCompositionProfile {
+    #[serde(default)]
+    pub anchor: Option<HomeAnchor>,
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+    #[serde(default)]
+    pub offset_x: Option<f32>,
+    #[serde(default)]
+    pub offset_y: Option<f32>,
+    #[serde(default)]
+    pub fade: Option<HomeFade>,
+    #[serde(default)]
+    pub fade_strength: Option<f32>,
+    #[serde(default)]
+    pub compact: Option<HomePlacementPatch>,
+    #[serde(default)]
+    pub regular: Option<HomePlacementPatch>,
+}
+
+impl HomeCompositionProfile {
+    fn base_patch(&self) -> HomePlacementPatch {
+        HomePlacementPatch {
+            anchor: self.anchor,
+            width: self.width,
+            height: self.height,
+            offset_x: self.offset_x,
+            offset_y: self.offset_y,
+            fade: self.fade,
+            fade_strength: self.fade_strength,
+        }
+    }
+
+    fn check(&self, base: &str, issue: &mut dyn FnMut(&str, &str)) {
+        self.base_patch().check(base, issue);
+        if let Some(compact) = &self.compact {
+            compact.check(&format!("{base}.compact"), issue);
+        }
+        if let Some(regular) = &self.regular {
+            regular.check(&format!("{base}.regular"), issue);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HomeComposition {
+    #[serde(default)]
+    pub default: Option<HomeCompositionProfile>,
+    #[serde(default)]
+    pub classic: Option<HomeCompositionProfile>,
+    #[serde(default)]
+    pub editorial: Option<HomeCompositionProfile>,
+    #[serde(default)]
+    pub desktop: Option<HomeCompositionProfile>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HomeActionSizePatch {
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+}
+
+impl HomeActionSizePatch {
+    fn check(&self, base: &str, issue: &mut dyn FnMut(&str, &str)) {
+        if let Some(w) = self.width {
+            if !w.is_finite() || !(16.0..=320.0).contains(&w) {
+                issue(&format!("{base}.width"), "Expected a number in 16..=320");
+            }
+        }
+        if let Some(h) = self.height {
+            if !h.is_finite() || !(16.0..=160.0).contains(&h) {
+                issue(&format!("{base}.height"), "Expected a number in 16..=160");
+            }
+        }
+    }
+
+    fn apply_to(&self, size: &mut [f32; 2]) {
+        if let Some(w) = self.width.filter(|v| v.is_finite()) {
+            size[0] = w.clamp(16.0, 320.0);
+        }
+        if let Some(h) = self.height.filter(|v| v.is_finite()) {
+            size[1] = h.clamp(16.0, 160.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HomeActionSizeProfile {
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+    #[serde(default)]
+    pub compact: Option<HomeActionSizePatch>,
+    #[serde(default)]
+    pub regular: Option<HomeActionSizePatch>,
+}
+
+impl HomeActionSizeProfile {
+    fn check(&self, base: &str, issue: &mut dyn FnMut(&str, &str)) {
+        HomeActionSizePatch {
+            width: self.width,
+            height: self.height,
+        }
+        .check(base, issue);
+        if let Some(c) = &self.compact {
+            c.check(&format!("{base}.compact"), issue);
+        }
+        if let Some(r) = &self.regular {
+            r.check(&format!("{base}.regular"), issue);
+        }
+    }
+
+    fn apply_to(&self, regular: bool, size: &mut [f32; 2]) {
+        HomeActionSizePatch {
+            width: self.width,
+            height: self.height,
+        }
+        .apply_to(size);
+        let dev = if regular {
+            self.regular.as_ref()
+        } else {
+            self.compact.as_ref()
+        };
+        if let Some(d) = dev {
+            d.apply_to(size);
+        }
+    }
+}
+
+/// Proportionally clamp `[w, h]` into `[max_w, max_h]` without stretching or cropping.
+pub fn clamp_proportional_box(size: [f32; 2], max_bounds: [f32; 2]) -> [f32; 2] {
+    let w = size[0].max(1.0);
+    let h = size[1].max(1.0);
+    let max_w = max_bounds[0].max(1.0);
+    let max_h = max_bounds[1].max(1.0);
+    let scale = (max_w / w).min(max_h / h).min(1.0);
+    [w * scale, h * scale]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeCompositionLayout {
+    Classic,
+    Editorial,
+    Desktop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedHomeComposition {
+    pub anchor: HomeAnchor,
+    pub width: f32,
+    pub height: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub fade: HomeFade,
+    pub fade_strength: f32,
+}
+
+impl Default for ResolvedHomeComposition {
+    fn default() -> Self {
+        Self {
+            anchor: HomeAnchor::BottomRight,
+            width: 1.0,
+            height: 0.72,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            fade: HomeFade::Auto,
+            fade_strength: 0.8,
+        }
+    }
+}
+
+impl ResolvedHomeComposition {
+    /// `[left, top, width, height]` in points relative to the Home content viewport.
+    pub fn frame(self, viewport_w: f32, viewport_h: f32) -> [f32; 4] {
+        let w = viewport_w * self.width;
+        let h = viewport_h * self.height;
+        let left = (viewport_w - w) * self.anchor.x_factor() + viewport_w * self.offset_x;
+        let top = (viewport_h - h) * self.anchor.y_factor() + viewport_h * self.offset_y;
+        [left, top, w, h]
+    }
+
+    pub const fn effective_fade_edge(self) -> HomeFadeEdge {
+        match self.fade {
+            HomeFade::Auto => {
+                if self.anchor.has_left() {
+                    HomeFadeEdge::Right
+                } else if self.anchor.has_top() {
+                    HomeFadeEdge::Bottom
+                } else {
+                    HomeFadeEdge::Left
+                }
+            }
+            HomeFade::Left => HomeFadeEdge::Left,
+            HomeFade::Right => HomeFadeEdge::Right,
+            HomeFade::Top => HomeFadeEdge::Top,
+            HomeFade::Bottom => HomeFadeEdge::Bottom,
+            HomeFade::None => HomeFadeEdge::None,
+        }
+    }
+}
+
+impl HomeComposition {
+    fn check(&self, issue: &mut dyn FnMut(&str, &str)) {
+        for (name, profile) in [
+            ("homeComposition.default", &self.default),
+            ("homeComposition.classic", &self.classic),
+            ("homeComposition.editorial", &self.editorial),
+            ("homeComposition.desktop", &self.desktop),
+        ] {
+            if let Some(p) = profile {
+                p.check(name, issue);
+            }
+        }
+    }
+
+    /// Exact port of `resolveHomeComposition(composition, layout, device)` in
+    /// `home-composition.ts`: `engine defaults -> default base -> default device
+    /// -> selected layout base -> selected layout device`; returns `None` when
+    /// neither `default` nor `layout` is declared (preserving legacy composition).
+    pub fn resolve(
+        &self,
+        layout: HomeCompositionLayout,
+        regular: bool,
+    ) -> Option<ResolvedHomeComposition> {
+        let shared = self.default.as_ref();
+        let chosen = match layout {
+            HomeCompositionLayout::Classic => self.classic.as_ref(),
+            HomeCompositionLayout::Editorial => self.editorial.as_ref(),
+            HomeCompositionLayout::Desktop => self.desktop.as_ref(),
+        };
+        if shared.is_none() && chosen.is_none() {
+            return None;
+        }
+        let mut out = ResolvedHomeComposition::default();
+        if let Some(s) = shared {
+            s.base_patch().apply_to(&mut out);
+            let dev = if regular {
+                s.regular.as_ref()
+            } else {
+                s.compact.as_ref()
+            };
+            if let Some(d) = dev {
+                d.apply_to(&mut out);
+            }
+        }
+        if let Some(c) = chosen {
+            c.base_patch().apply_to(&mut out);
+            let dev = if regular {
+                c.regular.as_ref()
+            } else {
+                c.compact.as_ref()
+            };
+            if let Some(d) = dev {
+                d.apply_to(&mut out);
+            }
+        }
+        Some(out)
+    }
 }
 
 /// `{ mode: default | hidden | custom }`, with the custom `asset` (a logo).
@@ -863,7 +1312,7 @@ fn plain_text(s: &str, max: usize) -> bool {
 }
 
 /// `^\d+\.\d+\.\d+$`, at most 32.
-fn is_semver(s: &str) -> bool {
+pub(crate) fn is_semver(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
     s.len() <= 32
         && parts.len() == 3
@@ -1050,6 +1499,14 @@ impl Manifest {
         if let Some(preview) = &self.preview {
             reference(preview, "preview".into());
         }
+        if let Some(comp) = &self.home_composition {
+            comp.check(issue);
+        }
+        for (slot, profile) in &self.home_action_sizes {
+            if let Some(p) = profile {
+                p.check(&format!("homeActionSizes.{slot}"), issue);
+            }
+        }
 
         if issues.is_empty() {
             Ok(())
@@ -1062,25 +1519,80 @@ impl Manifest {
     /// The image a slot shows in `scheme`: the scheme's own decoration, else
     /// the shared one. `None` when the slot is absent or explicitly empty.
     pub fn slot_asset(&self, slot: &str, dark: bool) -> Option<&str> {
+        self.slot_asset_for_width(slot, dark, true)
+    }
+
+    pub fn slot_asset_for_width(&self, slot: &str, dark: bool, regular: bool) -> Option<&str> {
         let own = if dark {
             &self.variant_decorations.dark
         } else {
             &self.variant_decorations.light
         };
         match own.get(slot) {
-            Some(Some(s)) => Some(s.asset()),
+            Some(Some(s)) => Some(s.asset_for_width(regular)),
             Some(None) => None,
             None => self
                 .decoration
                 .get(slot)
                 .and_then(|s| s.as_ref())
-                .map(Slot::asset),
+                .map(|s| s.asset_for_width(regular)),
+        }
+    }
+
+    /// Resolve `homeActionSizes[slot]` (`engine default -> base -> device`),
+    /// falling back to `"home.bots.artwork"`'s size profile when
+    /// `"home.bot-manage.artwork"` has no own profile, then proportionally
+    /// clamping to `max_bounds`.
+    pub fn resolve_action_size(
+        &self,
+        slot: &str,
+        regular: bool,
+        default_size: [f32; 2],
+        max_bounds: [f32; 2],
+    ) -> [f32; 2] {
+        let mut out = default_size;
+        let profile = self
+            .home_action_sizes
+            .get(slot)
+            .and_then(|p| p.as_ref())
+            .or_else(|| {
+                (slot == "home.bot-manage.artwork" && !self.home_action_sizes.contains_key(slot))
+                    .then(|| {
+                        self.home_action_sizes
+                            .get("home.bots.artwork")
+                            .and_then(|p| p.as_ref())
+                    })
+                    .flatten()
+            });
+        if let Some(p) = profile {
+            p.apply_to(regular, &mut out);
+        }
+        clamp_proportional_box(out, max_bounds)
+    }
+
+    /// Whether `slot` was explicitly set to `null` in `scheme`'s own
+    /// `variantDecorations` or in shared `decoration` (without a non-null
+    /// variant override), disabling fallback to a sibling artwork slot.
+    pub fn slot_explicitly_null(&self, slot: &str, dark: bool) -> bool {
+        let own = if dark {
+            &self.variant_decorations.dark
+        } else {
+            &self.variant_decorations.light
+        };
+        match own.get(slot) {
+            Some(Some(_)) => false,
+            Some(None) => true,
+            None => matches!(self.decoration.get(slot), Some(None)),
         }
     }
 
     /// How the slot's image is shown in `scheme` (fit, opacity, focal point),
     /// from the scheme's own decoration, else the shared one.
     pub fn slot_look(&self, slot: &str, dark: bool) -> Option<SlotLook> {
+        self.slot_look_for_width(slot, dark, true)
+    }
+
+    pub fn slot_look_for_width(&self, slot: &str, dark: bool, regular: bool) -> Option<SlotLook> {
         let default_opacity = if slot == "home.composer.decoration" {
             0.18
         } else {
@@ -1092,13 +1604,13 @@ impl Manifest {
             &self.variant_decorations.light
         };
         match own.get(slot) {
-            Some(Some(s)) => Some(s.look_with_default_opacity(default_opacity)),
+            Some(Some(s)) => Some(s.look_for_width(regular, default_opacity)),
             Some(None) => None,
             None => self
                 .decoration
                 .get(slot)
                 .and_then(|s| s.as_ref())
-                .map(|s| s.look_with_default_opacity(default_opacity)),
+                .map(|s| s.look_for_width(regular, default_opacity)),
         }
     }
 
@@ -1944,5 +2456,101 @@ pub(crate) mod tests {
         assert_eq!(d.send_burst, Some(DesktopBurstFx::Sparkles));
         assert_eq!(d.parallax, Some(0.55));
         assert_eq!(d.spring, Some(DesktopSpringPreset::Bouncy));
+    }
+
+    #[test]
+    fn home_composition_matches_shared_precedence_and_explicit_null_disables_slot_fallback() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(crate::theme::COVER_COURIER_JSON).unwrap();
+        // Absent `homeComposition` or only `classic` profile -> Desktop preserves legacy (`None`).
+        value["homeComposition"] = serde_json::json!({
+            "classic": { "anchor": "top-left", "width": 0.5 }
+        });
+        let m_classic_only = parse_manifest(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            m_classic_only
+                .home_composition
+                .as_ref()
+                .unwrap()
+                .resolve(HomeCompositionLayout::Desktop, true),
+            None
+        );
+
+        // Precedence: engine defaults -> default base -> default device -> desktop base -> desktop device.
+        value["homeComposition"] = serde_json::json!({
+            "default": {
+                "anchor": "bottom-left",
+                "width": 0.6,
+                "fadeStrength": 0.5,
+                "regular": { "width": 0.8, "offsetX": 0.1 }
+            },
+            "desktop": {
+                "height": 0.9,
+                "regular": { "anchor": "right", "offsetY": -0.05 }
+            }
+        });
+        value["decoration"]["home.bot-manage.artwork"] = serde_json::Value::Null;
+        let m = parse_manifest(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(m.slot_explicitly_null("home.bot-manage.artwork", true));
+        assert!(!m.slot_explicitly_null("home.bots.artwork", true));
+
+        let comp_reg = m
+            .home_composition
+            .as_ref()
+            .unwrap()
+            .resolve(HomeCompositionLayout::Desktop, true)
+            .unwrap();
+        assert_eq!(comp_reg.anchor, HomeAnchor::Right);
+        assert!((comp_reg.width - 0.8).abs() < 1e-5);
+        assert!((comp_reg.height - 0.9).abs() < 1e-5);
+        assert!((comp_reg.offset_x - 0.1).abs() < 1e-5);
+        assert!((comp_reg.offset_y - (-0.05)).abs() < 1e-5);
+        assert_eq!(comp_reg.fade, HomeFade::Auto);
+        assert_eq!(comp_reg.effective_fade_edge(), HomeFadeEdge::Left);
+        assert!((comp_reg.fade_strength - 0.5).abs() < 1e-5);
+        let [fx, fy, fw, fh] = comp_reg.frame(1000.0, 800.0);
+        assert!((fw - 800.0).abs() < 1e-3);
+        assert!((fh - 720.0).abs() < 1e-3);
+        assert!((fx - 300.0).abs() < 1e-3);
+        assert!((fy - 0.0).abs() < 1e-3);
+
+        let comp_compact = m
+            .home_composition
+            .as_ref()
+            .unwrap()
+            .resolve(HomeCompositionLayout::Desktop, false)
+            .unwrap();
+        assert_eq!(comp_compact.anchor, HomeAnchor::BottomLeft);
+        assert_eq!(comp_compact.effective_fade_edge(), HomeFadeEdge::Right);
+        assert!((comp_compact.width - 0.6).abs() < 1e-5);
+
+        // `homeActionSizes`: `home.bot-manage.artwork` inherits `home.bots.artwork` when absent,
+        // and wide banners clamp proportionally to available host bounds without stretching.
+        value["homeActionSizes"] = serde_json::json!({
+            "home.bots.artwork": {
+                "width": 120,
+                "height": 40,
+                "regular": { "width": 160 }
+            },
+            "home.reply.artwork": {
+                "width": 200,
+                "height": 50
+            }
+        });
+        let m_sizes = parse_manifest(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let manage_sz = m_sizes.resolve_action_size(
+            "home.bot-manage.artwork",
+            true,
+            [18.0, 18.0],
+            [80.0, 40.0],
+        );
+        // 160x40 proportionally clamped to max width 80 -> 80x20 (preserves 4:1 aspect ratio!).
+        assert!((manage_sz[0] - 80.0).abs() < 1e-4);
+        assert!((manage_sz[1] - 20.0).abs() < 1e-4);
+        let reply_sz =
+            m_sizes.resolve_action_size("home.reply.artwork", true, [20.0, 20.0], [120.0, 24.0]);
+        // 200x50 clamped by height 24 (scale 0.48) -> 96x24.
+        assert!((reply_sz[0] - 96.0).abs() < 1e-4);
+        assert!((reply_sz[1] - 24.0).abs() < 1e-4);
     }
 }

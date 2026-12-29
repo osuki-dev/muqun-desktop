@@ -1339,7 +1339,7 @@ pub(super) fn right_panel_toggle(s: &UiState, k: &Kit) -> El {
             "Show right panel"
         },
     );
-    super::icons::header_button(&INSPECTOR, label)
+    art::header_button(s, k, "home.terminal", &INSPECTOR, label)
         .variant(if open {
             IconButtonVariant::Contrast
         } else {

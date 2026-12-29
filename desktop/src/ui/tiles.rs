@@ -1489,8 +1489,16 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
             s.pending_tile = Some(i);
             s.go(Mode::Home);
         });
-    if let Some(create_glyph) = super::art::themed_glyph(s, "chrome.create", 14.0, k.c.submit_fg) {
-        new_session = new_session.leading(create_glyph);
+    if let Some(create_art) = super::art::action_artwork_sized(
+        s,
+        "home.session-create.artwork",
+        [16.0, 16.0],
+        [72.0, 22.0],
+    )
+    .map(|(el, _)| el)
+    .or_else(|| super::art::themed_glyph(s, "chrome.create", 14.0, k.c.submit_fg))
+    {
+        new_session = new_session.leading(create_art);
     }
     let new_session = new_session.build(k).key(format!("tile-new-{i}"));
 

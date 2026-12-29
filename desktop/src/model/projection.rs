@@ -1376,6 +1376,7 @@ impl Core {
                     | Command::PairComputerToken { .. }
                     | Command::Voice(_)
                     | Command::ThemeRefresh
+                    | Command::ThemeHistory(_)
                     | Command::ThemeInstall(_)
                     | Command::ThemeRemove(_)
                     | Command::ThemeApply(..)
@@ -1387,6 +1388,7 @@ impl Core {
                     | Command::InstallDesktopUpdate(_)
                     | Command::CheckDesktopUpdate
                     | Command::CheckDesktopUpdateFresh
+                    | Command::LoadBotAvatarCatalog
                     | Command::RefreshLocalPairings
                     | Command::RefreshLocalGatewayControl
                     | Command::RunLocalGatewayControl(_)
@@ -1875,6 +1877,7 @@ impl Core {
             },
             Command::Compose(command) => self.compose(command).await,
             command @ (Command::ThemeRefresh
+            | Command::ThemeHistory(_)
             | Command::ThemeInstall(_)
             | Command::ThemeRemove(_)
             | Command::ThemeApply(..)
@@ -2501,6 +2504,12 @@ impl Core {
                         let _ = core.auto_check_and_update_local_gateway(true).await;
                     });
                 }
+            }
+            Command::LoadBotAvatarCatalog => {
+                let res = crate::ui::orchestration::bot_presets::load_remote_catalog().await;
+                self.inbox.push(Update::Ui(
+                    crate::model::inbox::UiAction::BotAvatarCatalogLoaded(res),
+                ));
             }
             Command::CheckGatewayUpdate => {
                 let is_local = crate::hub::is_local_connection();
