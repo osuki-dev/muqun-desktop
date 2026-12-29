@@ -6857,6 +6857,35 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .await
         })
     }
+    fn try_steer_active_turn<'a>(&'a self, id: &'a str, text: &'a str) -> AgentFuture<'a, bool> {
+        Box::pin(async move {
+            if self.terminal_live(id).await.is_some()
+                || text.trim().is_empty()
+                || text.trim_start().starts_with('/')
+            {
+                return Ok(false);
+            }
+            let Some(session) = self.retained(id) else {
+                return Ok(false);
+            };
+            drop(session.retirement.lock().await);
+            if !session.connected.load(Ordering::Acquire)
+                || !session.busy.load(Ordering::Acquire)
+                || !session.supports_any_steering::<P>()
+                || session.client.has_pending_server_requests()
+            {
+                return Ok(false);
+            }
+            {
+                let state = session.state.lock().await;
+                if !state.permissions.is_empty() || !state.forms.is_empty() {
+                    return Ok(false);
+                }
+            }
+            let prepared = operations::prompt_parts(text, &[], session.prompt_capabilities).await?;
+            self.steer_queued_and_prompt(&session, id, &prepared).await
+        })
+    }
     fn interrupt<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             if let Some(live) = self.terminal_live(id).await {

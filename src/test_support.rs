@@ -1337,6 +1337,8 @@ pub(crate) struct FakeAgent {
     /// Specific session ids for which `session_mcp_connected` reports `true`
     /// even when the shared runtime `mcp` is `None`.
     pub session_mcp_asids: Vec<String>,
+    /// Whether `try_steer_active_turn` accepts live mid-turn notice steering.
+    pub supports_live_steering: bool,
 }
 
 /// How a [`FakeAgent`] refuses a prompt.
@@ -1465,7 +1467,13 @@ impl FakeAgent {
             interrupts_hang: Arc::default(),
             no_session_instructions: false,
             session_mcp_asids: Vec::new(),
+            supports_live_steering: false,
         }
+    }
+
+    pub fn with_live_steering(mut self) -> Self {
+        self.supports_live_steering = true;
+        self
     }
 
     /// An agent that keeps no per-session instruction.
@@ -1883,6 +1891,24 @@ impl agents::ports::agent::AgentPort for FakeAgent {
             match &self.dispatch_error {
                 Some(error) => Err(error.error()),
                 None => Ok(()),
+            }
+        })
+    }
+    fn try_steer_active_turn<'a>(
+        &'a self,
+        _session_id: &'a str,
+        text: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, bool> {
+        if !self.supports_live_steering {
+            return Box::pin(async { Ok(false) });
+        }
+        self.record("try_steer_active_turn");
+        self.deliveries.lock().unwrap().push(Some("steer".into()));
+        self.prompts.lock().unwrap().push(text.to_owned());
+        Box::pin(async move {
+            match &self.dispatch_error {
+                Some(error) => Err(error.error()),
+                None => Ok(true),
             }
         })
     }

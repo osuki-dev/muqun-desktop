@@ -32,6 +32,10 @@ const RETRY_WITHIN: Duration = Duration::from_secs(60 * 60);
 /// Post-boot grace window so a transient startup delivery error (while an
 /// agent adapter finishes warming up) never drops a pre-restart notice.
 const POST_BOOT_RETRY_GRACE: Duration = Duration::from_secs(5 * 60);
+/// Minimum settle age before steering a `[Muqun task update]` into an active
+/// parent turn, giving an immediate `tasks.wait` call first chance to return
+/// the child's result synchronously without a duplicate mid-turn steer.
+const MID_TURN_STEER_GRACE: Duration = Duration::from_secs(15);
 /// Maximum file paths inlined in notices and summary `answer` before pointing
 /// to `result.files` / `tasks.read(what: "changes")`.
 const INLINE_FILES_CAP: usize = 6;
@@ -188,9 +192,9 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
     }
     let readiness = match parent_ended(state, &child).await {
         Some(why) => Ready::Never(why),
-        None => ready(state, target).await,
+        None => ready(state, target, std::slice::from_ref(&child)).await,
     };
-    match readiness {
+    let steer_only = match readiness {
         Ready::NotYet => return 0,
         // The record is the Home row and the parent's own summary.
         Ready::Never(why) => {
@@ -198,8 +202,9 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
             state.tasks.told_task(&child).await;
             return 0;
         }
-        Ready::Now => {}
-    }
+        Ready::Now => false,
+        Ready::SteerActiveTurn => true,
+    };
     let line = message(state, &child).await;
     // The child may have been reopened or moved to a failover attempt while
     // we prepared the message: never tell a stale reported state.
@@ -216,6 +221,28 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
         tracing::info!(task = %child.id.0, why, "notices: the parent is not told");
         state.tasks.told_task(&child).await;
         return 0;
+    }
+    if steer_only {
+        return match try_steer(state, target, &line).await {
+            Ok(true) => {
+                acknowledge_delivered_to_parent(state, &child).await;
+                1
+            }
+            Ok(false) => 0,
+            Err(SendFailure::Ambiguous(error)) => {
+                tracing::warn!(
+                    task = %child.id.0,
+                    %error,
+                    "notices: ambiguous mid-turn steer outcome; marking told without automatic retry"
+                );
+                acknowledge_delivered_to_parent(state, &child).await;
+                0
+            }
+            Err(SendFailure::NotSubmitted(error)) => {
+                tracing::debug!(task = %child.id.0, %error, "notices: mid-turn steer deferred");
+                0
+            }
+        };
     }
     if let NoticeTarget::Session { asid, .. } = target {
         state
@@ -292,7 +319,7 @@ async fn deliver_immediate_group(
     if active_children.len() == 1 {
         return deliver_one(state, active_children.pop().unwrap(), target).await;
     }
-    match ready(state, target).await {
+    let steer_only = match ready(state, target, &active_children).await {
         Ready::NotYet => return 0,
         Ready::Never(why) => {
             for child in &active_children {
@@ -301,8 +328,9 @@ async fn deliver_immediate_group(
             }
             return 0;
         }
-        Ready::Now => {}
-    }
+        Ready::Now => false,
+        Ready::SteerActiveTurn => true,
+    };
     let line = immediate_batch_message(state, &active_children).await;
     let mut verified_children = Vec::with_capacity(active_children.len());
     for child in active_children {
@@ -329,6 +357,33 @@ async fn deliver_immediate_group(
     } else {
         line
     };
+    if steer_only {
+        return match try_steer(state, target, &line).await {
+            Ok(true) => {
+                let count = verified_children.len();
+                for child in &verified_children {
+                    acknowledge_delivered_to_parent(state, child).await;
+                }
+                count
+            }
+            Ok(false) => 0,
+            Err(SendFailure::Ambiguous(error)) => {
+                tracing::warn!(
+                    count = verified_children.len(),
+                    %error,
+                    "notices: ambiguous immediate batch mid-turn steer outcome; marking told without automatic retry"
+                );
+                for child in &verified_children {
+                    acknowledge_delivered_to_parent(state, child).await;
+                }
+                0
+            }
+            Err(SendFailure::NotSubmitted(error)) => {
+                tracing::debug!(%error, "notices: immediate batch mid-turn steer deferred");
+                0
+            }
+        };
+    }
     let any_recent = verified_children.iter().any(|child| recent(state, child));
     if let NoticeTarget::Session { asid, .. } = target {
         state
@@ -518,7 +573,7 @@ async fn deliver_barrier_group(
     if active_children.is_empty() {
         return 0;
     }
-    match ready(state, target).await {
+    let steer_only = match ready(state, target, &active_children).await {
         Ready::NotYet => return 0,
         Ready::Never(why) => {
             for child in &active_children {
@@ -527,8 +582,9 @@ async fn deliver_barrier_group(
             }
             return 0;
         }
-        Ready::Now => {}
-    }
+        Ready::Now => false,
+        Ready::SteerActiveTurn => true,
+    };
     let line = if active_children.len() == 1 {
         message(state, &active_children[0]).await
     } else {
@@ -548,6 +604,33 @@ async fn deliver_barrier_group(
             state.tasks.told_task(child).await;
         }
         return 0;
+    }
+    if steer_only {
+        return match try_steer(state, target, &line).await {
+            Ok(true) => {
+                let count = active_children.len();
+                for child in &active_children {
+                    acknowledge_delivered_to_parent(state, child).await;
+                }
+                count
+            }
+            Ok(false) => 0,
+            Err(SendFailure::Ambiguous(error)) => {
+                tracing::warn!(
+                    barrier_group = %group,
+                    %error,
+                    "notices: ambiguous barrier batch mid-turn steer outcome; marking told without automatic retry"
+                );
+                for child in &active_children {
+                    acknowledge_delivered_to_parent(state, child).await;
+                }
+                0
+            }
+            Err(SendFailure::NotSubmitted(error)) => {
+                tracing::debug!(barrier_group = %group, %error, "notices: barrier batch mid-turn steer deferred");
+                0
+            }
+        };
     }
     if let NoticeTarget::Session { asid, .. } = target {
         state
@@ -652,6 +735,9 @@ async fn parent_ended(state: &AppState, child: &Task) -> Option<&'static str> {
 /// Whether a target can be told now.
 enum Ready {
     Now,
+    /// Its turn is still running, past the `tasks.wait` grace window and not
+    /// currently polling `tasks.wait`/`tasks.read`: try non-queueing live steer.
+    SteerActiveTurn,
     /// Its turn is not over yet.
     NotYet,
     /// It never will be: the session is gone, or the target is a pane.
@@ -665,7 +751,43 @@ fn recent(state: &AppState, child: &Task) -> bool {
         || now.saturating_sub(state.tasks.started_ms()) < POST_BOOT_RETRY_GRACE.as_millis() as u64
 }
 
-async fn ready(state: &AppState, target: &NoticeTarget) -> Ready {
+async fn parent_is_polling_tasks(
+    manager: &crate::agents::manager::AgentManager,
+    asid: &str,
+) -> bool {
+    use crate::agents::domain::{AgentPart, AgentSessionId, ToolCallStatus};
+    use crate::agents::ports::mirror::SessionMirrorPort as _;
+
+    let mut items = manager
+        .agent()
+        .get_timeline(asid, 12)
+        .await
+        .unwrap_or_default();
+    if items.len() > 12 {
+        items.drain(..items.len() - 12);
+    }
+    if let Some(snapshot) = manager
+        .mirror()
+        .get_snapshot(&AgentSessionId(asid.to_owned()))
+        .await
+    {
+        let tail = snapshot.timeline.len().saturating_sub(12);
+        items.extend(snapshot.timeline[tail..].iter().cloned());
+    }
+    items.iter().any(|item| {
+        let AgentPart::Tool(part) = &item.part else {
+            return false;
+        };
+        matches!(
+            part.state,
+            ToolCallStatus::Pending | ToolCallStatus::Running
+        ) && (crate::mcp::lineage::tool_call_names(part, "tasks.wait")
+            || crate::mcp::lineage::tool_call_names(part, "tasks.read")
+            || crate::mcp::lineage::tool_call_names(part, "tasks.delegate"))
+    })
+}
+
+async fn ready(state: &AppState, target: &NoticeTarget, children: &[Task]) -> Ready {
     // A paused run's Lead is woken by nothing until it resumes, and a run
     // task waiting for its next attempt is told in that attempt's session.
     if let NoticeTarget::Session { asid, .. } = target {
@@ -677,25 +799,36 @@ async fn ready(state: &AppState, target: &NoticeTarget) -> Ready {
     }
     match target {
         NoticeTarget::Session { agent_id, asid } => {
-            if state.tasks.is_busy(asid) {
-                return Ready::NotYet;
-            }
             let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
                 return Ready::NotYet;
             };
-            match manager.sessions().get_session(asid).await {
-                Ok(session)
-                    if !matches!(
-                        session.status,
-                        AgentSessionStatus::Busy | AgentSessionStatus::Retry
-                    ) =>
-                {
-                    Ready::Now
-                }
+            let follower_busy = state.tasks.is_busy(asid);
+            let session_status = match manager.sessions().get_session(asid).await {
+                Ok(session) => session.status,
                 Err(error) if super::driver::session_gone(&error) => {
-                    Ready::Never("the parent session is gone")
+                    return Ready::Never("the parent session is gone");
                 }
-                _ => Ready::NotYet,
+                Err(_) => return Ready::NotYet,
+            };
+            if !follower_busy
+                && !matches!(
+                    session_status,
+                    AgentSessionStatus::Busy | AgentSessionStatus::Retry
+                )
+            {
+                return Ready::Now;
+            }
+            if session_status == AgentSessionStatus::Retry || children.is_empty() {
+                return Ready::NotYet;
+            }
+            let now = now_ms();
+            let settled_past_grace = children.iter().all(|child| {
+                now.saturating_sub(child.updated_ms) >= MID_TURN_STEER_GRACE.as_millis() as u64
+            });
+            if settled_past_grace && !parent_is_polling_tasks(&manager, asid).await {
+                Ready::SteerActiveTurn
+            } else {
+                Ready::NotYet
             }
         }
         // Recorded for a terminal agent by an older gateway: nothing is
@@ -707,6 +840,32 @@ async fn ready(state: &AppState, target: &NoticeTarget) -> Ready {
 enum SendFailure {
     NotSubmitted(String),
     Ambiguous(String),
+}
+
+async fn try_steer(
+    state: &AppState,
+    target: &NoticeTarget,
+    line: &str,
+) -> Result<bool, SendFailure> {
+    let NoticeTarget::Session { agent_id, asid } = target else {
+        return Ok(false);
+    };
+    let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
+        return Err(SendFailure::NotSubmitted(format!(
+            "{agent_id} is not attached"
+        )));
+    };
+    manager
+        .agent()
+        .try_steer_active_turn(asid, line)
+        .await
+        .map_err(|err| {
+            if err.is_ambiguous_submission() {
+                SendFailure::Ambiguous(err.to_string())
+            } else {
+                SendFailure::NotSubmitted(err.to_string())
+            }
+        })
 }
 
 async fn send(state: &AppState, target: &NoticeTarget, line: &str) -> Result<(), SendFailure> {
@@ -1310,12 +1469,19 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
     } else {
         "needs an answer"
     };
+    let failed_complete = child.state == TaskState::IdleUnconfirmed
+        && !restart_interrupted
+        && super::service::task_had_failed_complete(state, child).await;
     let (how, fallback) = match child.state {
         TaskState::Done => ("finished", "it is done."),
         TaskState::Waiting => (waiting_how, "it is waiting for you."),
         TaskState::IdleUnconfirmed if restart_interrupted => (
             "was interrupted by a gateway restart before calling tasks.complete (its session is preserved; resume via tasks.send or reuse_task_id)",
             "its turn was interrupted by a gateway restart.",
+        ),
+        TaskState::IdleUnconfirmed if failed_complete => (
+            "finished its turn after a failed tasks.complete call",
+            "it left no message.",
         ),
         TaskState::IdleUnconfirmed if !result.is_empty() => (
             "finished its turn with a reply (without calling tasks.complete)",
@@ -2757,6 +2923,203 @@ mod tests {
         assert!(
             !report_a.contains("ANSWER_FROM_CALLER_B"),
             "cancelled Task A must never leak Task B's later answer on the reused session: {report_a}"
+        );
+    }
+
+    #[tokio::test]
+    async fn steerable_busy_parent_receives_notice_after_grace_when_not_polling_tasks_wait() {
+        use crate::agents::domain::{
+            AgentPart, TimelineItem, TimelineRole, ToolCall, ToolCallStatus,
+        };
+
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let mut parent_info = crate::test_support::fake_session("claude_lead", 1);
+        parent_info.status = AgentSessionStatus::Busy;
+
+        let wait_item = TimelineItem {
+            id: "w1".into(),
+            message_id: "m1".into(),
+            role: TimelineRole::Assistant,
+            part: AgentPart::Tool(ToolCall {
+                id: "call_wait".into(),
+                name: "mcp__muqun__tasks_wait".into(),
+                title: Some("muqun: tasks_wait".into()),
+                input: serde_json::json!({ "timeout_s": 45 }),
+                output: None,
+                content: None,
+                metadata: None,
+                state: ToolCallStatus::Running,
+                status: ToolCallStatus::Running,
+                error: None,
+                child_session_id: None,
+                background: false,
+                input_partial: None,
+                truncated: false,
+                time: crate::agents::domain::ToolTime::default(),
+            }),
+            seq: 1,
+            updated_ms: now_ms(),
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        };
+
+        let mut agent = FakeAgent::new("claude").with_live_steering();
+        agent.sessions = vec![parent_info.clone()];
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let target = NoticeTarget::Session {
+            agent_id: "claude".into(),
+            asid: "claude_lead".into(),
+        };
+
+        // 1. Freshly settled child (< 15s grace window): held so immediate `tasks.wait` wins.
+        let fresh = app
+            .tasks
+            .insert_for_test(&child(TaskState::Done, Some("fresh result")))
+            .await;
+        app.tasks.notify(&fresh, &target).await;
+        assert_eq!(deliver(&app).await, 0);
+        assert!(prompts.lock().unwrap().is_empty());
+        app.tasks.told(&fresh, TaskState::Done).await;
+
+        // 2. Settled >= 15s ago while parent is actively running `tasks.wait`: still held.
+        let mut agent_waiting = FakeAgent::new("claude").with_live_steering();
+        agent_waiting.sessions = vec![parent_info.clone()];
+        agent_waiting
+            .session_timelines
+            .insert("claude_lead".into(), vec![wait_item]);
+        let waiting_prompts = agent_waiting.prompts.clone();
+        app.agent_runtime
+            .attach_for_test(agent_waiting.manager())
+            .await;
+
+        let mut aged_task = child(TaskState::IdleUnconfirmed, Some("audit findings ready"));
+        aged_task.updated_ms = now_ms().saturating_sub(20_000);
+        let aged = app.tasks.insert_for_test(&aged_task).await;
+        app.tasks.notify(&aged, &target).await;
+        assert_eq!(deliver(&app).await, 0);
+        assert!(waiting_prompts.lock().unwrap().is_empty());
+
+        // 3. Once parent is busy doing unrelated work (not `tasks.wait`), `[Muqun task update]`
+        //    is steered into the active turn once and not repeated when the turn later ends.
+        let mut agent_working = FakeAgent::new("claude").with_live_steering();
+        agent_working.sessions = vec![parent_info];
+        let steered_prompts = agent_working.prompts.clone();
+        app.agent_runtime
+            .attach_for_test(agent_working.manager())
+            .await;
+
+        assert_eq!(deliver(&app).await, 1);
+        assert_eq!(steered_prompts.lock().unwrap().len(), 1);
+        assert!(
+            steered_prompts.lock().unwrap()[0].contains("audit findings ready"),
+            "{:?}",
+            steered_prompts.lock().unwrap()
+        );
+        assert_eq!(deliver(&app).await, 0);
+        assert!(app.tasks.pending_notices(0, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_unconfirmed_after_failed_tasks_complete_preserves_pre_call_findings_and_reason() {
+        use crate::agents::domain::{
+            AgentPart, TimelineItem, TimelineRole, ToolCall, ToolCallStatus,
+        };
+
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("grok")
+            .with_sessions(&[("grok_bot", 1)])
+            .with_timeline(vec![
+                TimelineItem {
+                    id: "findings".into(),
+                    message_id: "m1".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Text {
+                        text: "Checked 124 ConfirmDialog instances:\n| file | button |\n| editor.tsx | 确认 |".into(),
+                    },
+                    seq: 1,
+                    updated_ms: 100,
+                    ordinal: 1,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                },
+                TimelineItem {
+                    id: "failed-complete".into(),
+                    message_id: "m2".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Tool(ToolCall {
+                        id: "call_1".into(),
+                        name: "other".into(),
+                        title: Some("muqun__tasks.complete".into()),
+                        input: serde_json::json!({}),
+                        output: Some(serde_json::json!("task_not_found")),
+                        content: None,
+                        metadata: None,
+                        state: ToolCallStatus::Failed,
+                        status: ToolCallStatus::Failed,
+                        error: None,
+                        child_session_id: None,
+                        background: false,
+                        input_partial: None,
+                        truncated: false,
+                        time: crate::agents::domain::ToolTime::default(),
+                    }),
+                    seq: 2,
+                    updated_ms: 200,
+                    ordinal: 2,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                },
+                TimelineItem {
+                    id: "post-fail-note".into(),
+                    message_id: "m3".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Text {
+                        text: "Completing the Muqun task failed: tasks.complete returned task_not_found. The findings table is in the previous message.".into(),
+                    },
+                    seq: 3,
+                    updated_ms: 300,
+                    ordinal: 3,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                },
+            ]);
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let id = app
+            .tasks
+            .insert_for_test(&Task {
+                binding: TaskBinding::AgentSession {
+                    agent_id: "grok".into(),
+                    asid: "grok_bot".into(),
+                },
+                created_ms: 50,
+                ..child(TaskState::IdleUnconfirmed, None)
+            })
+            .await;
+        let stored = app.tasks.task(&id).await.unwrap().unwrap();
+        let line = message(&app, &stored).await;
+        assert!(
+            line.contains("finished its turn after a failed tasks.complete call"),
+            "expected failed tasks.complete explanation in notice: {line}"
+        );
+        assert!(
+            line.contains("Checked 124 ConfirmDialog instances") && line.contains("editor.tsx"),
+            "expected pre-call findings table preserved in notice: {line}"
+        );
+        assert!(
+            line.contains("tasks.complete returned task_not_found"),
+            "expected post-call failure note preserved in notice: {line}"
         );
     }
 }

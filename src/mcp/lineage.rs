@@ -334,28 +334,28 @@ pub(crate) async fn session_is_running_call(
         .any(|item| runs(item, call))
 }
 
-/// Unwrap provider-specific MCP call wrappers on a timeline [`ToolCall`]:
-/// - Cursor ACP: `name: "other"`, `input: {providerIdentifier, toolName, args}`
-/// - Antigravity ACP (`call_mcp_tool`): `name: "other"` or `"call_mcp_tool"`,
-///   `title: "MCP Tool <tool>"`, `input: {ServerName, ToolName, Arguments}`
-///   (where `Arguments` may be a JSON object or JSON-encoded string)
-/// - ACP eager MCP tools without `update.name`: `name: "other"`,
-///   `title: "MCP Tool <tool>"` (or identifier-only `<tool>`)
-pub(crate) fn unwrap_mcp_tool_call<'a>(
-    part: &'a crate::agents::domain::ToolCall,
-) -> (
+/// Unwrap an MCP wrapper object (`{providerIdentifier|ServerName|server|namespace,
+/// toolName|ToolName|tool_name, args|Arguments|arguments|tool_input}`) into
+/// `(tool_name, unwrapped_args)`.
+fn unwrap_mcp_input_envelope<'a>(
+    input: &'a serde_json::Value,
+    part_name: &str,
+    part_title: Option<&str>,
+) -> Option<(
     std::borrow::Cow<'a, str>,
     std::borrow::Cow<'a, serde_json::Value>,
-) {
+)> {
     use serde_json::Value;
     use std::borrow::Cow;
 
-    let input = &part.input;
     let server = input
         .get("providerIdentifier")
         .or_else(|| input.get("ServerName"))
         .or_else(|| input.get("serverName"))
         .or_else(|| input.get("server_name"))
+        .or_else(|| input.get("serverIdentifier"))
+        .or_else(|| input.get("server"))
+        .or_else(|| input.get("namespace"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -369,50 +369,162 @@ pub(crate) fn unwrap_mcp_tool_call<'a>(
     let nested_args = input
         .get("args")
         .or_else(|| input.get("Arguments"))
-        .or_else(|| input.get("arguments"));
+        .or_else(|| input.get("arguments"))
+        .or_else(|| input.get("tool_input"))
+        .or_else(|| input.get("toolInput"));
+    let variant_is_mcp = input
+        .get("variant")
+        .and_then(Value::as_str)
+        .is_some_and(|v| matches!(v, "MCPTool" | "UseTool" | "CursorCallMcpTool" | "Dynamic"));
+    let wrapper_name = part_name.eq_ignore_ascii_case("call_mcp_tool")
+        || part_name.eq_ignore_ascii_case("calldynamictool")
+        || part_name.eq_ignore_ascii_case("callmcptool")
+        || part_name.eq_ignore_ascii_case("use_tool");
     let looks_like_mcp_wrapper = server.is_some()
         || nested_args.is_some()
-        || part.name.eq_ignore_ascii_case("call_mcp_tool")
-        || part
-            .title
-            .as_deref()
-            .is_some_and(|t| t.starts_with("MCP Tool ") || t.eq_ignore_ascii_case("call_mcp_tool"));
-    if let (Some(tool), true) = (wrapped_tool, looks_like_mcp_wrapper) {
-        let full_name = match server {
-            Some(srv) => Cow::Owned(format!("{srv}_{tool}")),
-            None => Cow::Borrowed(tool),
-        };
-        let unwrapped_args = match nested_args {
-            Some(v @ Value::Object(_)) => Cow::Borrowed(v),
-            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
-                .ok()
-                .filter(Value::is_object)
-                .map(Cow::Owned)
-                .unwrap_or(Cow::Borrowed(input)),
-            _ => Cow::Borrowed(input),
-        };
-        return (full_name, unwrapped_args);
+        || variant_is_mcp
+        || wrapper_name
+        || part_title.is_some_and(|t| {
+            t.starts_with("MCP Tool ")
+                || t.eq_ignore_ascii_case("call_mcp_tool")
+                || t.eq_ignore_ascii_case("calldynamictool")
+                || t.eq_ignore_ascii_case("callmcptool")
+        });
+    let (Some(tool), true) = (wrapped_tool, looks_like_mcp_wrapper) else {
+        return None;
+    };
+    let full_name = match server {
+        Some(srv)
+            if !tool.starts_with(&format!("{srv}_")) && !tool.starts_with(&format!("{srv}-")) =>
+        {
+            Cow::Owned(format!("{srv}_{tool}"))
+        }
+        _ => Cow::Borrowed(tool),
+    };
+    let unwrapped_args = match nested_args {
+        Some(v @ Value::Object(_)) => Cow::Borrowed(v),
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_object)
+            .map(Cow::Owned)
+            .unwrap_or(Cow::Borrowed(input)),
+        _ => Cow::Borrowed(input),
+    };
+    Some((full_name, unwrapped_args))
+}
+
+fn fallback_meta_args<'a>(
+    input: &'a serde_json::Value,
+    metadata: Option<&'a serde_json::Value>,
+    part_name: &str,
+    part_title: Option<&str>,
+) -> std::borrow::Cow<'a, serde_json::Value> {
+    use serde_json::Value;
+    use std::borrow::Cow;
+
+    let input_empty = input.is_null() || input.as_object().is_some_and(|m| m.is_empty());
+    if !input_empty {
+        return Cow::Borrowed(input);
+    }
+    let Some(meta_input) = metadata.and_then(|m| m.get("x.ai/modelToolInput")) else {
+        return Cow::Borrowed(input);
+    };
+    match meta_input {
+        Value::Object(_) => unwrap_mcp_input_envelope(meta_input, part_name, part_title)
+            .map(|(_, args)| args)
+            .unwrap_or(Cow::Borrowed(meta_input)),
+        Value::String(raw) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_object)
+            .map(|parsed| match parsed {
+                Value::Object(_) => {
+                    if let Some((_, nested)) =
+                        unwrap_mcp_input_envelope(&parsed, part_name, part_title)
+                    {
+                        Cow::Owned(nested.into_owned())
+                    } else {
+                        Cow::Owned(parsed)
+                    }
+                }
+                other => Cow::Owned(other),
+            })
+            .unwrap_or(Cow::Borrowed(input)),
+        _ => Cow::Borrowed(input),
+    }
+}
+
+/// Unwrap provider-specific MCP call wrappers on a timeline [`ToolCall`]:
+/// - Cursor ACP: `name: "other"`, `input: {providerIdentifier, toolName, args}`
+/// - Antigravity ACP (`call_mcp_tool`): `name: "other"` or `"call_mcp_tool"`,
+///   `title: "MCP Tool <tool>"`, `input: {ServerName, ToolName, Arguments}`
+///   (where `Arguments` may be a JSON object or JSON-encoded string)
+/// - Grok Build ACP: `CallDynamicTool` (`{namespace|server, toolName, arguments}`),
+///   `MCPTool` / `UseTool` (`{variant, tool_name, tool_input}`), or `_meta["x.ai/modelToolInput"]`
+/// - Claude ACP / eager MCP tools without `update.name`: `name: "other"`,
+///   `title: "<server>: <tool>"`, `"MCP Tool <tool>"`, or identifier-only `<tool>`
+pub(crate) fn unwrap_mcp_tool_call<'a>(
+    part: &'a crate::agents::domain::ToolCall,
+) -> (
+    std::borrow::Cow<'a, str>,
+    std::borrow::Cow<'a, serde_json::Value>,
+) {
+    use std::borrow::Cow;
+
+    let input = &part.input;
+    let part_title = part.title.as_deref();
+    if let Some(unwrapped) = unwrap_mcp_input_envelope(input, &part.name, part_title) {
+        return unwrapped;
+    }
+    if (input.is_null() || input.as_object().is_some_and(|m| m.is_empty()))
+        && part.metadata.is_some()
+    {
+        if let Some(meta_obj) = part
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("x.ai/modelToolInput"))
+            .filter(|v| v.is_object())
+        {
+            if let Some(unwrapped) = unwrap_mcp_input_envelope(meta_obj, &part.name, part_title) {
+                return unwrapped;
+            }
+        }
     }
 
-    if matches!(
-        part.name.trim(),
-        "" | "other" | "tool" | "mcp" | "call_mcp_tool"
-    ) {
-        if let Some(title) = part.title.as_deref().map(str::trim) {
+    let trimmed_name = part.name.trim();
+    if trimmed_name.is_empty()
+        || matches!(trimmed_name, "other" | "tool" | "mcp")
+        || trimmed_name.eq_ignore_ascii_case("call_mcp_tool")
+        || trimmed_name.eq_ignore_ascii_case("calldynamictool")
+        || trimmed_name.eq_ignore_ascii_case("callmcptool")
+        || trimmed_name.eq_ignore_ascii_case("use_tool")
+    {
+        let args = fallback_meta_args(input, part.metadata.as_ref(), &part.name, part_title);
+        if let Some(title) = part_title.map(str::trim) {
             if let Some(mcp_tool) = title
                 .strip_prefix("MCP Tool ")
                 .map(str::trim)
                 .filter(|t| !t.is_empty() && !t.contains(char::is_whitespace))
             {
-                return (Cow::Borrowed(mcp_tool), Cow::Borrowed(input));
+                return (Cow::Borrowed(mcp_tool), args);
+            }
+            if let Some((srv, mcp_tool)) = title.split_once(": ") {
+                let (srv, mcp_tool) = (srv.trim(), mcp_tool.trim());
+                if !srv.is_empty()
+                    && !srv.contains(char::is_whitespace)
+                    && !mcp_tool.is_empty()
+                    && !mcp_tool.contains(char::is_whitespace)
+                {
+                    return (Cow::Owned(format!("{srv}_{mcp_tool}")), args);
+                }
             }
             if !title.is_empty() && !title.contains(char::is_whitespace) {
-                return (Cow::Borrowed(title), Cow::Borrowed(input));
+                return (Cow::Borrowed(title), args);
             }
         }
     }
 
-    (Cow::Borrowed(part.name.as_str()), Cow::Borrowed(input))
+    let args = fallback_meta_args(input, part.metadata.as_ref(), &part.name, part_title);
+    (Cow::Borrowed(part.name.as_str()), args)
 }
 
 /// Whether `part` names the Muqun MCP tool `tool` (canonical dotted spelling,
@@ -439,6 +551,29 @@ fn runs(item: &TimelineItem, call: &Call<'_>) -> bool {
             } else {
                 args.get(*key).and_then(|v| v.as_str()) == Some(*value)
             }
+        })
+}
+
+/// Fallback match for `own_task` when an ACP provider digests or omits inline
+/// `rawInput` on large tool payloads (for example Grok Build's `x.ai/argsDigest`
+/// on multi-kilobyte `tasks.complete` reports, or `UseTool` `tool_input_file`):
+/// the session must have `call.tool` actively `Running` right now and no
+/// present inline argument may contradict `call.args`.
+fn runs_with_omitted_args(item: &TimelineItem, call: &Call<'_>) -> bool {
+    let AgentPart::Tool(part) = &item.part else {
+        return false;
+    };
+    let (name, args) = unwrap_mcp_tool_call(part);
+    part.state == ToolCallStatus::Running
+        && names_tool(&name, call.tool)
+        && !call.args.is_empty()
+        && call.args.iter().all(|(key, value)| match args.get(*key) {
+            None | Some(serde_json::Value::Null) => true,
+            Some(actual) if *key == "task_ids" => serde_json::from_str::<serde_json::Value>(value)
+                .ok()
+                .filter(|expected| expected.is_array())
+                .is_some_and(|expected| actual == &expected),
+            Some(actual) => actual.as_str() == Some(*value),
         })
 }
 
@@ -529,6 +664,25 @@ pub(crate) async fn own_task(
             (Some(task), None) => return Some(task.id),
             (None, _) if observed && attempt < SETTLE_TRIES => {
                 tokio::time::sleep(SETTLE_STEP).await;
+            }
+            (None, _) if observed && !call.args.is_empty() => {
+                let fallback = fitting_with_omitted_args(state, session, call).await;
+                let mut fallback = fallback
+                    .into_iter()
+                    .filter(|task| task.kind == TaskKind::Delegation)
+                    .filter(|task| {
+                        wanted.is_some()
+                            || !matches!(
+                                &task.binding,
+                                TaskBinding::AgentSession { asid, .. }
+                                    if state.tasks.is_session_detached(asid)
+                            )
+                    })
+                    .filter(|task| wanted.is_none_or(|id| task.id == *id));
+                return match (fallback.next(), fallback.next()) {
+                    (Some(task), None) => Some(task.id),
+                    _ => None,
+                };
             }
             _ => return None,
         }
@@ -672,6 +826,38 @@ async fn calling(
     candidates: Vec<Task>,
     call: &Call<'_>,
 ) -> Vec<Task> {
+    calling_by(state, agent_id, candidates, call, runs).await
+}
+
+async fn fitting_with_omitted_args(
+    state: &AppState,
+    session: &AssistantSession,
+    call: &Call<'_>,
+) -> Vec<Task> {
+    let (TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id }) = &session.binding
+    else {
+        return Vec::new();
+    };
+    let Ok(candidates) = state
+        .tasks
+        .open_tasks(TaskFilter {
+            agent_id: Some(agent_id.clone()),
+            ..open(MAX_CANDIDATES)
+        })
+        .await
+    else {
+        return Vec::new();
+    };
+    calling_by(state, agent_id, candidates, call, runs_with_omitted_args).await
+}
+
+async fn calling_by(
+    state: &AppState,
+    agent_id: &str,
+    candidates: Vec<Task>,
+    call: &Call<'_>,
+    predicate: fn(&TimelineItem, &Call<'_>) -> bool,
+) -> Vec<Task> {
     if candidates.is_empty() {
         return candidates;
     }
@@ -685,7 +871,7 @@ async fn calling(
         session_items(&manager, asid)
             .await
             .iter()
-            .any(|item| runs(item, call))
+            .any(|item| predicate(item, call))
     });
     let calling = join_all(probes).await;
     candidates
@@ -1548,5 +1734,171 @@ mod tests {
             part.title = Some("Run tasks_delegate".into());
         }
         assert!(!runs(&shell_call[0], &delegate("audit push channels")));
+    }
+
+    #[tokio::test]
+    async fn grok_and_claude_acp_mcp_wrappers_and_digested_inputs_resolve_exact_tasks() {
+        let state = test_state("admin", Vec::new());
+
+        // 1. Grok Build ACP: `CallDynamicTool` (`{namespace, toolName, arguments}`),
+        //    `UseTool` / `MCPTool` (`{variant, tool_name, tool_input}`), and
+        //    digested large `tasks.complete` payloads (`rawInput: {}` with
+        //    `_meta: {"x.ai/argsDigest": "..."}` and `title: "muqun__tasks.complete"`).
+        let mut grok = FakeAgent::new("grok");
+        for asid in ["grok_dynamic", "grok_usetool", "grok_digested", "grok_grep"] {
+            let mut info = fake_session(asid, 1);
+            info.status = crate::agents::domain::AgentSessionStatus::Busy;
+            grok.sessions.push(info);
+        }
+
+        let mut dyn_call = calling(
+            "CallDynamicTool",
+            "running",
+            json!({
+                "namespace": "muqun",
+                "toolName": "tasks.complete",
+                "arguments": {
+                    "outcome": "done",
+                    "summary": "Dynamic wrapper completed"
+                }
+            }),
+        );
+        if let AgentPart::Tool(part) = &mut dyn_call[0].part {
+            part.title = Some("muqun__tasks.complete".into());
+        }
+
+        let mut use_tool_call = calling(
+            "other",
+            "running",
+            json!({
+                "variant": "MCPTool",
+                "tool_name": "muqun__tasks.complete",
+                "tool_input": {
+                    "outcome": "done",
+                    "summary": "UseTool wrapper completed"
+                }
+            }),
+        );
+        if let AgentPart::Tool(part) = &mut use_tool_call[0].part {
+            part.title = Some("muqun__tasks.complete".into());
+        }
+
+        let mut digested_call = calling("other", "running", json!({}));
+        if let AgentPart::Tool(part) = &mut digested_call[0].part {
+            part.title = Some("muqun__tasks.complete".into());
+            part.metadata = Some(json!({ "x.ai/argsDigest": "sha256:large-4kb-report" }));
+        }
+
+        let grep_call = calling("Grep", "running", json!({ "pattern": "ConfirmDialog" }));
+
+        grok.session_timelines
+            .insert("grok_dynamic".into(), dyn_call);
+        grok.session_timelines
+            .insert("grok_usetool".into(), use_tool_call);
+        grok.session_timelines
+            .insert("grok_digested".into(), digested_call);
+        grok.session_timelines.insert("grok_grep".into(), grep_call);
+        state.agent_runtime.attach_for_test(grok.manager()).await;
+
+        let grok_binding = |asid: &str| TaskBinding::AgentSession {
+            agent_id: "grok".into(),
+            asid: asid.into(),
+        };
+        let t_dyn = working(&state, grok_binding("grok_dynamic")).await;
+        let t_use = working(&state, grok_binding("grok_usetool")).await;
+        let t_digested = working(&state, grok_binding("grok_digested")).await;
+        let _t_grep = working(&state, grok_binding("grok_grep")).await;
+
+        let grok_runtime = AssistantSession {
+            token_id: "tok-grok-runtime".into(),
+            binding: TokenBinding::Runtime {
+                agent_id: "grok".into(),
+            },
+            label: "grok".into(),
+            expires_ms: None,
+        };
+
+        assert_eq!(
+            own_task(
+                &state,
+                &grok_runtime,
+                &Call {
+                    tool: "tasks.complete",
+                    args: vec![("summary", "Dynamic wrapper completed")],
+                },
+                None,
+            )
+            .await,
+            Some(t_dyn)
+        );
+        assert_eq!(
+            own_task(
+                &state,
+                &grok_runtime,
+                &Call {
+                    tool: "tasks.complete",
+                    args: vec![("summary", "UseTool wrapper completed")],
+                },
+                None,
+            )
+            .await,
+            Some(t_use)
+        );
+        // Large 4.4 KB report whose `rawInput` was digested to `{}` matches the
+        // one session actively running `muqun__tasks.complete` (ignoring `grok_grep`
+        // and the other sessions whose inline `summary` contradicts this call).
+        assert_eq!(
+            own_task(
+                &state,
+                &grok_runtime,
+                &Call {
+                    tool: "tasks.complete",
+                    args: vec![("summary", "Read-only audit found 17 mismatched labels")],
+                },
+                None,
+            )
+            .await,
+            Some(t_digested)
+        );
+
+        // 2. Claude ACP `title: "muqun: tasks_delegate"` without top-level `name`.
+        let mut claude = FakeAgent::new("claude");
+        for asid in ["claude_osuki", "claude_merchant"] {
+            let mut info = fake_session(asid, 1);
+            info.status = crate::agents::domain::AgentSessionStatus::Busy;
+            claude.sessions.push(info);
+        }
+        let mut claude_call = calling(
+            "other",
+            "running",
+            json!({ "agent_id": "grok", "goal": "audit confirm labels" }),
+        );
+        if let AgentPart::Tool(part) = &mut claude_call[0].part {
+            part.title = Some("muqun: tasks_delegate".into());
+        }
+        claude
+            .session_timelines
+            .insert("claude_osuki".into(), claude_call);
+        claude.session_timelines.insert(
+            "claude_merchant".into(),
+            calling("Bash", "running", json!({ "command": "bun test" })),
+        );
+        state.agent_runtime.attach_for_test(claude.manager()).await;
+
+        let claude_runtime = AssistantSession {
+            token_id: "tok-claude-runtime".into(),
+            binding: TokenBinding::Runtime {
+                agent_id: "claude".into(),
+            },
+            label: "claude".into(),
+            expires_ms: None,
+        };
+        assert_eq!(
+            caller_session(&state, &claude_runtime, &delegate("audit confirm labels")).await,
+            Some(NoticeTarget::Session {
+                agent_id: "claude".into(),
+                asid: "claude_osuki".into(),
+            })
+        );
     }
 }

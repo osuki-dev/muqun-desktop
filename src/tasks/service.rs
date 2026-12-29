@@ -7096,15 +7096,33 @@ pub(crate) async fn task_timeline_answer(
             after_start && before_cancel
         })
         .collect();
-    let slice = match items.iter().rposition(|item| {
-        matches!(
-            &item.part,
-            AgentPart::Tool(call)
-                if is_tasks_complete_tool(&call.name)
-                    || crate::mcp::lineage::tool_call_names(call, "tasks.complete")
-        )
-    }) {
-        Some(idx) => &items[idx + 1..],
+    let last_complete = items.iter().enumerate().rev().find_map(|(idx, item)| {
+        let AgentPart::Tool(call) = &item.part else {
+            return None;
+        };
+        (is_tasks_complete_tool(&call.name)
+            || crate::mcp::lineage::tool_call_names(call, "tasks.complete"))
+        .then_some((idx, call.state))
+    });
+    if completion_at_ms.is_none() {
+        if let Some((idx, crate::agents::domain::ToolCallStatus::Failed)) = last_complete {
+            let before = last_assistant_text(&items[..idx])
+                .map(|text| super::transcript::without_any_marker(&text));
+            let after = last_assistant_text(&items[idx + 1..])
+                .map(|text| super::transcript::without_any_marker(&text));
+            return match (
+                before.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                after.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(b), Some(a)) if !a.contains(b) => Some(format!("{b}\n\n{a}")),
+                (Some(b), None) => Some(b.to_owned()),
+                (_, Some(a)) => Some(a.to_owned()),
+                (None, None) => None,
+            };
+        }
+    }
+    let slice = match last_complete {
+        Some((idx, _)) => &items[idx + 1..],
         None => &items[..],
     };
     let filtered: Vec<TimelineItem> = slice
@@ -7117,6 +7135,44 @@ pub(crate) async fn task_timeline_answer(
         .collect();
     // Never the child's marker: a parent quoting it would complete itself.
     last_assistant_text(&filtered).map(|text| super::transcript::without_any_marker(&text))
+}
+
+/// Whether `task`'s bound session attempted `tasks.complete` during this round
+/// and the latest such tool call ended in `ToolCallStatus::Failed`.
+pub(crate) async fn task_had_failed_complete(state: &AppState, task: &Task) -> bool {
+    let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
+        return false;
+    };
+    let manager = match state.agent_runtime.manager_for_session(asid).await {
+        Some(mgr) => mgr,
+        None => {
+            let Some(mgr) = state.agent_runtime.manager_for_agent(agent_id).await else {
+                return false;
+            };
+            mgr
+        }
+    };
+    let since_ms = task.reopened_ms.unwrap_or(task.created_ms);
+    summary_timeline(&manager, asid, since_ms)
+        .await
+        .into_iter()
+        .filter(|item| {
+            if task.reopened_ms.is_some() {
+                item.updated_ms >= since_ms
+            } else {
+                item.updated_ms == 0 || item.updated_ms >= since_ms
+            }
+        })
+        .rev()
+        .find_map(|item| {
+            let AgentPart::Tool(call) = &item.part else {
+                return None;
+            };
+            (is_tasks_complete_tool(&call.name)
+                || crate::mcp::lineage::tool_call_names(call, "tasks.complete"))
+            .then_some(call.state == crate::agents::domain::ToolCallStatus::Failed)
+        })
+        .unwrap_or(false)
 }
 
 /// Read in-memory token spend, cost, and resolved model for a bound agent

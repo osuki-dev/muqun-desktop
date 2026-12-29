@@ -643,6 +643,19 @@ pub trait AgentPort: Send + Sync {
         delivery: Option<&'a str>,
     ) -> AgentFuture<'a, ()>;
 
+    /// Best-effort live mid-turn steering of a `[Muqun task update]` notice
+    /// into an already-running turn, without queueing into an out-of-band inbox
+    /// when steering is unsupported or temporarily blocked (for example by an
+    /// open permission or elicitation prompt). Returns `Ok(true)` only when the
+    /// notice was actually injected into the active turn.
+    fn try_steer_active_turn<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _text: &'a str,
+    ) -> AgentFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Gateway-authored presentation metadata, separate from model input.
     /// Providers without native message correlation preserve their existing echo.
     fn send_prompt_with_display<'a>(

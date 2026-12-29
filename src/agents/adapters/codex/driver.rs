@@ -3141,6 +3141,34 @@ impl CodexDriver {
 }
 
 impl AgentPort for CodexDriver {
+    fn try_steer_active_turn<'a>(&'a self, id: &'a str, text: &'a str) -> AgentFuture<'a, bool> {
+        Box::pin(async move {
+            if text.trim().is_empty() || text.trim_start().starts_with('/') {
+                return Ok(false);
+            }
+            validate_id(id)?;
+            if !self.loaded.lock().await.contains(id) {
+                return Ok(false);
+            }
+            let _guard = self.mutations.lock().await;
+            let Some(turn) = self.client.active_turn(id) else {
+                return Ok(false);
+            };
+            if self.client.is_compacting(id) {
+                return Ok(false);
+            }
+            let prepared = super::input::prepare(text, &[]).await?;
+            let input = super::presentation::PromptInput::presented(prepared.input, text, None)?;
+            if !self.steer_queued_locked(id, &turn).await? {
+                return Ok(false);
+            }
+            self.steer_locked(id, &turn, input)
+                .await
+                .map(|()| true)
+                .map_err(SendFailure::into_error)
+        })
+    }
+
     fn move_session<'a>(&'a self, id: &'a str, directory: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             validate_id(id)?;

@@ -1245,9 +1245,43 @@ impl Projection {
                 // repeats only `kind`); `kind` names a call that has none.
                 // Cursor sends no name and a category `kind` ("other"); its
                 // tool's own name is `rawInput._toolName` (`task` = subagent).
-                if let Some(name) = update["name"].as_str() {
+                // Grok Build carries `toolName` or `_meta["x.ai/tool"].name`;
+                // Claude ACP v1 / refinements carry `_meta.claudeCode.toolName`.
+                let meta_tool_name = update
+                    .get("_meta")
+                    .and_then(|meta| {
+                        meta.get("claudeCode")
+                            .and_then(|c| c.get("toolName"))
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                meta.get("x.ai/tool")
+                                    .and_then(|t| t.get("name"))
+                                    .and_then(Value::as_str)
+                            })
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(name) = update["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     call.name = name.into();
-                } else if let Some(name) = update["rawInput"]["_toolName"].as_str() {
+                } else if let Some(name) = update["toolName"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    call.name = name.into();
+                } else if let Some(name) = update["rawInput"]["_toolName"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    call.name = name.into();
+                } else if let Some(name) =
+                    meta_tool_name.filter(|_| call.name.is_empty() || call.name == "other")
+                {
                     call.name = name.into();
                 } else if let Some(kind) = update["kind"].as_str().filter(|_| call.name.is_empty())
                 {
@@ -1303,7 +1337,14 @@ impl Projection {
                     call.output = Some(output.clone());
                 }
                 if let Some(metadata) = update.get("_meta") {
-                    call.metadata = Some(metadata.clone());
+                    match (call.metadata.as_mut(), metadata) {
+                        (Some(Value::Object(existing)), Value::Object(incoming)) => {
+                            for (k, v) in incoming {
+                                existing.insert(k.clone(), v.clone());
+                            }
+                        }
+                        _ => call.metadata = Some(metadata.clone()),
+                    }
                 }
                 if let Some(status) = update["status"].as_str() {
                     let status = match status {
@@ -1589,6 +1630,54 @@ mod tests {
         // input, and `task` is how it starts a subagent.
         let row = projection.update(&json!({"sessionUpdate":"tool_call","toolCallId":"t3","kind":"other","status":"pending","rawInput":{"_toolName":"task","description":"Audit","prompt":"Read the files"}})).unwrap().unwrap();
         assert!(matches!(&row.part, AgentPart::Tool(tool) if tool.name == "task"));
+        // Claude ACP v1 / refinements without top-level `name` carry `_meta.claudeCode.toolName`,
+        // and Grok Build ACP carries `toolName` or `_meta["x.ai/tool"].name`.
+        let row = projection
+            .update(&json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t4",
+                "kind": "other",
+                "status": "pending",
+                "title": "muqun: tasks_delegate",
+                "rawInput": {},
+                "_meta": { "claudeCode": { "toolName": "mcp__muqun__tasks_delegate" } }
+            }))
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&row.part, AgentPart::Tool(tool) if tool.name == "mcp__muqun__tasks_delegate")
+        );
+        projection
+            .update(&json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t5",
+                "kind": "other",
+                "status": "in_progress",
+                "title": "muqun__tasks.complete",
+                "rawInput": {},
+                "_meta": {
+                    "x.ai/tool": { "version": 1, "namespace": "muqun", "name": "tasks.complete" },
+                    "x.ai/argsDigest": "sha256:abc"
+                }
+            }))
+            .unwrap()
+            .unwrap();
+        let row = projection
+            .update(&json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "t5",
+                "status": "completed",
+                "_meta": { "x.ai/durationMs": 915 }
+            }))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &row.part,
+            AgentPart::Tool(tool)
+                if tool.name == "tasks.complete"
+                    && tool.metadata.as_ref().and_then(|m| m.get("x.ai/argsDigest")).is_some()
+                    && tool.metadata.as_ref().and_then(|m| m.get("x.ai/durationMs")).is_some()
+        ));
     }
 
     #[test]

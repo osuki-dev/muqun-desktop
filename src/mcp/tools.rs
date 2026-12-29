@@ -2076,6 +2076,10 @@ impl MuqunMcp {
     /// (`ToolScope::All`), avoiding timeline settle-retry sleeps on every tool
     /// invocation.
     async fn caller_lead_asid_fast(&self) -> Option<String> {
+        self.caller_lead_asid_with_call(None).await
+    }
+
+    async fn caller_lead_asid_with_call(&self, call: Option<&lineage::Call<'_>>) -> Option<String> {
         if self.scope != super::run_tokens::ToolScope::All {
             return None;
         }
@@ -2111,15 +2115,31 @@ impl MuqunMcp {
                     .list_sessions(&crate::agents::domain::SessionQuery::default())
                     .await
                     .ok()?;
-                let mut busy = list.into_iter().filter(|s| {
-                    !s.deleted
-                        && !self.state.tasks.is_session_detached(&s.asid.0)
-                        && s.status == crate::agents::domain::AgentSessionStatus::Busy
-                });
-                match (busy.next(), busy.next()) {
-                    (Some(only), None) => Some(only.asid.0),
-                    _ => None,
+                let busy: Vec<String> = list
+                    .into_iter()
+                    .filter(|s| {
+                        !s.deleted
+                            && !self.state.tasks.is_session_detached(&s.asid.0)
+                            && s.status == crate::agents::domain::AgentSessionStatus::Busy
+                    })
+                    .map(|s| s.asid.0)
+                    .collect();
+                if busy.len() == 1 {
+                    return busy.into_iter().next();
                 }
+                if let Some(call) = call {
+                    let mut matched = Vec::new();
+                    for asid in &busy {
+                        if lineage::session_is_running_call(&self.state, agent_id, asid, call).await
+                        {
+                            matched.push(asid.clone());
+                        }
+                    }
+                    if matched.len() == 1 {
+                        return matched.into_iter().next();
+                    }
+                }
+                None
             }
             super::tokens::TokenBinding::Task { task_id } => {
                 let task = super::issue::task_authority(&self.state, task_id)
@@ -2140,8 +2160,9 @@ impl MuqunMcp {
         &self,
         exclude_task_id: Option<&str>,
         only_unannounced: bool,
+        call: Option<&lineage::Call<'_>>,
     ) -> (Option<String>, Vec<(TaskId, u64, Value)>) {
-        let Some(asid) = self.caller_lead_asid_fast().await else {
+        let Some(asid) = self.caller_lead_asid_with_call(call).await else {
             return (None, Vec::new());
         };
         let items = self
@@ -2183,7 +2204,7 @@ impl MuqunMcp {
     }
 
     async fn unread_completed_tasks_json(&self, exclude_task_id: Option<&str>) -> Vec<Value> {
-        self.unread_completed_tasks_entries(exclude_task_id, false)
+        self.unread_completed_tasks_entries(exclude_task_id, false, None)
             .await
             .1
             .into_iter()
@@ -2200,6 +2221,7 @@ impl MuqunMcp {
         result: &mut CallToolResult,
         tool_name: &str,
         exclude_task_id: Option<&str>,
+        call: Option<&lineage::Call<'_>>,
     ) {
         if self.scope != super::run_tokens::ToolScope::All
             || result.is_error == Some(true)
@@ -2216,7 +2238,7 @@ impl MuqunMcp {
             return;
         }
         let (Some(caller_asid), unread_entries) = self
-            .unread_completed_tasks_entries(exclude_task_id, true)
+            .unread_completed_tasks_entries(exclude_task_id, true, call)
             .await
         else {
             return;
@@ -6133,6 +6155,13 @@ impl ServerHandler for MuqunMcp {
             .into());
         }
         let tool_name = request.name.to_string();
+        let owned_str_args: Vec<(String, String)> = request
+            .arguments
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+            .collect();
         let exclude_task_id = if tool_name == "tasks.read" {
             request
                 .arguments
@@ -6149,8 +6178,21 @@ impl ServerHandler for MuqunMcp {
         let mut response = self.tool_router.call(tcc).await?;
         if self.scope == super::run_tokens::ToolScope::All && tool_name != "tasks.complete" {
             if let rmcp::model::CallToolResponse::Complete(ref mut result) = response {
-                self.attach_unread_completed_tasks(result, &tool_name, exclude_task_id.as_deref())
-                    .await;
+                let borrowed_args: Vec<(&str, &str)> = owned_str_args
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let probe_call = lineage::Call {
+                    tool: &tool_name,
+                    args: borrowed_args,
+                };
+                self.attach_unread_completed_tasks(
+                    result,
+                    &tool_name,
+                    exclude_task_id.as_deref(),
+                    Some(&probe_call),
+                )
+                .await;
             }
         }
         Ok(response)
