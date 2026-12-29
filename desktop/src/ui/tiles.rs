@@ -1948,6 +1948,9 @@ fn tile(
 }
 
 pub(super) fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
+    if i >= s.tiles.len() {
+        return;
+    }
     let floating = s.tile_layout_mode() == crate::config::TileLayoutMode::Floating
         || s.tiles.get(i).is_some_and(|t| t.popped);
     match d.phase {
