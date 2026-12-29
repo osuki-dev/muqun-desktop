@@ -207,6 +207,12 @@ struct Live {
     /// was actively running that have not yet started a follow-up turn, paired
     /// with the timestamp (`ms`) when the earliest pending queued send arrived.
     queued_sends: HashMap<TaskId, (u32, u64)>,
+    /// Recent `tasks.send(delivery: "steer")` timestamps (`ms`) accepted while
+    /// a task was running, allowing `reopen_session` to reopen a delegated
+    /// sub-task and restore its task instruction when an inbox-based adapter
+    /// (such as OpenCode) runs the steered message as an immediate follow-up
+    /// turn right after `tasks.complete`.
+    steered_sends: HashMap<TaskId, u64>,
     /// Agent sessions detached from prior delegated/Bot sub-tasks by a direct
     /// interactive user chat prompt (`detach_idle_callback_tasks`), cleared
     /// only when a task explicitly binds or sends to the session again.
@@ -1055,6 +1061,7 @@ impl TaskService {
         // child reporting to another session) only reopens through `tasks.send`
         // or a new attempt, never from an unattributed direct chat message.
         if self.pending_queued_sends(&task.id) == 0
+            && !self.has_pending_steered_send(&task.id)
             && (self.is_session_detached(asid) || self.is_delegated_subtask(state, task).await)
         {
             return false;
@@ -1062,26 +1069,51 @@ impl TaskService {
         let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
             return false;
         };
-        let since_ms =
-            if task.updated_ms < self.started_ms && self.pending_queued_sends(&task.id) == 0 {
-                self.started_ms
-            } else {
-                task.updated_ms
-            };
+        let since_ms = if task.updated_ms < self.started_ms
+            && self.pending_queued_sends(&task.id) == 0
+            && !self.has_pending_steered_send(&task.id)
+        {
+            self.started_ms
+        } else {
+            task.updated_ms
+        };
         if !self.ran_since(&manager, asid, since_ms).await {
             return false;
         }
         // Reconciliation may discover a turn after its answer already arrived.
         // Filtering from observation time would discard that turn's completion.
-        let had_queued = self.take_queued_sends(&task.id) > 0;
+        let had_queued = self.take_queued_sends(&task.id) > 0 || self.take_steered_send(&task.id);
         if had_queued {
-            self.reopen_clearing_round(
-                task,
-                Some("queued tasks.send message started follow-up turn".into()),
-                Some(started_ms),
-            )
-            .await
-            .is_ok()
+            let reopened = self
+                .reopen_clearing_round(
+                    task,
+                    Some("queued tasks.send message started follow-up turn".into()),
+                    Some(started_ms),
+                )
+                .await;
+            let Ok(reopened) = reopened else {
+                return false;
+            };
+            if crate::mcp::inject::enabled(&state.config)
+                && manager.agent().takes_session_instructions()
+            {
+                let fleet = fleet_line(state, &reopened).await;
+                let mut instruction = crate::mcp::inject::task_sentence(fleet.as_deref());
+                if self.is_delegated_subtask(state, &reopened).await {
+                    instruction.push_str(
+                        "\n\nThis task was reopened for a follow-up round; call tasks.complete again (outcome \"done\" or \"blocked\") with an updated summary when this round is finished.",
+                    );
+                }
+                let _ = manager
+                    .agent()
+                    .set_session_instruction(
+                        asid,
+                        crate::mcp::inject::SESSION_INSTRUCTION_KEY,
+                        &instruction,
+                    )
+                    .await;
+            }
+            true
         } else {
             self.reopen(task, started_ms).await.is_ok()
         }
@@ -2028,6 +2060,35 @@ impl TaskService {
                 .or_insert((0, at_ms));
             entry.0 += 1;
         }
+    }
+
+    pub(crate) fn note_steered_send(&self, task_id: &TaskId) {
+        let at_ms = now_ms();
+        if let Ok(mut live) = self.live.lock() {
+            if live.steered_sends.len() >= 512 {
+                let cutoff = at_ms.saturating_sub(120_000);
+                live.steered_sends.retain(|_, ts| *ts >= cutoff);
+            }
+            live.steered_sends.insert(task_id.clone(), at_ms);
+        }
+    }
+
+    pub(crate) fn has_pending_steered_send(&self, task_id: &TaskId) -> bool {
+        let cutoff = now_ms().saturating_sub(120_000);
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.steered_sends.get(task_id).copied())
+            .is_some_and(|ts| ts >= cutoff)
+    }
+
+    pub(crate) fn take_steered_send(&self, task_id: &TaskId) -> bool {
+        let cutoff = now_ms().saturating_sub(120_000);
+        self.live
+            .lock()
+            .ok()
+            .and_then(|mut live| live.steered_sends.remove(task_id))
+            .is_some_and(|ts| ts >= cutoff)
     }
 
     pub(crate) async fn save_report(&self, id: &TaskId, content: &str) -> Result<(), TaskError> {
@@ -4318,8 +4379,11 @@ impl TaskService {
                     .await;
                     if delivery_state == "queued_after_turn" {
                         self.note_queued_send(&updated.id);
+                    } else if delivery_state == "steered_active_turn" {
+                        self.note_steered_send(&updated.id);
                     } else if delivery_state == "started_new_turn" {
                         self.take_queued_sends(&updated.id);
+                        self.take_steered_send(&updated.id);
                     }
                     Ok((self.present(&updated).await, delivery_state))
                 } else {
@@ -7032,9 +7096,14 @@ pub(crate) async fn task_timeline_answer(
             after_start && before_cancel
         })
         .collect();
-    let slice = match items.iter().rposition(
-        |item| matches!(&item.part, AgentPart::Tool(call) if is_tasks_complete_tool(&call.name)),
-    ) {
+    let slice = match items.iter().rposition(|item| {
+        matches!(
+            &item.part,
+            AgentPart::Tool(call)
+                if is_tasks_complete_tool(&call.name)
+                    || crate::mcp::lineage::tool_call_names(call, "tasks.complete")
+        )
+    }) {
         Some(idx) => &items[idx + 1..],
         None => &items[..],
     };

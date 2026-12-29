@@ -2553,6 +2553,41 @@ impl MuqunMcp {
         }
     }
 
+    /// Resolve the calling session notification target and parent `asid`,
+    /// falling back to `lineage::caller_asid` when only one session of the
+    /// caller's agent is actively running a turn.
+    async fn resolve_caller_target(
+        &self,
+        call: &lineage::Call<'_>,
+    ) -> (Option<crate::tasks::domain::NoticeTarget>, Option<String>) {
+        let mut caller = lineage::caller_session(&self.state, &self.session, call).await;
+        let caller_parent_asid = match &caller {
+            Some(crate::tasks::domain::NoticeTarget::Session { asid, .. }) => Some(asid.clone()),
+            _ => lineage::caller_asid(&self.state, &self.session, call).await,
+        };
+        if caller.is_none() {
+            if let Some(ref pasid) = caller_parent_asid {
+                let caller_agent = match &self.session.binding {
+                    super::tokens::TokenBinding::Agent { agent_id }
+                    | super::tokens::TokenBinding::Runtime { agent_id }
+                    | super::tokens::TokenBinding::Run { agent_id, .. }
+                        if !agent_id.trim().is_empty() =>
+                    {
+                        Some(agent_id.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(agent_id) = caller_agent {
+                    caller = Some(crate::tasks::domain::NoticeTarget::Session {
+                        agent_id,
+                        asid: pasid.clone(),
+                    });
+                }
+            }
+        }
+        (caller, caller_parent_asid)
+    }
+
     /// A delegation admitted to run `run_id` from its Lead's session `asid`
     /// that names neither a parent nor where to tell the end: the session
     /// still holds the credential it had before this run took it over (an
@@ -3300,31 +3335,7 @@ impl MuqunMcp {
             lineage::requested(&self.state, &self.session, &call).await
         };
         let mut by = by;
-        let mut caller = lineage::caller_session(&self.state, &self.session, &call).await;
-        let caller_parent_asid = match &caller {
-            Some(crate::tasks::domain::NoticeTarget::Session { asid, .. }) => Some(asid.clone()),
-            _ => lineage::caller_asid(&self.state, &self.session, &call).await,
-        };
-        if caller.is_none() {
-            if let Some(ref pasid) = caller_parent_asid {
-                let caller_agent = match &self.session.binding {
-                    super::tokens::TokenBinding::Agent { agent_id }
-                    | super::tokens::TokenBinding::Runtime { agent_id }
-                    | super::tokens::TokenBinding::Run { agent_id, .. }
-                        if !agent_id.trim().is_empty() =>
-                    {
-                        Some(agent_id.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(agent_id) = caller_agent {
-                    caller = Some(crate::tasks::domain::NoticeTarget::Session {
-                        agent_id,
-                        asid: pasid.clone(),
-                    });
-                }
-            }
-        }
+        let (mut caller, caller_parent_asid) = self.resolve_caller_target(&call).await;
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let parent_task_id = by.parent.as_ref().map(|t| t.0.clone());
         let mut created_worktree: Option<crate::orchestration::kernel::types::WorktreeRef> = None;
@@ -4139,7 +4150,7 @@ impl MuqunMcp {
             tool: "tasks.send",
             args: vec![("task_id", tid)],
         };
-        let caller = lineage::caller_session(&self.state, &self.session, &call).await;
+        let (caller, _) = self.resolve_caller_target(&call).await;
         let id = TaskId(tid.to_owned());
         let (send_by, allow_local_assistant) =
             match self.authorized_task_for_caller(&id, &call).await {

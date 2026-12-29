@@ -142,7 +142,12 @@ async fn lead_busy(state: &AppState, run: &Run) -> bool {
         .sessions()
         .get_session(asid)
         .await
-        .is_ok_and(|info| info.status != crate::agents::AgentSessionStatus::Idle)
+        .is_ok_and(|info| {
+            matches!(
+                info.status,
+                crate::agents::AgentSessionStatus::Busy | crate::agents::AgentSessionStatus::Retry
+            )
+        })
 }
 
 #[derive(Deserialize)]

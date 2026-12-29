@@ -1371,8 +1371,10 @@ async fn dispatch_bot_with_mode(
                 .open_tasks(active_bot_tasks_filter(bot_asid.clone()))
                 .await
                 .unwrap_or_default();
-            let is_busy =
-                prepared.info.status != AgentSessionStatus::Idle || !open_on_bot.is_empty();
+            let is_busy = matches!(
+                prepared.info.status,
+                AgentSessionStatus::Busy | AgentSessionStatus::Retry
+            ) || !open_on_bot.is_empty();
             let pending_handoff_ms = prepared.pending_handoff.as_ref().map(|h| h.created_ms);
             let base_wire_goal = compose_wire_goal(&clean_goal, None, source_context.as_deref());
             let immediate_wire_goal = compose_wire_goal(
@@ -1753,8 +1755,10 @@ pub(crate) async fn start_bot(
                     .ok()
                     .flatten()
                     .is_some_and(|run| !crate::orchestration::attention::finished(&run));
-            if prepared.info.status != AgentSessionStatus::Idle
-                || !open_tasks.is_empty()
+            if matches!(
+                prepared.info.status,
+                AgentSessionStatus::Busy | AgentSessionStatus::Retry
+            ) || !open_tasks.is_empty()
                 || active_run
             {
                 return Err(bot_busy_err(&home_asid));
@@ -2241,7 +2245,11 @@ pub(crate) async fn drain_one(state: &AppState, bot_id: &str) -> bool {
                 .open_tasks(active_bot_tasks_filter(bot_asid.clone()))
                 .await
                 .unwrap_or_default();
-            if prepared.info.status != AgentSessionStatus::Idle || !open.is_empty() {
+            if matches!(
+                prepared.info.status,
+                AgentSessionStatus::Busy | AgentSessionStatus::Retry
+            ) || !open.is_empty()
+            {
                 return false;
             }
             let pending_handoff_ms = prepared.pending_handoff.as_ref().map(|h| h.created_ms);

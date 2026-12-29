@@ -390,8 +390,9 @@ pub fn summarize_completion_turn(items: &[crate::agents::TimelineItem]) -> Optio
 
     for item in turn.iter().rev() {
         if let AgentPart::Tool(call) = &item.part {
-            if call.name == "tasks.complete" || call.name.ends_with("tasks_complete") {
-                if let Some(summary) = call.input.get("summary").and_then(Value::as_str) {
+            if crate::mcp::lineage::tool_call_names(call, "tasks.complete") {
+                let (_, args) = crate::mcp::lineage::unwrap_mcp_tool_call(call);
+                if let Some(summary) = args.get("summary").and_then(Value::as_str) {
                     if let Some(cleaned) = summarize_completion_text(summary) {
                         return Some(cleaned);
                     }

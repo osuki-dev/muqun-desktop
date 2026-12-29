@@ -1170,7 +1170,11 @@ async fn route(state: &AppState, request: &Start, picks_lead: bool) -> ApiResult
             )
             .await
             {
-                if info.status != crate::agents::AgentSessionStatus::Idle {
+                if matches!(
+                    info.status,
+                    crate::agents::AgentSessionStatus::Busy
+                        | crate::agents::AgentSessionStatus::Retry
+                ) {
                     return Ok(Routed::Plain);
                 }
             }

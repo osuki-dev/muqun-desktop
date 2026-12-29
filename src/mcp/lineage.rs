@@ -296,6 +296,7 @@ pub(crate) async fn caller_asid(
     }
     let agent_id = match &session.binding {
         TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => agent_id,
+        TokenBinding::Run { agent_id, .. } if !agent_id.trim().is_empty() => agent_id,
         _ => return None,
     };
     let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
@@ -333,21 +334,100 @@ pub(crate) async fn session_is_running_call(
         .any(|item| runs(item, call))
 }
 
+/// Unwrap provider-specific MCP call wrappers on a timeline [`ToolCall`]:
+/// - Cursor ACP: `name: "other"`, `input: {providerIdentifier, toolName, args}`
+/// - Antigravity ACP (`call_mcp_tool`): `name: "other"` or `"call_mcp_tool"`,
+///   `title: "MCP Tool <tool>"`, `input: {ServerName, ToolName, Arguments}`
+///   (where `Arguments` may be a JSON object or JSON-encoded string)
+/// - ACP eager MCP tools without `update.name`: `name: "other"`,
+///   `title: "MCP Tool <tool>"` (or identifier-only `<tool>`)
+pub(crate) fn unwrap_mcp_tool_call<'a>(
+    part: &'a crate::agents::domain::ToolCall,
+) -> (
+    std::borrow::Cow<'a, str>,
+    std::borrow::Cow<'a, serde_json::Value>,
+) {
+    use serde_json::Value;
+    use std::borrow::Cow;
+
+    let input = &part.input;
+    let server = input
+        .get("providerIdentifier")
+        .or_else(|| input.get("ServerName"))
+        .or_else(|| input.get("serverName"))
+        .or_else(|| input.get("server_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let wrapped_tool = input
+        .get("toolName")
+        .or_else(|| input.get("ToolName"))
+        .or_else(|| input.get("tool_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let nested_args = input
+        .get("args")
+        .or_else(|| input.get("Arguments"))
+        .or_else(|| input.get("arguments"));
+    let looks_like_mcp_wrapper = server.is_some()
+        || nested_args.is_some()
+        || part.name.eq_ignore_ascii_case("call_mcp_tool")
+        || part
+            .title
+            .as_deref()
+            .is_some_and(|t| t.starts_with("MCP Tool ") || t.eq_ignore_ascii_case("call_mcp_tool"));
+    if let (Some(tool), true) = (wrapped_tool, looks_like_mcp_wrapper) {
+        let full_name = match server {
+            Some(srv) => Cow::Owned(format!("{srv}_{tool}")),
+            None => Cow::Borrowed(tool),
+        };
+        let unwrapped_args = match nested_args {
+            Some(v @ Value::Object(_)) => Cow::Borrowed(v),
+            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                .ok()
+                .filter(Value::is_object)
+                .map(Cow::Owned)
+                .unwrap_or(Cow::Borrowed(input)),
+            _ => Cow::Borrowed(input),
+        };
+        return (full_name, unwrapped_args);
+    }
+
+    if matches!(
+        part.name.trim(),
+        "" | "other" | "tool" | "mcp" | "call_mcp_tool"
+    ) {
+        if let Some(title) = part.title.as_deref().map(str::trim) {
+            if let Some(mcp_tool) = title
+                .strip_prefix("MCP Tool ")
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !t.contains(char::is_whitespace))
+            {
+                return (Cow::Borrowed(mcp_tool), Cow::Borrowed(input));
+            }
+            if !title.is_empty() && !title.contains(char::is_whitespace) {
+                return (Cow::Borrowed(title), Cow::Borrowed(input));
+            }
+        }
+    }
+
+    (Cow::Borrowed(part.name.as_str()), Cow::Borrowed(input))
+}
+
+/// Whether `part` names the Muqun MCP tool `tool` (canonical dotted spelling,
+/// e.g. `"tasks.complete"`), including Cursor and Antigravity ACP wrappers.
+pub(crate) fn tool_call_names(part: &crate::agents::domain::ToolCall, tool: &str) -> bool {
+    let (name, _) = unwrap_mcp_tool_call(part);
+    names_tool(&name, tool)
+}
+
 /// Whether `item` is `call` running right now.
 fn runs(item: &TimelineItem, call: &Call<'_>) -> bool {
     let AgentPart::Tool(part) = &item.part else {
         return false;
     };
-    // Cursor's ACP reports every MCP call as kind `other` with
-    // `rawInput: {providerIdentifier, toolName, args}`.
-    let input = &part.input;
-    let (name, args) = match (
-        input["providerIdentifier"].as_str(),
-        input["toolName"].as_str(),
-    ) {
-        (Some(server), Some(tool)) => (format!("{server}_{tool}"), &input["args"]),
-        _ => (part.name.clone(), input),
-    };
+    let (name, args) = unwrap_mcp_tool_call(part);
     part.state == ToolCallStatus::Running
         && names_tool(&name, call.tool)
         && call.args.iter().all(|(key, value)| {
@@ -1376,5 +1456,97 @@ mod tests {
         assert!(!names_tool("muqun_mytasks_delegate_x", "tasks.delegate"));
         assert!(names_tool("muqun_exec_run", "exec.run"));
         assert!(names_tool("mcp_muqun_exec_run", "exec.run"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_call_mcp_tool_wrappers_attribute_exact_session_among_multiple_busy_sessions(
+    ) {
+        let state = test_state("admin", Vec::new());
+        let mut agent = FakeAgent::new("antigravity");
+        for asid in ["ses_bot_lead", "ses_other_busy"] {
+            let mut info = fake_session(asid, 1);
+            info.status = crate::agents::domain::AgentSessionStatus::Busy;
+            agent.sessions.push(info);
+        }
+
+        // `agy acp` emits `kind: "other"` (no `name`), `title: "MCP Tool tasks_delegate"`,
+        // and `rawInput: {ServerName, ToolName, Arguments}` (object or JSON string).
+        let mut agy_delegate = calling(
+            "other",
+            "running",
+            json!({
+                "ServerName": "muqun_0283f1f5",
+                "ToolName": "tasks_delegate",
+                "Arguments": {
+                    "agent_id": "opencode",
+                    "goal": "audit push channels"
+                }
+            }),
+        );
+        if let AgentPart::Tool(part) = &mut agy_delegate[0].part {
+            part.title = Some("MCP Tool tasks_delegate".into());
+        }
+
+        let mut agy_other = calling(
+            "other",
+            "running",
+            json!({
+                "ServerName": "muqun_0283f1f5",
+                "ToolName": "tasks_delegate",
+                "Arguments": "{\"agent_id\":\"opencode\",\"goal\":\"different goal\"}"
+            }),
+        );
+        if let AgentPart::Tool(part) = &mut agy_other[0].part {
+            part.title = Some("MCP Tool tasks_delegate".into());
+        }
+
+        agent
+            .session_timelines
+            .insert("ses_bot_lead".into(), agy_delegate);
+        agent
+            .session_timelines
+            .insert("ses_other_busy".into(), agy_other);
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let runtime = AssistantSession {
+            token_id: "tok-agy-runtime".into(),
+            binding: TokenBinding::Runtime {
+                agent_id: "antigravity".into(),
+            },
+            label: "antigravity".into(),
+            expires_ms: None,
+        };
+
+        assert_eq!(
+            caller_session(&state, &runtime, &delegate("audit push channels")).await,
+            Some(NoticeTarget::Session {
+                agent_id: "antigravity".into(),
+                asid: "ses_bot_lead".into(),
+            })
+        );
+        assert_eq!(
+            caller_session(&state, &runtime, &delegate("different goal")).await,
+            Some(NoticeTarget::Session {
+                agent_id: "antigravity".into(),
+                asid: "ses_other_busy".into(),
+            })
+        );
+
+        // Also verify eager `MCP Tool tasks_complete` title matching without wrapper fields.
+        let mut agy_complete = calling("other", "completed", json!({ "summary": "done" }));
+        if let AgentPart::Tool(part) = &mut agy_complete[0].part {
+            part.title = Some("MCP Tool tasks_complete".into());
+            assert!(tool_call_names(part, "tasks.complete"));
+        }
+        // A prose title on a shell tool must never false-match `tasks.delegate`.
+        let mut shell_call = calling(
+            "shell",
+            "running",
+            json!({ "command": "echo hi", "goal": "audit push channels" }),
+        );
+        if let AgentPart::Tool(part) = &mut shell_call[0].part {
+            part.title = Some("Run tasks_delegate".into());
+        }
+        assert!(!runs(&shell_call[0], &delegate("audit push channels")));
     }
 }
