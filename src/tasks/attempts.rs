@@ -405,6 +405,7 @@ impl TaskService {
         if asid.is_empty() || limit == 0 {
             return Vec::new();
         }
+        let asid_check = asid.clone();
         let exclude = exclude_task_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -434,6 +435,14 @@ impl TaskService {
                          json_extract(t.binding, '$.kind') = 'agent_session' \
                          AND json_extract(t.binding, '$.asid') = ?1 \
                        ) \
+                       AND NOT ( \
+                         t.origin = 'device' \
+                         AND ( \
+                           COALESCE(t.client_ref, '') LIKE 'action:%' \
+                           OR COALESCE(t.client_ref, '') LIKE 'start:%' \
+                         ) \
+                       ) \
+                       AND COALESCE(json_extract(t.spec_json, '$.purpose'), '') != 'review' \
                        AND NOT EXISTS ( \
                          SELECT 1 FROM task_events e \
                          WHERE e.task_id = t.id AND e.seq = t.seq AND e.source = 'superseded' \
@@ -470,6 +479,14 @@ impl TaskService {
                                json_extract(r.state_json, '$.lead_task_id') IS NULL \
                                OR t.id != json_extract(r.state_json, '$.lead_task_id') \
                              ) \
+                             AND ( \
+                               json_extract(r.state_json, '$.reviewer_task_id') IS NULL \
+                               OR t.id != json_extract(r.state_json, '$.reviewer_task_id') \
+                             ) \
+                             AND ( \
+                               json_extract(r.state_json, '$.advisor_task_id') IS NULL \
+                               OR t.id != json_extract(r.state_json, '$.advisor_task_id') \
+                             ) \
                            ) \
                          ){extra} \
                        ) \
@@ -494,18 +511,27 @@ impl TaskService {
             .unwrap_or_default();
         let mut unread_tasks = Vec::new();
         for (id, unread_notice) in rows {
-            if !unread_notice {
-                continue;
-            }
             let Ok(Some(task)) = self.store.get(&TaskId(id)).await else {
                 continue;
             };
+            if !unread_notice && !self.has_piggybacked_unread(&asid_check, &task.id, task.seq) {
+                continue;
+            }
+            if task.origin == super::domain::TaskOrigin::Device
+                && task
+                    .client_ref
+                    .as_deref()
+                    .is_some_and(crate::orchestration::kernel::store::is_reserved_ref)
+            {
+                continue;
+            }
             if self.is_result_read_by_parent(&task.id, task.seq) {
                 continue;
             }
             let view = self.present(&task).await;
             unread_tasks.push(super::service::UnreadCompletedTask {
                 task_id: view.task_id,
+                seq: task.seq,
                 title: view.title,
                 state: view.state,
                 summary: view.summary,

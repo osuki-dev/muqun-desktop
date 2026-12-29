@@ -2136,18 +2136,32 @@ impl MuqunMcp {
 
     /// Compact list of settled child tasks for the calling Lead session whose
     /// latest outcome has not yet been read via `tasks.read` / `tasks.wait`.
-    async fn unread_completed_tasks_json(&self, exclude_task_id: Option<&str>) -> Vec<Value> {
+    async fn unread_completed_tasks_entries(
+        &self,
+        exclude_task_id: Option<&str>,
+        only_unannounced: bool,
+    ) -> (Option<String>, Vec<(TaskId, u64, Value)>) {
         let Some(asid) = self.caller_lead_asid_fast().await else {
-            return Vec::new();
+            return (None, Vec::new());
         };
         let items = self
             .state
             .tasks
             .unread_completed_children(&asid, exclude_task_id, 8)
             .await;
-        items
+        let entries = items
             .into_iter()
+            .filter(|item| {
+                !only_unannounced
+                    || !self.state.tasks.has_piggybacked_unread(
+                        &asid,
+                        &TaskId(item.task_id.clone()),
+                        item.seq,
+                    )
+            })
             .map(|item| {
+                let tid = TaskId(item.task_id.clone());
+                let seq = item.seq;
                 let (title, _) = super::reducer::redact_secrets(&item.title);
                 let summary = item.summary.map(|raw| {
                     let (clean, _) = super::reducer::redact_secrets(&raw);
@@ -2162,20 +2176,35 @@ impl MuqunMcp {
                 if let Some(summary) = summary.filter(|s| !s.is_empty()) {
                     entry["summary"] = json!(summary);
                 }
-                entry
+                (tid, seq, entry)
             })
+            .collect();
+        (Some(asid), entries)
+    }
+
+    async fn unread_completed_tasks_json(&self, exclude_task_id: Option<&str>) -> Vec<Value> {
+        self.unread_completed_tasks_entries(exclude_task_id, false)
+            .await
+            .1
+            .into_iter()
+            .map(|(_, _, val)| val)
             .collect()
     }
 
     /// Piggyback `unread_completed_tasks` onto a successful structured MCP
     /// tool result so a Lead in a long turn immediately sees finished Bots on
-    /// its very next tool call without waiting for turn end.
+    /// its very next tool call without repeating the same unread list on every
+    /// subsequent unrelated tool call in the turn.
     async fn attach_unread_completed_tasks(
         &self,
         result: &mut CallToolResult,
+        tool_name: &str,
         exclude_task_id: Option<&str>,
     ) {
-        if self.scope != super::run_tokens::ToolScope::All || result.is_error == Some(true) {
+        if self.scope != super::run_tokens::ToolScope::All
+            || result.is_error == Some(true)
+            || tool_name == "tasks.read"
+        {
             return;
         }
         let already_present = result
@@ -2186,8 +2215,13 @@ impl MuqunMcp {
         if already_present {
             return;
         }
-        let unread = self.unread_completed_tasks_json(exclude_task_id).await;
-        if unread.is_empty() {
+        let (Some(caller_asid), unread_entries) = self
+            .unread_completed_tasks_entries(exclude_task_id, true)
+            .await
+        else {
+            return;
+        };
+        if unread_entries.is_empty() {
             return;
         }
         let Some(mut value) = result.structured_content.clone() else {
@@ -2197,7 +2231,11 @@ impl MuqunMcp {
             return;
         }
         let base_len = value.to_string().len();
-        let mut candidate = unread;
+        let meta: Vec<(TaskId, u64)> = unread_entries
+            .iter()
+            .map(|(tid, seq, _)| (tid.clone(), *seq))
+            .collect();
+        let mut candidate: Vec<Value> = unread_entries.into_iter().map(|(_, _, v)| v).collect();
         // If the original payload fit within MAX_RESULT_BYTES, keep it within
         // MAX_RESULT_BYTES by compacting summaries or capping count if needed.
         if base_len <= MAX_RESULT_BYTES {
@@ -2235,8 +2273,30 @@ impl MuqunMcp {
             }
             candidate = chosen;
         }
+        let announced_count = candidate.len();
         if let Some(obj) = value.as_object_mut() {
             obj.insert("unread_completed_tasks".into(), Value::Array(candidate));
+        }
+        for (tid, seq) in meta.into_iter().take(announced_count) {
+            self.state
+                .tasks
+                .mark_piggybacked_unread(&caller_asid, &tid, seq);
+            // Because the Lead already received this completion mid-turn inside
+            // `unread_completed_tasks` (and often inspects the worktree directly
+            // without calling `tasks.read(task_id)`), suppress the delayed
+            // turn-end `[Muqun task update]` wakeup and Shepherd `unheard` note
+            // so the Lead is never woken up a second time after its turn ends.
+            // Explicit `tasks.read({})` / `tasks.read(what: "run")` still lists
+            // the task until `tasks.read(task_id)` marks `result_read_by_parent`.
+            if let Ok(Some(child)) = self.state.tasks.task(&tid).await {
+                if child.seq == seq && crate::tasks::domain::REPORTED_STATES.contains(&child.state)
+                {
+                    self.state.tasks.told_task(&child).await;
+                    let view = self.state.tasks.present(&child).await;
+                    crate::orchestration::kernel::feed::heard_by_lead_read(&self.state, &view)
+                        .await;
+                }
+            }
         }
         let serialized = value.to_string();
         result.structured_content = Some(value);
@@ -6078,7 +6138,7 @@ impl ServerHandler for MuqunMcp {
         let mut response = self.tool_router.call(tcc).await?;
         if self.scope == super::run_tokens::ToolScope::All && tool_name != "tasks.complete" {
             if let rmcp::model::CallToolResponse::Complete(ref mut result) = response {
-                self.attach_unread_completed_tasks(result, exclude_task_id.as_deref())
+                self.attach_unread_completed_tasks(result, &tool_name, exclude_task_id.as_deref())
                     .await;
             }
         }
@@ -10481,7 +10541,48 @@ for line in sys.stdin:
             .await
             .unwrap();
 
-        // 1. Next unrelated MCP tool call (`fleet.list`) piggybacks `unread_completed_tasks`.
+        // 1. Next unrelated MCP tool call (`fleet.list`) piggybacks `unread_completed_tasks` once.
+        // Also insert an internal kernel `action:<run>:review` task in the same run/parent scope
+        // to prove Shepherd's internal Review/Verify seats never pollute `unread_completed_tasks`.
+        let lead_parent = state
+            .tasks
+            .task(&TaskId(t1.clone()))
+            .await
+            .unwrap()
+            .unwrap()
+            .parent;
+        let internal_review = crate::tasks::domain::Task {
+            id: TaskId("t_internal_review".into()),
+            kind: crate::tasks::domain::TaskKind::Delegation,
+            goal: "Independent review".into(),
+            cwd: Some(cwd.clone()),
+            binding: crate::tasks::domain::TaskBinding::AgentSession {
+                agent_id: "opencode".into(),
+                asid: "rev-internal-asid".into(),
+            },
+            state: crate::tasks::domain::TaskState::Done,
+            summary: Some("Review completed".into()),
+            exit_code: None,
+            created_by: crate::tasks::domain::TaskPrincipal {
+                kind: crate::tasks::domain::PrincipalKind::Device,
+                id: "admin".into(),
+            },
+            created_ms: crate::tasks::domain::now_ms(),
+            updated_ms: crate::tasks::domain::now_ms(),
+            seq: 1,
+            parent: lead_parent,
+            origin: crate::tasks::domain::TaskOrigin::Device,
+            label: Some("Review".into()),
+            requester_name: None,
+            session_title: Some("Review".into()),
+            mentions: Vec::new(),
+            client_ref: Some("action:run_test:review/1".into()),
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        state.tasks.insert_for_test(&internal_review).await;
+
         let mid_turn = mcp_call("fleet.list", json!({})).await;
         let unread = mid_turn["unread_completed_tasks"]
             .as_array()
@@ -10495,8 +10596,27 @@ for line in sys.stdin:
             .unwrap_or("")
             .contains("API layer audit passed"));
 
-        // 2. `tasks.read` without `task_id` also highlights `unread_completed_tasks`.
+        // 1b. A second unrelated tool call does NOT repeat the already-piggybacked revision,
+        // AND turn-end `notices::deliver` does NOT wake the Lead a second time if the Lead
+        // inspected the worktree directly without calling `tasks.read(task_id)`.
+        let second_unrelated = mcp_call("fleet.list", json!({})).await;
+        assert!(
+            second_unrelated.get("unread_completed_tasks").is_none(),
+            "already-announced unread completion must not piggyback repeatedly on unrelated calls: {second_unrelated}"
+        );
+        assert_eq!(
+            crate::tasks::notices::deliver(&state).await,
+            0,
+            "mid-turn piggybacked completion must suppress delayed duplicate turn-end [Muqun task update]"
+        );
+
+        // 2. Explicit `tasks.read` without `task_id` STILL lists all unread completed tasks on demand.
         let no_id = mcp_call("tasks.read", json!({})).await;
+        assert_eq!(
+            no_id["unread_completed_tasks"].as_array().unwrap().len(),
+            1,
+            "{no_id}"
+        );
         assert_eq!(no_id["unread_completed_tasks"][0]["task_id"], t1, "{no_id}");
 
         // 3. Reading `t1` with `what: "timeline"` does not redundantly list `t1` in `unread_completed_tasks`.

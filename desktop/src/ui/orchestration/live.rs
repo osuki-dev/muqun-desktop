@@ -1987,6 +1987,21 @@ fn execute_session_handover(
     let token = s.token(Slot::Start);
     let pending_asid = format!("new-{token}");
     let wants_gateway_mao = is_session_mao_enabled(s, asid) || remote_machine.is_some();
+    if wants_gateway_mao {
+        let host_computer = s.current_computer().to_string();
+        if super::gateway::gateway_lacks_strict_handover(
+            s,
+            &host_computer,
+            remote_machine.is_some(),
+        ) {
+            s.notify(
+                ToastLevel::Warning,
+                tr(s.cfg.general.language, "Gateway upgrade required"),
+                Some(crate::hub::REMOTE_GATEWAY_MANUAL_UPGRADE_CMD.to_string()),
+            );
+            return;
+        }
+    }
     let use_gateway_mao = wants_gateway_mao
         && !cwd.trim().is_empty()
         && dispatch_gateway_handover_start(

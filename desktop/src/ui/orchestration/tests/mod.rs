@@ -3442,6 +3442,7 @@ fn shepherd_handover_preserves_unmodeled_agent_and_routes_or_rejects_remote_mach
         &[
             "agent_orchestration_intake_v1",
             "agent_orchestration_session_switch_v1",
+            "agent_orchestration_strict_handover_v1",
         ],
     );
     s.agents = vec![
@@ -3596,6 +3597,7 @@ fn handover_places_routable_candidates_first_and_restores_banner_when_gateway_re
         &[
             "agent_orchestration_intake_v1",
             "agent_orchestration_session_switch_v1",
+            "agent_orchestration_strict_handover_v1",
         ],
     );
     s.agents = vec![
@@ -3995,11 +3997,73 @@ fn handover_pages_all_earlier_history_before_submitting_and_aborts_when_history_
         test_agent("claude", "Claude Code"),
         test_agent("codex", "Codex"),
     ];
+    // Baseline `intake_v1` Gateway lacking `agent_orchestration_strict_handover_v1`
+    // must refuse strict handover before dispatching conversation history to a non-pinned agent.
     note_gateway_capabilities(
         &mut s,
         "local",
         1,
         &["agent_orchestration_intake_v1".into()],
+    );
+    let sess_old_gw: muqun_gateway::agents::AgentSessionInfo =
+        serde_json::from_value(serde_json::json!({
+            "asid": "sess-old-gw",
+            "agent_id": "claude",
+            "title": "Old gateway guard",
+            "directory": "/tmp",
+            "status": "idle",
+            "updated_ms": 95u64,
+        }))
+        .unwrap();
+    s.sessions.push(sess_old_gw);
+    s.orchestration
+        .enabled_sessions
+        .insert("sess-old-gw".into());
+    {
+        let tl_old = s.timelines.entry("sess-old-gw".into()).or_default();
+        tl_old.earlier_exhausted = true;
+        tl_old.replace(vec![serde_json::from_value(serde_json::json!({
+            "id": "u-old",
+            "message_id": "mu-old",
+            "role": "user",
+            "part": { "type": "text", "text": "Sensitive session context" },
+            "updated_ms": 90u64,
+            "seq": 1u64
+        }))
+        .unwrap()]);
+    }
+    while rx.try_recv().is_ok() {}
+    switch_session_to_role(
+        &mut s,
+        "sess-old-gw",
+        MaoRole {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+        SwitchReasonKind::Manual,
+    );
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(
+            !matches!(
+                cmd,
+                Command::Orchestration {
+                    request: crate::hub::OrchestrationRequest::Start(_),
+                    ..
+                }
+            ),
+            "baseline intake_v1 gateway without strict_handover capability must not receive handover history: {cmd:?}"
+        );
+    }
+
+    note_gateway_capabilities(
+        &mut s,
+        "local",
+        2,
+        &[
+            "agent_orchestration_intake_v1".into(),
+            "agent_orchestration_strict_handover_v1".into(),
+        ],
     );
     let sess: muqun_gateway::agents::AgentSessionInfo = serde_json::from_value(serde_json::json!({
         "asid": "sess-paged-1",

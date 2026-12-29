@@ -220,9 +220,18 @@ struct Live {
     /// runtime cleanup (`driver::schedule_completed_subtask_cleanup`).
     cleanup_in_flight: HashSet<String>,
     /// Latest settled `task.seq` explicitly read/acknowledged by the parent
-    /// (`tasks.read` / `tasks.wait`); cleared whenever a task re-enters an open
-    /// working state (e.g. `tasks.send` rework).
+    /// (`tasks.read` / `tasks.wait` / delivered `[Muqun task update]`); cleared
+    /// whenever a task re-enters an open working state (e.g. `tasks.send` rework).
     result_read_by_parent: HashMap<TaskId, u64>,
+    /// Latest settled `task.seq` already piggybacked once onto an unrelated MCP
+    /// tool call in caller session `asid`, preventing duplicate token spend on
+    /// every subsequent mid-turn tool call while keeping explicit `tasks.read`
+    /// queries complete.
+    piggybacked_unread: HashMap<(String, TaskId), u64>,
+    /// Snapshot of a cancelled `AgentSession` delegation's assistant output at
+    /// the moment it was cancelled `(task_id, cancelled_seq)`, so subsequent
+    /// turns on a reused resident Bot session never leak into the cancelled task.
+    frozen_cancel_answers: HashMap<(TaskId, u64), Option<String>>,
     /// Latest `task.seq` for which a peer mirror's full completion detail
     /// (`answer`, `WorkResult`, `report`) has been hydrated and cached locally.
     peer_hydrated_seq: HashMap<TaskId, u64>,
@@ -233,6 +242,8 @@ struct Live {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct UnreadCompletedTask {
     pub task_id: String,
+    #[serde(skip)]
+    pub seq: u64,
     pub title: String,
     pub state: TaskState,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1533,7 +1544,42 @@ impl TaskService {
     pub(crate) fn clear_result_read_by_parent(&self, id: &TaskId) {
         if let Ok(mut live) = self.live.lock() {
             live.result_read_by_parent.remove(id);
+            live.piggybacked_unread.retain(|(_, tid), _| tid != id);
             live.peer_hydrated_seq.remove(id);
+        }
+    }
+
+    pub(crate) fn has_piggybacked_unread(&self, asid: &str, id: &TaskId, seq: u64) -> bool {
+        self.live.lock().ok().and_then(|live| {
+            live.piggybacked_unread
+                .get(&(asid.to_owned(), id.clone()))
+                .copied()
+        }) == Some(seq)
+    }
+
+    pub(crate) fn mark_piggybacked_unread(&self, asid: &str, id: &TaskId, seq: u64) {
+        if let Ok(mut live) = self.live.lock() {
+            if live.piggybacked_unread.len() >= 4096 {
+                live.piggybacked_unread.clear();
+            }
+            live.piggybacked_unread
+                .insert((asid.to_owned(), id.clone()), seq);
+        }
+    }
+
+    pub(crate) fn frozen_cancel_answer(&self, id: &TaskId, seq: u64) -> Option<Option<String>> {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.frozen_cancel_answers.get(&(id.clone(), seq)).cloned())
+    }
+
+    fn record_frozen_cancel_answer(&self, id: &TaskId, seq: u64, answer: Option<String>) {
+        if let Ok(mut live) = self.live.lock() {
+            if live.frozen_cancel_answers.len() >= 2048 {
+                live.frozen_cancel_answers.clear();
+            }
+            live.frozen_cancel_answers.insert((id.clone(), seq), answer);
         }
     }
 
@@ -3674,6 +3720,13 @@ impl TaskService {
             ),
             PrincipalKind::Device => ("user_cancel", "it was cancelled by the user."),
         });
+        let pre_cancel_answer = if task.kind == TaskKind::Delegation
+            && matches!(task.binding, TaskBinding::AgentSession { .. })
+        {
+            Some(task_timeline_answer(state, &task, None).await)
+        } else {
+            None
+        };
         let cancel_change = TaskChange {
             note: Some(cancel_note.to_owned()),
             source: cancel_source.to_owned(),
@@ -3681,6 +3734,9 @@ impl TaskService {
         };
         let cancelled = match self.store().transition(&task.id, cancel_change).await {
             Ok(cancelled) => {
+                if let Some(frozen) = pre_cancel_answer {
+                    self.record_frozen_cancel_answer(&cancelled.id, cancelled.seq, frozen);
+                }
                 if suppress_self_notice {
                     self.told_task(&cancelled).await;
                 }
@@ -6946,6 +7002,11 @@ pub(crate) async fn task_timeline_answer(
     task: &Task,
     completion_at_ms: Option<u64>,
 ) -> Option<String> {
+    if task.state == TaskState::Cancelled {
+        if let Some(frozen) = state.tasks.frozen_cancel_answer(&task.id, task.seq) {
+            return frozen;
+        }
+    }
     let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
         return None;
     };
@@ -6954,15 +7015,21 @@ pub(crate) async fn task_timeline_answer(
         None => state.agent_runtime.manager_for_agent(agent_id).await?,
     };
     let since_ms = task.reopened_ms.unwrap_or(task.created_ms);
+    let cancel_ceiling_ms = (task.state == TaskState::Cancelled).then_some(task.updated_ms);
     let items: Vec<_> = summary_timeline(&manager, asid, since_ms)
         .await
         .into_iter()
         .filter(|item| {
-            if task.reopened_ms.is_some() {
+            let after_start = if task.reopened_ms.is_some() {
                 item.updated_ms >= since_ms
             } else {
                 item.updated_ms == 0 || item.updated_ms >= since_ms
-            }
+            };
+            let before_cancel = match cancel_ceiling_ms {
+                Some(ceiling) if item.updated_ms > 0 => item.updated_ms <= ceiling,
+                _ => true,
+            };
+            after_start && before_cancel
         })
         .collect();
     let slice = match items.iter().rposition(
@@ -7472,6 +7539,7 @@ fn command_executable_basename(goal: &str) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }

@@ -860,6 +860,9 @@ pub struct Intake {
     /// Computers whose gateway supports flexible Named Bot modes
     /// (`agent_orchestration_bot_modes_v1`).
     bot_modes: HashSet<String>,
+    /// Computers whose gateway enforces strict handover target pinning
+    /// (`agent_orchestration_strict_handover_v1`).
+    strict_handover: HashSet<String>,
     /// Computers whose gateway does not start runs at all: messages there
     /// go as typed until it reports again.
     no_orchestration: HashSet<String>,
@@ -912,6 +915,10 @@ pub fn note_gateway_capabilities(
         ),
         (&mut intake.bot_avatars, crate::hub::BOT_AVATARS_CAPABILITY),
         (&mut intake.bot_modes, crate::hub::BOT_MODES_CAPABILITY),
+        (
+            &mut intake.strict_handover,
+            crate::hub::STRICT_HANDOVER_CAPABILITY,
+        ),
     ] {
         if has(name) {
             known.insert(key.clone());
@@ -948,6 +955,26 @@ pub(crate) fn gateway_lacks_bot_avatars(s: &UiState, computer: &str) -> bool {
 pub fn gateway_has_bot_modes(s: &UiState, computer: &str) -> bool {
     let key = crate::config::normalize_active_computer(computer);
     s.orchestration.intake.bot_modes.contains(&key)
+}
+
+/// Whether `computer`'s gateway has reported capabilities and cannot guarantee
+/// strict handover target pinning (an `intake_v1` gateway without
+/// `agent_orchestration_strict_handover_v1` would ignore
+/// `strict_preferred_coordinator` and fall back to another pool agent, and any
+/// gateway without it cannot pin a remote `machine` handover).
+pub(crate) fn gateway_lacks_strict_handover(
+    s: &UiState,
+    computer: &str,
+    needs_remote_machine: bool,
+) -> bool {
+    let key = crate::config::normalize_active_computer(computer);
+    if !s.orchestration.intake.reported.contains(&key) {
+        return false;
+    }
+    if s.orchestration.intake.strict_handover.contains(&key) {
+        return false;
+    }
+    needs_remote_machine || s.orchestration.intake.routing.contains(&key)
 }
 
 /// Whether `computer`'s gateway is known to route messages itself.
@@ -1545,6 +1572,9 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
             worktree: false,
         },
     };
+    if start.strict_lead && gateway_lacks_strict_handover(s, &computer, start.machine.is_some()) {
+        return false;
+    }
     // The same start made again from Home after a failure is the same
     // message: it goes as the same request.
     let again = match (start.asid.as_ref(), start.strict_lead) {

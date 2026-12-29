@@ -309,6 +309,22 @@ impl AgentMessagingGuard {
             }
         }
     }
+
+    /// Cancel an active one-shot `notify_when_idle` watcher when `target_asid`
+    /// already replied explicitly to `caller_asid` via `sessions.send`, so
+    /// `caller_asid` is not woken up a second time on turn idle.
+    pub(crate) fn cancel_watcher(&self, caller_asid: &str, target_asid: &str) -> bool {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some((_, abort)) = guard
+                .watchers
+                .remove(&(caller_asid.to_owned(), target_asid.to_owned()))
+            {
+                abort.abort();
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub(crate) fn validate_idempotency_key(
@@ -425,7 +441,7 @@ pub(crate) fn format_agent_message_envelope(
         "<muqun-agent-message msg_id=\"{msg_id}\" from_machine=\"{from_machine}\" from_server_id=\"{from_server_id}\" from_agent=\"{from_agent}\" from_asid=\"{from_asid}\" hop=\"{hop}/{MAX_AGENT_MESSAGE_HOPS}\" verified=\"{verified}\">\n\
          {escaped_body}\n\
          </muqun-agent-message>\n\
-         [System note: Cross-session message from another Muqun agent, hidden from the user's chat UI. Reply via `sessions.send` to `from_asid` (with `machine: \"{from_machine}\"` if remote) only when an answer is needed — skip \"got it\" acks, and keep internal agent coordination out of the user's visible chat unless reporting an outcome the user asked for.]"
+         [System note: Cross-session message from another Muqun agent, hidden from the user's chat UI. Reply via `sessions.send` to `from_asid` (with `machine: \"{from_machine}\"` if remote) only when an answer or final deliverable is needed — never send \"got it\" acks or incremental progress pings (each message starts an LLM turn), and keep internal agent coordination out of the user's visible chat unless reporting an outcome the user asked for.]"
     )
 }
 
@@ -1446,6 +1462,63 @@ async fn is_caller_delegated_bot_session(
     owned_by_caller
 }
 
+/// Whether `caller_asid` (or `caller_task_id`) is currently running a delegated
+/// sub-task whose parent `NoticeTarget::Session` is `target_asid`. A delegated
+/// sub-task must report completion or blocking via `tasks.complete` rather than
+/// sending `sessions.send` to its own parent (which would wake the parent twice:
+/// once for `<muqun-agent-message>` and again for `[Muqun task update]`).
+async fn is_target_parent_of_caller_delegated_subtask(
+    state: &AppState,
+    target_asid: &str,
+    caller_asid: Option<&str>,
+    caller_task_id: Option<&TaskId>,
+) -> bool {
+    if let Some(tid) = caller_task_id {
+        if let Ok(Some(task)) = state.tasks.task(tid).await {
+            if !task.state.is_terminal()
+                && state.tasks.is_delegated_subtask(state, &task).await
+                && matches!(
+                    state.tasks.notice_of(&task.id).await,
+                    Some(NoticeTarget::Session { asid, .. }) if asid == target_asid
+                )
+            {
+                return true;
+            }
+        }
+    }
+    let Some(caller_sid) = caller_asid else {
+        return false;
+    };
+    if state.tasks.is_session_detached(caller_sid) {
+        return false;
+    }
+    let Ok(recent) = state
+        .tasks
+        .open_tasks(TaskFilter {
+            asid: Some(caller_sid.to_owned()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+    else {
+        return false;
+    };
+    let Some(latest) = recent
+        .iter()
+        .filter(|t| t.kind == TaskKind::Delegation && !t.state.is_terminal())
+        .max_by(|a, b| (a.created_ms, &a.id.0).cmp(&(b.created_ms, &b.id.0)))
+    else {
+        return false;
+    };
+    if !state.tasks.is_delegated_subtask(state, latest).await {
+        return false;
+    }
+    matches!(
+        state.tasks.notice_of(&latest.id).await,
+        Some(NoticeTarget::Session { asid, .. }) if asid == target_asid
+    )
+}
+
 async fn read_last_assistant_text(manager: &AgentManager, asid: &str) -> String {
     let mut raw_items: Vec<TimelineItem> = manager
         .agent()
@@ -1707,6 +1780,19 @@ pub(crate) async fn send_local(
             "Cannot send direct messages to a remote peer-isolated task session",
         ));
     }
+    if sender.from_server_id == state.config.server_id
+        && is_target_parent_of_caller_delegated_subtask(
+            state,
+            asid,
+            sender.from_asid.as_deref(),
+            caller_task_id,
+        )
+        .await
+    {
+        return Err(SessionToolError::bad_request(
+            "Delegated sub-tasks report back to their parent session automatically via tasks.complete (use outcome: \"blocked\" with a question if you need input); do not also call sessions.send to your parent session, which would wake it twice.",
+        ));
+    }
 
     let caller_key = sender.caller_key();
     let (dedup_key, dedup_ttl) = match explicit_idem {
@@ -1822,6 +1908,11 @@ pub(crate) async fn send_local(
             )
         })?;
 
+    if sender.from_server_id == state.config.server_id {
+        if let Some(from_sid) = sender.from_asid.as_deref() {
+            state.agent_messaging.cancel_watcher(asid, from_sid);
+        }
+    }
     state
         .agent_messaging
         .record_incoming_hop(asid, effective_hop);
@@ -3288,5 +3379,190 @@ mod tests {
             .filter(|p| p.starts_with("<muqun-agent-notice "))
             .count();
         assert_eq!(notice_count, 1, "idle callback must be strictly one-shot");
+    }
+
+    #[tokio::test]
+    async fn explicit_reply_cancels_notify_when_idle_and_delegated_child_cannot_double_wake_parent()
+    {
+        let mut state = test_state("admin", Vec::new());
+        state.config.label = "osk".into();
+
+        let mut claude = FakeAgent::new("claude").with_sessions(&[("s-lead-a", 10)]);
+        claude.sessions[0].title = "Lead A".into();
+        let lead_prompts = claude.prompts.clone();
+        state.agent_runtime.attach_for_test(claude.manager()).await;
+
+        let mut codex =
+            FakeAgent::new("codex").with_sessions(&[("s-peer-b", 20), ("s-child-bot", 30)]);
+        codex.sessions[0].title = "Peer B".into();
+        codex.sessions[0].status = AgentSessionStatus::Busy;
+        codex.sessions[1].title = "Delegated Child Bot".into();
+        codex.timeline = vec![TimelineItem {
+            id: "tb1".into(),
+            message_id: "mb1".into(),
+            role: TimelineRole::Assistant,
+            part: AgentPart::Text {
+                text: "Duplicate idle summary that must not fire.".into(),
+            },
+            seq: 1,
+            updated_ms: 100,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }];
+        state.agent_runtime.attach_for_test(codex.manager()).await;
+
+        // 1. Lead A messages Peer B with `notify_when_idle: true`.
+        let receipt = send_local(
+            &state,
+            SendSessionRequest {
+                asid: "s-peer-b".into(),
+                message: "Check contract".into(),
+                agent_id: None,
+                delivery: Some("steer".into()),
+                sender: Some("Lead A".into()),
+                from_agent: Some("claude".into()),
+                from_asid: Some("s-lead-a".into()),
+                from_verified: Some(true),
+                hop: None,
+                idempotency_key: None,
+                notify_when_idle: Some(true),
+            },
+            SenderIdentity {
+                from_machine: "osk".into(),
+                from_server_id: state.config.server_id.clone(),
+                from_agent: "claude".into(),
+                from_asid: Some("s-lead-a".into()),
+                verified: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt["idle_watch"], "registered");
+
+        // 2. Peer B explicitly replies to Lead A via `sessions.send`, then goes Idle.
+        send_local(
+            &state,
+            SendSessionRequest {
+                asid: "s-lead-a".into(),
+                message: "Contract confirmed, zero blockers.".into(),
+                agent_id: None,
+                delivery: Some("queue".into()),
+                sender: Some("Peer B".into()),
+                from_agent: Some("codex".into()),
+                from_asid: Some("s-peer-b".into()),
+                from_verified: Some(true),
+                hop: None,
+                idempotency_key: None,
+                notify_when_idle: None,
+            },
+            SenderIdentity {
+                from_machine: "osk".into(),
+                from_server_id: state.config.server_id.clone(),
+                from_agent: "codex".into(),
+                from_asid: Some("s-peer-b".into()),
+                verified: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        state
+            .agent_runtime
+            .publish_for_test(AgentDomainEvent::StatusChanged {
+                asid: AgentSessionId("s-peer-b".into()),
+                status: AgentSessionStatus::Idle,
+                error: None,
+                seq: 5,
+            });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let received = lead_prompts.lock().unwrap().clone();
+        assert_eq!(
+            received.len(),
+            1,
+            "explicit reply must cancel notify_when_idle so Lead A is woken only once: {received:?}"
+        );
+        assert!(received[0].contains("<muqun-agent-message "));
+
+        // 3. A delegated child sub-task Bot cannot `sessions.send` to its own parent NoticeTarget.
+        let now = now_ms();
+        let child_task = crate::tasks::domain::Task {
+            id: TaskId("t_delegated_child".into()),
+            kind: TaskKind::Delegation,
+            goal: "Implement fix".into(),
+            cwd: None,
+            binding: TaskBinding::AgentSession {
+                agent_id: "codex".into(),
+                asid: "s-child-bot".into(),
+            },
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: TaskPrincipal {
+                kind: crate::tasks::domain::PrincipalKind::Assistant,
+                id: "tok-lead".into(),
+            },
+            created_ms: now,
+            updated_ms: now,
+            seq: 1,
+            parent: None,
+            origin: crate::tasks::domain::TaskOrigin::Agent,
+            label: Some("Child Bot".into()),
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        let cid = state.tasks.insert_for_test(&child_task).await;
+        state
+            .tasks
+            .notify(
+                &cid,
+                &NoticeTarget::Session {
+                    agent_id: "claude".into(),
+                    asid: "s-lead-a".into(),
+                },
+            )
+            .await;
+
+        let refused = send_local(
+            &state,
+            SendSessionRequest {
+                asid: "s-lead-a".into(),
+                message: "50% done!".into(),
+                agent_id: None,
+                delivery: None,
+                sender: Some("Child Bot".into()),
+                from_agent: Some("codex".into()),
+                from_asid: Some("s-child-bot".into()),
+                from_verified: Some(true),
+                hop: None,
+                idempotency_key: None,
+                notify_when_idle: None,
+            },
+            SenderIdentity {
+                from_machine: "osk".into(),
+                from_server_id: state.config.server_id.clone(),
+                from_agent: "codex".into(),
+                from_asid: Some("s-child-bot".into()),
+                verified: true,
+            },
+            Some(&cid),
+        )
+        .await
+        .expect_err("delegated sub-task must not double-wake its parent via sessions.send");
+        assert!(
+            refused.message.contains("tasks.complete"),
+            "{}",
+            refused.message
+        );
     }
 }

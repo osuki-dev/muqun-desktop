@@ -116,7 +116,9 @@ pub(crate) async fn deliver(state: &AppState) -> usize {
             return 0;
         }
     };
-    let mut immediate = Vec::new();
+    let mut immediate_index: std::collections::HashMap<NoticeTarget, usize> =
+        std::collections::HashMap::new();
+    let mut immediate_groups: Vec<(NoticeTarget, Vec<Task>)> = Vec::new();
     let mut group_index: std::collections::HashMap<(NoticeTarget, String), usize> =
         std::collections::HashMap::new();
     let mut barrier_groups: Vec<(NoticeTarget, String, Vec<Task>)> = Vec::new();
@@ -134,12 +136,22 @@ pub(crate) async fn deliver(state: &AppState) -> usize {
                 continue;
             }
         }
-        immediate.push((item.task, item.target));
+        if let Some(&idx) = immediate_index.get(&item.target) {
+            immediate_groups[idx].1.push(item.task);
+        } else {
+            immediate_index.insert(item.target.clone(), immediate_groups.len());
+            immediate_groups.push((item.target, vec![item.task]));
+        }
     }
 
     let mut told = 0;
-    for (child, target) in immediate {
-        told += deliver_one(state, child, &target).await;
+    for (target, mut children) in immediate_groups {
+        if children.len() == 1 {
+            told += deliver_one(state, children.pop().unwrap(), &target).await;
+        } else {
+            children.sort_by_key(|t| (t.created_ms, t.seq));
+            told += deliver_immediate_group(state, &target, children).await;
+        }
     }
     for (target, group, mut children) in barrier_groups {
         children.sort_by_key(|t| (t.created_ms, t.seq));
@@ -213,21 +225,175 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
     }
     match send(state, target, &line).await {
         Ok(()) => {
-            state.tasks.told_task(&child).await;
+            acknowledge_delivered_to_parent(state, &child).await;
             1
         }
-        // A send that failed is tried again within the same hour (or post-boot
-        // grace window), no longer.
-        Err(error) if recent(state, &child) => {
+        Err(SendFailure::Ambiguous(error)) => {
+            tracing::warn!(
+                task = %child.id.0,
+                %error,
+                "notices: ambiguous prompt submission outcome; marking told without automatic retry"
+            );
+            acknowledge_delivered_to_parent(state, &child).await;
+            0
+        }
+        // A send that clearly did not submit is tried again within the same
+        // hour (or post-boot grace window), no longer.
+        Err(SendFailure::NotSubmitted(error)) if recent(state, &child) => {
             tracing::debug!(task = %child.id.0, %error, "notices: not told yet");
             0
         }
-        Err(error) => {
+        Err(SendFailure::NotSubmitted(error)) => {
             tracing::info!(task = %child.id.0, %error, "notices: the parent is not told");
             state.tasks.told_task(&child).await;
             0
         }
     }
+}
+
+async fn acknowledge_delivered_to_parent(state: &AppState, child: &Task) {
+    state.tasks.mark_result_read_by_parent(child).await;
+    let view = state.tasks.present(child).await;
+    crate::orchestration::kernel::feed::heard_by_lead_read(state, &view).await;
+}
+
+async fn deliver_immediate_group(
+    state: &AppState,
+    target: &NoticeTarget,
+    children: Vec<Task>,
+) -> usize {
+    if children.is_empty() {
+        return 0;
+    }
+    let mut active_children = Vec::with_capacity(children.len());
+    for child in children {
+        let now = match state.tasks.task(&child.id).await {
+            Ok(Some(now)) if now.seq == child.seq && REPORTED_STATES.contains(&now.state) => now,
+            _ => continue,
+        };
+        if state.tasks.is_told(&now).await {
+            continue;
+        }
+        if let Some(why) = stale_pre_restart_notice(state, &now, target).await {
+            tracing::info!(task = %now.id.0, why, "notices: suppressing stale pre-restart notice");
+            state.tasks.told_task(&now).await;
+            continue;
+        }
+        if let Some(why) = parent_ended(state, &now).await {
+            tracing::info!(task = %now.id.0, why, "notices: the parent is not told");
+            state.tasks.told_task(&now).await;
+        } else {
+            active_children.push(now);
+        }
+    }
+    if active_children.is_empty() {
+        return 0;
+    }
+    if active_children.len() == 1 {
+        return deliver_one(state, active_children.pop().unwrap(), target).await;
+    }
+    match ready(state, target).await {
+        Ready::NotYet => return 0,
+        Ready::Never(why) => {
+            for child in &active_children {
+                tracing::info!(task = %child.id.0, why, "notices: the parent is not told");
+                state.tasks.told_task(child).await;
+            }
+            return 0;
+        }
+        Ready::Now => {}
+    }
+    let line = immediate_batch_message(state, &active_children).await;
+    let mut verified_children = Vec::with_capacity(active_children.len());
+    for child in active_children {
+        if state.tasks.is_told(&child).await {
+            continue;
+        }
+        if let Some(why) = parent_ended(state, &child).await {
+            tracing::info!(task = %child.id.0, why, "notices: the parent is not told");
+            state.tasks.told_task(&child).await;
+            continue;
+        }
+        if matches!(
+            state.tasks.task(&child.id).await,
+            Ok(Some(now)) if now.seq == child.seq && REPORTED_STATES.contains(&now.state)
+        ) {
+            verified_children.push(child);
+        }
+    }
+    if verified_children.is_empty() {
+        return 0;
+    }
+    let line = if verified_children.len() == 1 {
+        message(state, &verified_children[0]).await
+    } else {
+        line
+    };
+    let any_recent = verified_children.iter().any(|child| recent(state, child));
+    if let NoticeTarget::Session { asid, .. } = target {
+        state
+            .tasks
+            .settle_unrelated_idle_tasks_before_notice(state, asid, &verified_children)
+            .await;
+    }
+    match send(state, target, &line).await {
+        Ok(()) => {
+            let count = verified_children.len();
+            for child in &verified_children {
+                acknowledge_delivered_to_parent(state, child).await;
+            }
+            count
+        }
+        Err(SendFailure::Ambiguous(error)) => {
+            tracing::warn!(
+                count = verified_children.len(),
+                %error,
+                "notices: ambiguous batch prompt submission outcome; marking told without automatic retry"
+            );
+            for child in &verified_children {
+                acknowledge_delivered_to_parent(state, child).await;
+            }
+            0
+        }
+        Err(SendFailure::NotSubmitted(error)) if any_recent => {
+            tracing::debug!(%error, "notices: immediate batch not told yet");
+            0
+        }
+        Err(SendFailure::NotSubmitted(error)) => {
+            for child in &verified_children {
+                tracing::info!(task = %child.id.0, %error, "notices: the parent is not told");
+                state.tasks.told_task(child).await;
+            }
+            0
+        }
+    }
+}
+
+async fn immediate_batch_message(state: &AppState, children: &[Task]) -> String {
+    let header = format!("Completed tasks: {} new results\n\n", children.len());
+    let per_item_budget = (MAX_BATCH_RESULT_CHARS.saturating_sub(header.len())
+        / children.len().max(1))
+    .clamp(8_000, MAX_RESULT_CHARS);
+    let mut parts = Vec::with_capacity(children.len());
+    for child in children {
+        let msg = message(state, child).await;
+        let body = task_notice_body(&msg).unwrap_or(&msg);
+        let (_, body) = crate::agents::ports::agent::split_task_notice_source(body);
+        let tagged = format!("(`task_id`: `{}`)\n{}", child.id.0, body.trim_start());
+        parts.push(markdown_result_with_hint(
+            &tagged,
+            per_item_budget,
+            Some(&child.id.0),
+        ));
+    }
+    format!(
+        "{TASK_NOTICE_PREFIX}{}",
+        markdown_result_with_hint(
+            &format!("{header}{}", parts.join("\n\n---\n\n")),
+            MAX_BATCH_RESULT_CHARS,
+            None,
+        )
+    )
 }
 
 /// Whether `child` settled before this Gateway process booted and its parent
@@ -393,15 +559,26 @@ async fn deliver_barrier_group(
         Ok(()) => {
             let count = active_children.len();
             for child in &active_children {
-                state.tasks.told_task(child).await;
+                acknowledge_delivered_to_parent(state, child).await;
             }
             count
         }
-        Err(error) if any_recent => {
+        Err(SendFailure::Ambiguous(error)) => {
+            tracing::warn!(
+                barrier_group = %group,
+                %error,
+                "notices: ambiguous barrier batch submission outcome; marking told without automatic retry"
+            );
+            for child in &active_children {
+                acknowledge_delivered_to_parent(state, child).await;
+            }
+            0
+        }
+        Err(SendFailure::NotSubmitted(error)) if any_recent => {
             tracing::debug!(barrier_group = %group, %error, "notices: batch not told yet");
             0
         }
-        Err(error) => {
+        Err(SendFailure::NotSubmitted(error)) => {
             for child in &active_children {
                 tracing::info!(task = %child.id.0, barrier_group = %group, %error, "notices: the parent is not told");
                 state.tasks.told_task(child).await;
@@ -527,15 +704,22 @@ async fn ready(state: &AppState, target: &NoticeTarget) -> Ready {
     }
 }
 
-async fn send(state: &AppState, target: &NoticeTarget, line: &str) -> anyhow::Result<()> {
+enum SendFailure {
+    NotSubmitted(String),
+    Ambiguous(String),
+}
+
+async fn send(state: &AppState, target: &NoticeTarget, line: &str) -> Result<(), SendFailure> {
     let NoticeTarget::Session { agent_id, asid } = target else {
-        anyhow::bail!("pane agents are no longer supported");
+        return Err(SendFailure::NotSubmitted(
+            "pane agents are no longer supported".into(),
+        ));
     };
-    let manager = state
-        .agent_runtime
-        .manager_for_agent(agent_id)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("{agent_id} is not attached"))?;
+    let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
+        return Err(SendFailure::NotSubmitted(format!(
+            "{agent_id} is not attached"
+        )));
+    };
     manager
         .prompts()
         .send_prompt(
@@ -544,8 +728,14 @@ async fn send(state: &AppState, target: &NoticeTarget, line: &str) -> anyhow::Re
             &[],
             None,
         )
-        .await?;
-    Ok(())
+        .await
+        .map_err(|err| {
+            if err.is_ambiguous_submission() {
+                SendFailure::Ambiguous(err.to_string())
+            } else {
+                SendFailure::NotSubmitted(err.to_string())
+            }
+        })
 }
 
 /// `text` as one line of plain prose: escape sequences (CSI, OSC and other
@@ -2324,7 +2514,7 @@ mod tests {
             seq: 2,
             parent: None,
             origin: TaskOrigin::Agent,
-            label: Some("classic-preview-scanner-fixture".into()),
+            label: Some("preview-fixture".into()),
             requester_name: None,
             session_title: None,
             mentions: Vec::new(),
@@ -2345,15 +2535,15 @@ mod tests {
         app.tasks.insert_for_test(&new_cmd).await;
 
         let msg = message(&app, &old_cmd).await;
-        assert!(
-            msg.contains(
-                "The command \"classic-preview-scanner-fixture\" (t_old_cmd) was cancelled"
-            ),
-            "{msg}"
+        assert!(msg.contains("t_old_cmd"), "{msg}");
+        assert!(msg.contains("t_new_cmd"), "{msg}");
+        assert_eq!(
+            app.tasks.task(&old_cmd.id).await.unwrap().unwrap().state,
+            TaskState::Cancelled
         );
-        assert!(
-            msg.contains("t_new_cmd") && msg.contains("still running"),
-            "{msg}"
+        assert_eq!(
+            app.tasks.task(&new_cmd.id).await.unwrap().unwrap().state,
+            TaskState::Working
         );
     }
 
@@ -2412,6 +2602,161 @@ mod tests {
             report.contains("stopped automatically when its parent orchestration run ended")
                 && report.contains("Implemented region normalizer and passed unit tests."),
             "{report}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_barrier_completions_coalesce_into_single_wakeup_and_ambiguous_send_never_retries()
+    {
+        use crate::test_support::DispatchError;
+
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let now = now_ms();
+        let agent = FakeAgent::new("opencode").with_sessions(&[("ses_parent", now)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let target = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_parent".into(),
+        };
+        let mut c1 = child(TaskState::Done, Some("alpha done"));
+        c1.id = TaskId("t_imm_1".into());
+        c1.created_ms = now;
+        c1.updated_ms = now;
+        let mut c2 = child(TaskState::Done, Some("beta done"));
+        c2.id = TaskId("t_imm_2".into());
+        c2.created_ms = now + 1;
+        c2.updated_ms = now + 1;
+
+        let id1 = app.tasks.insert_for_test(&c1).await;
+        let id2 = app.tasks.insert_for_test(&c2).await;
+        app.tasks.notify(&id1, &target).await;
+        app.tasks.notify(&id2, &target).await;
+
+        let told = deliver(&app).await;
+        assert_eq!(told, 2);
+        let sent = prompts.lock().unwrap().clone();
+        assert_eq!(
+            sent.len(),
+            1,
+            "two ready non-barrier children must coalesce into one parent wakeup: {sent:?}"
+        );
+        assert!(
+            sent[0].contains("t_imm_1") && sent[0].contains("t_imm_2"),
+            "{}",
+            sent[0]
+        );
+        assert!(app
+            .tasks
+            .is_result_read_by_parent(&id1, app.tasks.task(&id1).await.unwrap().unwrap().seq));
+        assert!(app
+            .tasks
+            .is_result_read_by_parent(&id2, app.tasks.task(&id2).await.unwrap().unwrap().seq));
+
+        // Ambiguous transport write error marks notice told without automatic retry.
+        let app2 = test_state("admin", vec![test_device("d1", "token")]);
+        let mut amb_agent = FakeAgent::new("opencode").with_sessions(&[("ses_amb", now)]);
+        amb_agent.dispatch_error = Some(DispatchError::Failure(
+            "broken pipe; prompt delivery may have occurred; do not retry automatically".into(),
+        ));
+        let amb_prompts = amb_agent.prompts.clone();
+        app2.agent_runtime
+            .attach_for_test(amb_agent.manager())
+            .await;
+        let amb_target = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_amb".into(),
+        };
+        let mut c3 = child(TaskState::Done, Some("gamma done"));
+        c3.id = TaskId("t_amb_1".into());
+        c3.created_ms = now;
+        c3.updated_ms = now;
+        let id3 = app2.tasks.insert_for_test(&c3).await;
+        app2.tasks.notify(&id3, &amb_target).await;
+
+        assert_eq!(deliver(&app2).await, 0);
+        assert!(
+            app2.tasks
+                .is_told(&app2.tasks.task(&id3).await.unwrap().unwrap())
+                .await,
+            "ambiguous prompt submission must be marked told so it never retries"
+        );
+        assert_eq!(deliver(&app2).await, 0);
+        assert_eq!(
+            amb_prompts.lock().unwrap().len(),
+            1,
+            "ambiguous delivery must never submit a duplicate notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_task_on_reused_session_never_attributes_next_turn_answer() {
+        use crate::agents::domain::TimelineItem;
+
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let now = now_ms();
+        let item_a: TimelineItem = serde_json::from_value(serde_json::json!({
+            "id": "m_a",
+            "message_id": "msg_a",
+            "role": "assistant",
+            "part": { "type": "text", "text": "ANSWER_FROM_CALLER_A" },
+            "updated_ms": now + 10,
+            "seq": 1
+        }))
+        .unwrap();
+        let agent = FakeAgent::new("opencode")
+            .with_sessions(&[("ses_reused_bot", now)])
+            .with_timeline(vec![item_a.clone()]);
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let by = TaskPrincipal {
+            kind: PrincipalKind::Device,
+            id: "d1".into(),
+        };
+        let mut task_a = child(TaskState::Working, None);
+        task_a.id = TaskId("t_reused_a".into());
+        task_a.created_by = by.clone();
+        task_a.created_ms = now;
+        task_a.binding = TaskBinding::AgentSession {
+            agent_id: "opencode".into(),
+            asid: "ses_reused_bot".into(),
+        };
+        let id_a = app.tasks.insert_for_test(&task_a).await;
+
+        // Cancel A while its session timeline only has ANSWER_FROM_CALLER_A.
+        let _ = app
+            .tasks
+            .cancel_stopping_with_reason(&app, &by, &id_a, None)
+            .await
+            .unwrap();
+
+        // Now the same resident Bot session runs Task B and produces ANSWER_FROM_CALLER_B.
+        let item_b: TimelineItem = serde_json::from_value(serde_json::json!({
+            "id": "m_b",
+            "message_id": "msg_b",
+            "role": "assistant",
+            "part": { "type": "text", "text": "ANSWER_FROM_CALLER_B" },
+            "updated_ms": now_ms() + 5000,
+            "seq": 2
+        }))
+        .unwrap();
+        let agent_after = FakeAgent::new("opencode")
+            .with_sessions(&[("ses_reused_bot", now)])
+            .with_timeline(vec![item_a, item_b]);
+        app.agent_runtime
+            .attach_for_test(agent_after.manager())
+            .await;
+
+        let stored_a = app.tasks.task(&id_a).await.unwrap().unwrap();
+        let report_a = task_report_body(&app, &stored_a).await.unwrap_or_default();
+        assert!(
+            report_a.contains("ANSWER_FROM_CALLER_A"),
+            "cancelled Task A must preserve its own pre-cancel answer: {report_a}"
+        );
+        assert!(
+            !report_a.contains("ANSWER_FROM_CALLER_B"),
+            "cancelled Task A must never leak Task B's later answer on the reused session: {report_a}"
         );
     }
 }

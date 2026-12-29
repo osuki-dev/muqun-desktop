@@ -3107,3 +3107,194 @@ async fn bot_lead_first_turn_merges_role_across_new_resident_failover_busy_and_r
         "failover Lead candidate must also receive Bot role on turn 1: {last_cx_wire}"
     );
 }
+
+#[tokio::test]
+async fn start_bot_validates_reserved_refs_and_guards_resident_solo_and_replay_switches() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let s = state();
+    let mut agent = crate::test_support::FakeAgent::new("claude")
+        .with_sessions(&[("ses_res_solo_1", 1), ("ses_res_lead_1", 2)]);
+    agent.mcp = Some(std::sync::Arc::new(std::sync::Mutex::new(
+        crate::test_support::FakeMcp {
+            connected: true,
+            ..Default::default()
+        },
+    )));
+    agent
+        .next_asids
+        .lock()
+        .unwrap()
+        .extend(["ses_res_solo_1", "ses_res_lead_1"].map(String::from));
+    s.agent_runtime.attach_for_test(agent.manager()).await;
+
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let (st_c, bot1) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({
+            "name": "Solo Guard",
+            "role": "Test resident switches.",
+            "spec": { "agent": "claude" },
+            "fallback": [],
+            "default_shepherd": true
+        }),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::CREATED, "{bot1}");
+    let bot1_id = bot1["id"].as_str().unwrap();
+
+    // 1. Reserved `client_ref` (`action:...`) is rejected before branch selection in Solo mode,
+    // creating no task, no session, and no switch entry.
+    let (st_bad_ref, bad_ref) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot1_id}/start"),
+        json!({
+            "client_ref": "action:run_fake:steal",
+            "goal": "Attempt reserved ref",
+            "cwd": cwd,
+            "resident": false,
+            "orchestrate": false
+        }),
+    )
+    .await;
+    assert_eq!(st_bad_ref, StatusCode::BAD_REQUEST, "{bad_ref}");
+    assert!(
+        s.tasks
+            .open_tasks(Default::default())
+            .await
+            .unwrap()
+            .is_empty(),
+        "rejected client_ref must create zero tasks"
+    );
+
+    // 2. First-time creation of a Resident Solo session (`resident: true, orchestrate: false`)
+    // on a `default_shepherd = true` Bot must explicitly persist `session_switch = Some(false)`.
+    let (st_solo, res_solo) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot1_id}/start"),
+        json!({
+            "client_ref": "res-solo-first",
+            "goal": "Quick solo edit",
+            "cwd": cwd,
+            "resident": true,
+            "orchestrate": false
+        }),
+    )
+    .await;
+    assert_eq!(st_solo, StatusCode::OK, "{res_solo}");
+    let solo_asid = res_solo["asid"].as_str().unwrap();
+    assert_eq!(
+        crate::orchestration::settings::session_switch(&s.db, "claude", solo_asid)
+            .await
+            .unwrap(),
+        Some(false),
+        "first-time Resident Solo must store session_switch = false even when default_shepherd is true"
+    );
+
+    // 3. Resident Lead (`resident: true, orchestrate: true`) followed by switching back to Solo,
+    // then replaying the old Lead `client_ref` (and testing a conflicting `client_ref`):
+    // neither replay nor 409 conflict may flip `session_switch` back to `true`!
+    let (st_c2, bot2) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({
+            "name": "Replay Guard",
+            "role": "Test replay switch safety.",
+            "spec": { "agent": "claude" },
+            "fallback": [],
+            "default_shepherd": true
+        }),
+    )
+    .await;
+    assert_eq!(st_c2, StatusCode::CREATED);
+    let bot2_id = bot2["id"].as_str().unwrap();
+
+    let (st_lead, lead_run) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot2_id}/start"),
+        json!({
+            "client_ref": "res-lead-ref-1",
+            "goal": "Coordinate subsystem refactor",
+            "cwd": cwd,
+            "resident": true,
+            "orchestrate": true
+        }),
+    )
+    .await;
+    assert_eq!(st_lead, StatusCode::OK, "{lead_run}");
+    let lead_asid = lead_run["run"]["state"]["coder_asid"]
+        .as_str()
+        .unwrap_or("ses_res_lead_1")
+        .to_string();
+
+    // User switches the resident session back to Solo (`enabled = false`).
+    crate::orchestration::settings::set_session_switch(
+        &s.db,
+        "claude",
+        &lead_asid,
+        false,
+        "user_test",
+    )
+    .await
+    .unwrap();
+
+    // Exact replay returns 200 without flipping `session_switch` back to `true`.
+    let (st_replay, replay_ans) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot2_id}/start"),
+        json!({
+            "client_ref": "res-lead-ref-1",
+            "goal": "Coordinate subsystem refactor",
+            "cwd": cwd,
+            "resident": true,
+            "orchestrate": true
+        }),
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::OK, "{replay_ans}");
+    assert_eq!(
+        crate::orchestration::settings::session_switch(&s.db, "claude", &lead_asid)
+            .await
+            .unwrap(),
+        Some(false),
+        "replaying an old Lead client_ref must not re-enable orchestration after user switched to Solo"
+    );
+
+    // Conflicting payload with the same `client_ref` returns 409 without flipping `session_switch`.
+    let (st_conflict, conflict_ans) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot2_id}/start"),
+        json!({
+            "client_ref": "res-lead-ref-1",
+            "goal": "Different conflicting goal",
+            "cwd": cwd,
+            "resident": true,
+            "orchestrate": true
+        }),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT, "{conflict_ans}");
+    assert_eq!(
+        crate::orchestration::settings::session_switch(&s.db, "claude", &lead_asid)
+            .await
+            .unwrap(),
+        Some(false),
+        "conflicting client_ref must return 409 with zero side effects on session_switch"
+    );
+}

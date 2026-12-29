@@ -113,6 +113,8 @@ struct QueuedBotDispatch {
     caller_device_id: String,
     caller_name: String,
     notice_target: Option<NoticeTarget>,
+    #[serde(default)]
+    explicit_orchestrate: Option<bool>,
 }
 
 /// States where a Named Bot's resident session is actively mid-assignment or
@@ -934,7 +936,9 @@ async fn launch_bot_task_locked(
     caller_device_id: String,
     caller_name: String,
     notice_target: Option<NoticeTarget>,
+    explicit_orchestrate: Option<bool>,
 ) -> Result<(String, Bot, AgentSessionInfo), TaskError> {
+    let switch_actor = format!("device:{caller_device_id}");
     let label = format!("@{}: {}", bot.name, concise_excerpt(clean_goal, 96));
     let by = Requested {
         forwarding: ForwardingContext::Unknown,
@@ -1027,13 +1031,19 @@ async fn launch_bot_task_locked(
                 false,
             );
             updated_bot = saved;
-            if updated_bot.default_shepherd {
+            let desired_shepherd = explicit_orchestrate.unwrap_or(updated_bot.default_shepherd);
+            let switch_by = if explicit_orchestrate.is_some() {
+                switch_actor.as_str()
+            } else {
+                "bot_default"
+            };
+            if desired_shepherd || explicit_orchestrate == Some(false) {
                 if let Ok(changed) = crate::orchestration::settings::set_session_switch(
                     &state.db,
                     agent_kind,
                     &bound_asid,
-                    true,
-                    "bot_default",
+                    desired_shepherd,
+                    switch_by,
                 )
                 .await
                 {
@@ -1043,16 +1053,39 @@ async fn launch_bot_task_locked(
                                 .orchestration_events
                                 .send(OrchestrationEvent::SessionSwitch {
                                     asid: bound_asid.clone(),
-                                    enabled: true,
+                                    enabled: desired_shepherd,
                                 });
                     }
                 }
             }
             publish_bot(state, &updated_bot);
         }
-    } else if pending_role_block.is_some() && !bound_asid.is_empty() {
-        let _ =
-            store::mark_role_delivered(&state.db, &bot.id, agent_kind, &bound_asid, bot.rev).await;
+    } else if !bound_asid.is_empty() {
+        if pending_role_block.is_some() {
+            let _ =
+                store::mark_role_delivered(&state.db, &bot.id, agent_kind, &bound_asid, bot.rev)
+                    .await;
+        }
+        if let Some(enabled) = explicit_orchestrate {
+            if let Ok(changed) = crate::orchestration::settings::set_session_switch(
+                &state.db,
+                agent_kind,
+                &bound_asid,
+                enabled,
+                &switch_actor,
+            )
+            .await
+            {
+                if changed {
+                    let _ = state
+                        .orchestration_events
+                        .send(OrchestrationEvent::SessionSwitch {
+                            asid: bound_asid.clone(),
+                            enabled,
+                        });
+                }
+            }
+        }
     }
     let task_id = TaskId(view.task_id.clone());
     if let Some(ref target) = notice_target {
@@ -1107,6 +1140,17 @@ pub(crate) async fn dispatch_bot(
     is_local_desktop: bool,
     id_or_name: &str,
     body: DispatchBotBody,
+) -> ApiResult<Json<Value>> {
+    dispatch_bot_with_mode(state, caller, is_local_desktop, id_or_name, body, None).await
+}
+
+async fn dispatch_bot_with_mode(
+    state: &AppState,
+    caller: Caller,
+    is_local_desktop: bool,
+    id_or_name: &str,
+    body: DispatchBotBody,
+    explicit_orchestrate: Option<bool>,
 ) -> ApiResult<Json<Value>> {
     if caller.kind == DeviceKind::Gateway {
         return Err(crate::platform::http::peer_forbidden());
@@ -1293,6 +1337,7 @@ pub(crate) async fn dispatch_bot(
                 caller.device_id,
                 caller.name,
                 notice_target,
+                explicit_orchestrate,
             )
             .await
             .map_err(map_task_err)?;
@@ -1364,6 +1409,7 @@ pub(crate) async fn dispatch_bot(
                     caller.device_id,
                     caller.name,
                     notice_target,
+                    explicit_orchestrate,
                 )
                 .await
                 .map_err(map_task_err)?;
@@ -1472,6 +1518,7 @@ pub(crate) async fn dispatch_bot(
                 caller_device_id: caller.device_id,
                 caller_name: caller.name,
                 notice_target,
+                explicit_orchestrate,
             };
             let payload = serde_json::to_string(&queued).map_err(super::super::routes::internal)?;
             let position = store::enqueue_dispatch(&state.db, &prepared.bot.id, &payload)
@@ -1533,6 +1580,15 @@ pub(crate) async fn start_bot(
             "Supply a non-empty goal (at most 32 KiB)",
         ));
     }
+    if body.client_ref.as_deref().is_some_and(|r| {
+        !crate::valid_install_id(r) || crate::orchestration::kernel::store::is_reserved_ref(r)
+    }) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid client_ref",
+        ));
+    }
     if body.attachments.len() > MAX_BOT_ATTACHMENTS
         || body
             .attachments
@@ -1556,32 +1612,11 @@ pub(crate) async fn start_bot(
     let auto_approve = body.auto_approve.unwrap_or(orchestrate)
         && (state.config.allow_remote_auto_approve || is_local_desktop);
 
-    // 1. Resident + Solo -> set session switch off (if resident session exists)
-    //    and dispatch through the resident session pipeline.
+    // 1. Resident + Solo -> dispatch through the resident session pipeline,
+    //    applying `explicit_orchestrate: Some(false)` inside the Bot lock only
+    //    to the session that actually accepts and runs this turn.
     if resident && !orchestrate {
-        if let (Some(agent_id), Some(asid)) =
-            (bot.active_agent.as_deref(), bot.active_asid.as_deref())
-        {
-            if let Ok(changed) = crate::orchestration::settings::set_session_switch(
-                &state.db,
-                agent_id,
-                asid,
-                false,
-                &format!("device:{}", caller.device_id),
-            )
-            .await
-            {
-                if changed {
-                    let _ = state
-                        .orchestration_events
-                        .send(OrchestrationEvent::SessionSwitch {
-                            asid: asid.to_owned(),
-                            enabled: false,
-                        });
-                }
-            }
-        }
-        return dispatch_bot(
+        return dispatch_bot_with_mode(
             state,
             caller,
             is_local_desktop,
@@ -1595,6 +1630,7 @@ pub(crate) async fn start_bot(
                 client_ref: body.client_ref,
                 auto_approve: Some(auto_approve),
             },
+            Some(false),
         )
         .await;
     }
@@ -1608,25 +1644,27 @@ pub(crate) async fn start_bot(
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .map(str::to_owned);
-        let is_recorded_replay = match explicit_ref.as_deref() {
+        let prior_recorded = match explicit_ref.as_deref() {
             Some(cref) => {
                 crate::orchestration::intake::recorded(&state.db, &caller.device_id, cref)
                     .await
                     .ok()
                     .flatten()
-                    .is_some()
-                    || crate::orchestration::store::by_ref(
-                        &state.db,
-                        caller.device_id.clone(),
-                        cref.to_owned(),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some()
             }
-            None => false,
+            None => None,
         };
+        let prior_run = match explicit_ref.as_deref() {
+            Some(cref) => crate::orchestration::store::by_ref(
+                &state.db,
+                caller.device_id.clone(),
+                cref.to_owned(),
+            )
+            .await
+            .ok()
+            .flatten(),
+            None => None,
+        };
+        let has_prior_ref = prior_recorded.is_some() || prior_run.is_some();
         let client_ref =
             explicit_ref.unwrap_or_else(|| format!("botstart-{}", uuid::Uuid::new_v4().simple()));
         let bot_busy_err = |asid: &str| -> (StatusCode, Json<Value>) {
@@ -1638,7 +1676,56 @@ pub(crate) async fn start_bot(
             payload["asid"] = json!(asid);
             (status, Json(payload))
         };
-        let (target_asid, fallback_cwd) = if resident {
+        // Replays and `client_ref` conflicts must be resolved read-only without
+        // opening a new resident session or mutating `session_switch`.
+        if resident && has_prior_ref {
+            let saved_home_cwd = store::bot_home(&state.db, &bot.id)
+                .await
+                .ok()
+                .flatten()
+                .map(|h| h.cwd)
+                .filter(|c| !c.trim().is_empty());
+            let replay_asid = prior_run
+                .as_ref()
+                .and_then(|r| r.request.asid.clone())
+                .or_else(|| bot.active_asid.clone());
+            let replay_fallback_cwd = prior_run
+                .as_ref()
+                .map(|r| r.request.cwd.as_str())
+                .or(saved_home_cwd.as_deref());
+            let resolved_cwd = resolve_directory(body.cwd.as_deref(), replay_fallback_cwd)?
+                .or_else(|| dirs::home_dir().map(|h| h.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "/tmp".to_owned());
+            let mut replay_json = json!({
+                "client_ref": client_ref,
+                "goal": clean_goal,
+                "cwd": resolved_cwd,
+                "bot_id": bot.id,
+                "attachments": body.attachments,
+                "computer_ids": body.computer_ids,
+                "auto_approve": auto_approve,
+            });
+            if let Some(ref asid) = replay_asid {
+                replay_json["asid"] = json!(asid);
+            }
+            if let Some(model) = body.model.filter(|m| !m.trim().is_empty()) {
+                replay_json["model"] = json!(model);
+            }
+            if let Some(variant) = body.variant.filter(|v| !v.trim().is_empty()) {
+                replay_json["variant"] = json!(variant);
+            }
+            if let Some(mode) = body.mode.filter(|m| !m.trim().is_empty()) {
+                replay_json["mode"] = json!(mode);
+            }
+            return crate::orchestration::routes::start_value(
+                state.clone(),
+                headers.clone(),
+                replay_json,
+            )
+            .await;
+        }
+        let mut rollback_switch: Option<(String, String, Option<bool>)> = None;
+        let (target_asid, fallback_cwd, target_agent_id) = if resident {
             let lock = bot_lock(&state.generation, &bot.id);
             let _guard = lock.lock().await;
             let fresh_bot = store::get(&state.db, &bot.id)
@@ -1655,53 +1742,78 @@ pub(crate) async fn start_bot(
             )
             .await?;
             let home_asid = prepared.info.asid.0.clone();
-            if !is_recorded_replay {
-                let open_tasks = state
-                    .tasks
-                    .open_tasks(active_bot_tasks_filter(home_asid.clone()))
-                    .await
-                    .unwrap_or_default();
-                let active_run = crate::orchestration::store::latest_for_caller(
-                    &state.db,
-                    Some(&home_asid),
-                    None,
-                )
+            let open_tasks = state
+                .tasks
+                .open_tasks(active_bot_tasks_filter(home_asid.clone()))
                 .await
-                .ok()
-                .flatten()
-                .is_some_and(|run| !crate::orchestration::attention::finished(&run));
-                if prepared.info.status != AgentSessionStatus::Idle
-                    || !open_tasks.is_empty()
-                    || active_run
-                {
-                    return Err(bot_busy_err(&home_asid));
-                }
+                .unwrap_or_default();
+            let active_run =
+                crate::orchestration::store::latest_for_caller(&state.db, Some(&home_asid), None)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|run| !crate::orchestration::attention::finished(&run));
+            if prepared.info.status != AgentSessionStatus::Idle
+                || !open_tasks.is_empty()
+                || active_run
+            {
+                return Err(bot_busy_err(&home_asid));
             }
-            if let Ok(changed) = crate::orchestration::settings::set_session_switch(
+            let prev_switch = crate::orchestration::settings::session_switch(
                 &state.db,
                 &prepared.info.agent_id,
                 &home_asid,
-                true,
-                &format!("device:{}", caller.device_id),
             )
             .await
-            {
-                if changed {
-                    let _ = state
-                        .orchestration_events
-                        .send(OrchestrationEvent::SessionSwitch {
-                            asid: home_asid.clone(),
-                            enabled: true,
-                        });
-                }
+            .ok()
+            .flatten();
+            if prev_switch != Some(true) {
+                let _ = crate::orchestration::settings::set_session_switch(
+                    &state.db,
+                    &prepared.info.agent_id,
+                    &home_asid,
+                    true,
+                    &format!("device:{}", caller.device_id),
+                )
+                .await;
+                rollback_switch = Some((
+                    prepared.info.agent_id.clone(),
+                    home_asid.clone(),
+                    prev_switch,
+                ));
             }
-            (Some(home_asid), prepared.info.directory)
+            (
+                Some(home_asid),
+                prepared.info.directory,
+                Some(prepared.info.agent_id),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
-        let resolved_cwd = resolve_directory(body.cwd.as_deref(), fallback_cwd.as_deref())?
-            .or_else(|| dirs::home_dir().map(|h| h.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "/tmp".to_owned());
+        let restore_switch_on_err = |state: AppState,
+                                     rollback: Option<(String, String, Option<bool>)>,
+                                     actor: String| async move {
+            if let Some((agent_id, asid, Some(false))) = rollback {
+                let _ = crate::orchestration::settings::set_session_switch(
+                    &state.db, &agent_id, &asid, false, &actor,
+                )
+                .await;
+            }
+        };
+        let resolved_cwd = match resolve_directory(body.cwd.as_deref(), fallback_cwd.as_deref()) {
+            Ok(dir) => dir
+                .or_else(|| dirs::home_dir().map(|h| h.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "/tmp".to_owned()),
+            Err(err) => {
+                restore_switch_on_err(
+                    state.clone(),
+                    rollback_switch,
+                    format!("device:{}", caller.device_id),
+                )
+                .await;
+                return Err(err);
+            }
+        };
         let mut start_json = json!({
             "client_ref": client_ref,
             "goal": clean_goal,
@@ -1723,12 +1835,43 @@ pub(crate) async fn start_bot(
         if let Some(mode) = body.mode.filter(|m| !m.trim().is_empty()) {
             start_json["mode"] = json!(mode);
         }
-        let ans =
-            crate::orchestration::routes::start_value(state.clone(), headers.clone(), start_json)
-                .await?;
+        let ans = match crate::orchestration::routes::start_value(
+            state.clone(),
+            headers.clone(),
+            start_json,
+        )
+        .await
+        {
+            Ok(ans) => ans,
+            Err(err) => {
+                restore_switch_on_err(
+                    state.clone(),
+                    rollback_switch,
+                    format!("device:{}", caller.device_id),
+                )
+                .await;
+                return Err(err);
+            }
+        };
         if ans.0.get("routed").and_then(Value::as_str) == Some("plain") {
+            restore_switch_on_err(
+                state.clone(),
+                rollback_switch,
+                format!("device:{}", caller.device_id),
+            )
+            .await;
             let busy_asid = target_asid.as_deref().unwrap_or("");
             return Err(bot_busy_err(busy_asid));
+        }
+        if rollback_switch.is_some() {
+            if let (Some(ref asid), Some(_)) = (&target_asid, &target_agent_id) {
+                let _ = state
+                    .orchestration_events
+                    .send(OrchestrationEvent::SessionSwitch {
+                        asid: asid.clone(),
+                        enabled: true,
+                    });
+            }
         }
         return Ok(ans);
     }
@@ -2126,6 +2269,7 @@ pub(crate) async fn drain_one(state: &AppState, bot_id: &str) -> bool {
                 queued.caller_device_id.clone(),
                 queued.caller_name.clone(),
                 queued.notice_target.clone(),
+                queued.explicit_orchestrate,
             )
             .await
             .map(|_| ())
@@ -2169,6 +2313,7 @@ pub(crate) async fn drain_one(state: &AppState, bot_id: &str) -> bool {
                 queued.caller_device_id.clone(),
                 queued.caller_name.clone(),
                 queued.notice_target.clone(),
+                queued.explicit_orchestrate,
             )
             .await
             .map(|_| ())

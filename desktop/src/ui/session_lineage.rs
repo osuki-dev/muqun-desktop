@@ -750,6 +750,50 @@ impl<'a> LineageIndex<'a> {
             .map(|(key, by_id)| {
                 let mut list: Vec<(String, AgentSessionInfo)> = by_id.into_values().collect();
                 self.sort_children(&mut list);
+                // Collapse historical completed Shepherd quality-gate rounds
+                // ("Review" / "Reviewer" and "Verification") so multi-round or
+                // multi-run reviews under one Lead show at most the single newest
+                // review/verification row (plus any currently open or active/failed one)
+                // instead of piling up duplicate "Review the run's work" rows.
+                let mut kept_idle_review = false;
+                let mut kept_idle_verify = false;
+                list.retain(|(comp, child)| {
+                    let cid = child.asid.0.as_str();
+                    let gate_kind = match self.mao_role_of(cid) {
+                        Some("Review" | "Reviewer") => 1u8,
+                        Some("Verification") => 2u8,
+                        _ => return true,
+                    };
+                    let is_open_in_ui =
+                        self.s.selected.as_deref() == Some(cid) || self.tile_comp.contains_key(cid);
+                    let is_active_or_attention = matches!(
+                        self.s.activity_on(comp, child),
+                        super::Activity::Working
+                            | super::Activity::NeedsYou
+                            | super::Activity::Failed
+                    );
+                    if is_open_in_ui || is_active_or_attention {
+                        if gate_kind == 1 {
+                            kept_idle_review = true;
+                        } else {
+                            kept_idle_verify = true;
+                        }
+                        return true;
+                    }
+                    if gate_kind == 1 {
+                        if kept_idle_review {
+                            return false;
+                        }
+                        kept_idle_review = true;
+                        true
+                    } else {
+                        if kept_idle_verify {
+                            return false;
+                        }
+                        kept_idle_verify = true;
+                        true
+                    }
+                });
                 (key, list)
             })
             .collect()

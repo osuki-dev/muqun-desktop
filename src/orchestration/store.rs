@@ -525,6 +525,29 @@ fn resolve_attempt_topology(db: &rusqlite::Connection) -> rusqlite::Result<Attem
                 .flatten()
                 .flatten()
                 .filter(|p| !p.is_empty() && !own_asids.contains(p.as_str()));
+            if external_parent.is_none() && has_sqlite_table(db, "orchestration_runs") {
+                external_parent = db
+                    .query_row(
+                        "SELECT COALESCE( \
+                           NULLIF(json_extract(r.state_json, '$.coder_asid'), ''), \
+                           NULLIF(json_extract(r.request, '$.asid'), ''), \
+                           NULLIF(json_extract(r.request, '$.session_id'), ''), \
+                           (SELECT json_extract(p.binding, '$.asid') FROM tasks p \
+                            WHERE p.id = COALESCE(json_extract(r.state_json, '$.lead_task_id'), r.task_id) \
+                              AND json_extract(p.binding, '$.kind') = 'agent_session') \
+                         ) \
+                         FROM tasks t \
+                         JOIN orchestration_runs r ON r.id = t.run_id \
+                         WHERE t.id = ?1",
+                        [&task_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .filter(|p| !p.is_empty() && !own_asids.contains(p.as_str()));
+            }
         }
 
         // Canonical session of `task_id`: latest live -> latest completed ->
@@ -584,6 +607,75 @@ fn resolve_attempt_topology(db: &rusqlite::Connection) -> rusqlite::Result<Attem
                 out.parents
                     .entry(row.asid.clone())
                     .or_insert_with(|| canonical_asid.clone());
+            }
+        }
+    }
+
+    // Collapse completed historical Shepherd quality-gate sessions (`action:<run>:review%`
+    // and `action:<run>:verify%`/`reverify%`/`recheck%`) so multi-round reviews on the
+    // same Lead conversation keep only the single newest review/verify session visible
+    // and hide older superseded rounds from root/child session listings.
+    if has_tasks && has_sqlite_table(db, "orchestration_runs") {
+        let mut gate_stmt = db.prepare(
+            "SELECT t.id, t.state, COALESCE(t.client_ref, ''), \
+                    COALESCE( \
+                      NULLIF(json_extract(r.state_json, '$.coder_asid'), ''), \
+                      NULLIF(json_extract(r.request, '$.asid'), ''), \
+                      NULLIF(json_extract(r.request, '$.session_id'), '') \
+                    ) AS lead_asid, \
+                    a.agent, a.asid \
+             FROM tasks t \
+             JOIN orchestration_runs r ON r.id = t.run_id \
+             JOIN task_attempts a ON a.task_id = t.id \
+             WHERE t.origin = 'device' \
+               AND ( \
+                 t.client_ref LIKE 'action:%:review%' \
+                 OR t.client_ref LIKE 'action:%:verify%' \
+                 OR t.client_ref LIKE 'action:%:reverify%' \
+                 OR t.client_ref LIKE 'action:%:recheck%' \
+               ) \
+               AND a.asid IS NOT NULL AND a.asid != '' \
+             ORDER BY t.updated_ms DESC, t.rowid DESC, a.n DESC \
+             LIMIT 2000",
+        )?;
+        let gate_rows = gate_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut newest_gate_session: std::collections::HashMap<(String, &'static str), String> =
+            std::collections::HashMap::new();
+        for item in gate_rows {
+            let (_tid, state, cref, lead_asid, agent, asid) = item?;
+            if lead_asid.is_empty() || asid == lead_asid {
+                continue;
+            }
+            let kind = if cref.contains(":review") {
+                "review"
+            } else {
+                "verify"
+            };
+            let key = (lead_asid.clone(), kind);
+            match newest_gate_session.get(&key) {
+                None => {
+                    newest_gate_session.insert(key, asid);
+                }
+                Some(canonical_gate_asid)
+                    if canonical_gate_asid != &asid
+                        && matches!(state.as_str(), "done" | "cancelled")
+                        && !parents_with_children.contains(&asid) =>
+                {
+                    out.superseded_dead.insert(
+                        (agent.to_ascii_lowercase(), asid),
+                        canonical_gate_asid.clone(),
+                    );
+                }
+                _ => {}
             }
         }
     }

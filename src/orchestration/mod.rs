@@ -46,6 +46,9 @@ pub(crate) const SETTINGS_CAPABILITY: &str = "agent_orchestration_settings_v1";
 /// A start without `coordinator` is routed by the gateway (`routed`), and
 /// `POST /api/orchestrations/{id}/requirement` hands a running run more work.
 pub(crate) const INTAKE_CAPABILITY: &str = "agent_orchestration_intake_v1";
+/// `Start.strict_preferred_coordinator` and `Start.machine` strictly pin a
+/// handover target without silently falling back to another pool candidate.
+pub(crate) const STRICT_HANDOVER_CAPABILITY: &str = "agent_orchestration_strict_handover_v1";
 /// `GET`/`PUT /api/orchestrations/sessions/{asid}` and the
 /// `orchestration.settings` frame that names a session.
 pub(crate) const SESSION_SWITCH_CAPABILITY: &str = "agent_orchestration_session_switch_v1";

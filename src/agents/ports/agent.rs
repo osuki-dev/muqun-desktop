@@ -109,6 +109,24 @@ impl fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
+impl AgentError {
+    /// Whether a failed prompt submission occurred after writing to the native
+    /// transport so delivery may already have happened (and must never be
+    /// automatically retried by background notice loops).
+    pub fn is_ambiguous_submission(&self) -> bool {
+        match self {
+            Self::Network(msg) | Self::Protocol(msg) | Self::RequestFailed(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("do not retry automatically")
+                    || lower.contains("may have occurred")
+                    || lower.contains("may have been delivered")
+                    || lower.contains("unknown outcome")
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FileDiffItem {
     pub path: String,
