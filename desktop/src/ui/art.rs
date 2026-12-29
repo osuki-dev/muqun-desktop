@@ -255,22 +255,40 @@ fn tinted(g: &apply::Glyph, color: Color) -> Arc<[u8]> {
 }
 
 /// Active theme replacement glyph `name` at `size` points when images are
-/// mounted, falling back from `"chrome.conversation"` to `"home.arrow"`
-/// rotated upward (`-FRAC_PI_2`) to match the Mobile App icon contract.
+/// mounted, honoring cross-role fallbacks from the shared theme slot contract:
+/// - `"home.bot-manage"` -> `"chrome.settings"`
+/// - `"chrome.conversation"` -> `"home.arrow"` rotated upward (`-FRAC_PI_2`)
+/// - `"home.disclosure"` -> `"home.disclosure"` / `"home.arrow"` rotated downward (`FRAC_PI_2`)
 pub fn themed_glyph(s: &super::UiState, name: &str, size: f32, color: Color) -> Option<El> {
     let images = s.images.as_ref()?;
-    glyph(images, name, size, color).or_else(|| {
-        (name == "chrome.conversation")
-            .then(|| {
-                glyph_toward(
-                    images,
-                    "home.arrow",
-                    size,
-                    color,
-                    Some(-std::f32::consts::FRAC_PI_2),
-                )
-            })
-            .flatten()
+    if name == "home.disclosure" {
+        return glyph_toward(
+            images,
+            "home.disclosure",
+            size,
+            color,
+            Some(std::f32::consts::FRAC_PI_2),
+        )
+        .or_else(|| {
+            glyph_toward(
+                images,
+                "home.arrow",
+                size,
+                color,
+                Some(std::f32::consts::FRAC_PI_2),
+            )
+        });
+    }
+    glyph(images, name, size, color).or_else(|| match name {
+        "home.bot-manage" => glyph(images, "chrome.settings", size, color),
+        "chrome.conversation" => glyph_toward(
+            images,
+            "home.arrow",
+            size,
+            color,
+            Some(-std::f32::consts::FRAC_PI_2),
+        ),
+        _ => None,
     })
 }
 
@@ -350,6 +368,31 @@ pub fn directional_arrow(
                 .rotate(toward)
         })
         .key("direction-arrow")
+        .rotate_motion(s.look().focus_fade())
+}
+
+/// Theme disclosure chevron (`home.disclosure`), falling back to oriented
+/// `home.arrow` when absent or without a valid `iconDirections` entry, then
+/// native `CHEVRON_RIGHT`.
+pub fn directional_disclosure(
+    s: &super::UiState,
+    _k: &rune_kit::Kit,
+    size: f32,
+    toward: f32,
+    color: rune::Color,
+) -> El {
+    s.images
+        .as_ref()
+        .and_then(|images| {
+            glyph_toward(images, "home.disclosure", size, color, Some(toward))
+                .or_else(|| glyph_toward(images, "home.arrow", size, color, Some(toward)))
+        })
+        .unwrap_or_else(|| {
+            rune::icon(&crate::theme::look::CHEVRON_RIGHT, size.max(11.5))
+                .color(color)
+                .rotate(toward)
+        })
+        .key("direction-disclosure")
         .rotate_motion(s.look().focus_fade())
 }
 
@@ -625,6 +668,73 @@ mod tests {
             assert!(!keys.iter().any(|k| k == "hero-art"), "got {keys:?}");
             assert!(!keys.iter().any(|k| k == "hero-glow"), "got {keys:?}");
             assert!(!keys.iter().any(|k| k == "hero-metal"), "got {keys:?}");
+        });
+    }
+
+    #[test]
+    fn home_theme_semantic_icon_roles_and_fallbacks_work() {
+        for role in [
+            "chrome.search",
+            "chrome.close",
+            "chrome.conversation",
+            "home.bots",
+            "home.bot-manage",
+            "home.sessions",
+            "home.terminal",
+            "home.computer",
+            "home.project",
+            "home.disclosure",
+            "home.attention",
+        ] {
+            assert!(
+                apply::DRAWN_ICONS.contains(&role),
+                "DRAWN_ICONS missing {role}"
+            );
+        }
+
+        with_test_theme(|| {
+            let pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
+            let (tx, _rx) = crate::model::commands::channel();
+            let mut s = crate::ui::UiState::new(tx);
+            s.images = Some(ImageCache::new(Arc::new(|| {})));
+
+            // 1. `home.bot-manage` falls back to theme `chrome.settings` when dedicated glyph absent;
+            //    `home.disclosure` falls back to oriented `home.arrow` (and unknown direction on
+            //    `home.disclosure` safely falls back rather than drawing unoriented).
+            let mut glyphs = BTreeMap::new();
+            glyphs.insert("chrome.settings".into(), sample_glyph(None));
+            glyphs.insert("home.arrow".into(), sample_glyph(Some(0.0)));
+            glyphs.insert("home.disclosure".into(), sample_glyph(None)); // unknown direction -> fallback!
+            apply::activate(apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs,
+                requested: Instant::now(),
+            })
+            .unwrap();
+
+            assert!(themed_glyph(&s, "home.bot-manage", 16.0, Color::WHITE).is_some());
+            assert!(themed_glyph(&s, "home.disclosure", 16.0, Color::WHITE).is_some());
+
+            // 2. Explicit directed `home.disclosure` (`down` = FRAC_PI_2) renders directly.
+            let mut glyphs2 = BTreeMap::new();
+            glyphs2.insert(
+                "home.disclosure".into(),
+                sample_glyph(Some(std::f32::consts::FRAC_PI_2)),
+            );
+            apply::activate(apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs: glyphs2,
+                requested: Instant::now(),
+            })
+            .unwrap();
+            assert!(themed_glyph(&s, "home.disclosure", 16.0, Color::WHITE).is_some());
+            assert!(themed_glyph(&s, "home.bot-manage", 16.0, Color::WHITE).is_none());
         });
     }
 }

@@ -40,7 +40,17 @@ pub const DRAWN_ICONS: &[&str] = &[
     "chrome.settings",
     "chrome.parameters",
     "chrome.conversation",
+    "chrome.search",
+    "chrome.close",
     "home.arrow",
+    "home.bots",
+    "home.bot-manage",
+    "home.sessions",
+    "home.terminal",
+    "home.computer",
+    "home.project",
+    "home.disclosure",
+    "home.attention",
 ];
 
 /// A replacement glyph, decoded: straight RGBA, `template` when its alpha is

@@ -231,6 +231,8 @@ fn recent_sessions_from<'a>(
 fn nav(s: &UiState, k: &Kit, label: &str, icon: &'static rune::Icon, mode: Mode) -> El {
     // The theme's own glyph for the row, when its pack draws one.
     let themed = match mode {
+        Mode::Inbox => Some("home.attention"),
+        Mode::Tasks => Some("home.sessions"),
         Mode::Settings => Some("chrome.settings"),
         _ => None,
     }
@@ -492,9 +494,12 @@ fn tree<'a>(
                 let project = by_id.get(id.as_str());
                 let label = project
                     .map_or_else(|| id.clone(), |p| project_label(s.cfg.general.language, p));
-                let mut row = SidebarRow::new(label)
-                    .icon(if open { &FOLDER_OPEN } else { &FOLDER })
-                    .select_only();
+                let proj_glyph = super::art::themed_glyph(s, "home.project", 16.0, k.c.icon_muted);
+                let mut row = match proj_glyph {
+                    Some(g) => SidebarRow::new(label).avatar(g),
+                    None => SidebarRow::new(label).icon(if open { &FOLDER_OPEN } else { &FOLDER }),
+                }
+                .select_only();
                 if let Some(p) = project {
                     if let Some(branch) = &p.branch {
                         row = row.detail(super::timeline::clip(branch, 18));
@@ -1819,7 +1824,11 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .cursor(rune::Cursor::Pointer)
         .role("button")
         .label(super::copy::tr_ref(language, "Switch computer"))
-        .child(rune::icon(glyph, 15.0).color(icon_ink))
+        .child(if scope == "all" {
+            rune::icon(glyph, 15.0).color(icon_ink)
+        } else {
+            super::art::icon_or_glyph(s, "home.computer", glyph, 15.0, icon_ink)
+        })
         .child(
             s.look().legible_text(
                 k,
@@ -1831,7 +1840,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .min_w(0.0),
             ),
         )
-        .child(super::art::directional_arrow(
+        .child(super::art::directional_disclosure(
             s,
             k,
             12.0,
@@ -1916,7 +1925,13 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 status_color,
             )
         } else {
-            rune::icon(&super::parts::glyphs::COMPUTER, 16.0).color(status_color)
+            super::art::icon_or_glyph(
+                s,
+                "home.computer",
+                &super::parts::glyphs::COMPUTER,
+                16.0,
+                status_color,
+            )
         };
 
         menu = menu.item(
@@ -2099,18 +2114,19 @@ fn bots_sidebar_view(s: &UiState, k: &Kit) -> Option<El> {
         }
     }
 
+    let lead_ink = if waiting_count > 0 {
+        k.c.warning.icon
+    } else if working_count > 0 {
+        k.c.text_accent
+    } else {
+        k.c.icon_muted
+    };
     let lead = if working_count > 0 && look.motion {
         crate::ui::art::ActivityMark::Compact.build(k)
     } else {
-        rune::icon(&super::icons::AGENT, 14.0).color(if waiting_count > 0 {
-            k.c.warning.icon
-        } else if working_count > 0 {
-            k.c.text_accent
-        } else {
-            k.c.icon_muted
-        })
+        super::art::icon_or_glyph(s, "home.bots", &super::icons::AGENT, 14.0, lead_ink)
     };
-    let chevron = super::art::directional_arrow(
+    let chevron = super::art::directional_disclosure(
         s,
         k,
         12.0,
@@ -2218,8 +2234,8 @@ fn bots_sidebar_view(s: &UiState, k: &Kit) -> Option<El> {
                         .radius(3.5)
                         .fill(lit)
                         .border(1.5, k.c.bg_deep)
-                        .absolute(10.0, 10.0);
-                    el().size(16.0, 16.0)
+                        .absolute(13.0, 13.0);
+                    el().size(20.0, 20.0)
                         .center()
                         .child(mark)
                         .child(look.pulse(dot).a11y_hidden())
@@ -2229,13 +2245,13 @@ fn bots_sidebar_view(s: &UiState, k: &Kit) -> Option<El> {
                         .radius(3.0)
                         .fill(k.c.success.icon.alpha(0.75))
                         .border(1.2, k.c.bg_deep)
-                        .absolute(10.0, 10.0);
-                    el().size(16.0, 16.0)
+                        .absolute(13.5, 13.5);
+                    el().size(20.0, 20.0)
                         .center()
                         .child(mark)
                         .child(dot.a11y_hidden())
                 } else {
-                    el().size(16.0, 16.0).center().child(mark)
+                    el().size(20.0, 20.0).center().child(mark)
                 };
                 let selected = s.mode == Mode::Session
                     && bot.active_asid.as_deref().is_some_and(|asid| {
@@ -2307,7 +2323,13 @@ fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &m
                 .role("button")
                 .label(super::copy::tr_ref(language, "New session"))
                 .help(super::copy::tr_ref(language, "New session"))
-                .child(rune::icon(&super::icons::PLUS, 15.0).color(k.c.icon_muted)),
+                .child(super::art::icon_or_glyph(
+                    s,
+                    "chrome.create",
+                    &super::icons::PLUS,
+                    15.0,
+                    k.c.icon_muted,
+                )),
         )
         .on_press(|s: &mut UiState| {
             s.menu = None;
@@ -2368,7 +2390,13 @@ fn search(s: &UiState, k: &Kit) -> El {
                     .role("button")
                     .label(super::copy::tr_ref(language, "Search sessions"))
                     .help(super::copy::tr_ref(language, "Search sessions"))
-                    .child(rune::icon(&SEARCH, 15.0).color(k.c.icon_muted)),
+                    .child(super::art::icon_or_glyph(
+                        s,
+                        "chrome.search",
+                        &SEARCH,
+                        15.0,
+                        k.c.icon_muted,
+                    )),
             )
             .on_press(|s: &mut UiState| {
                 s.menu = None;
