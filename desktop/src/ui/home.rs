@@ -188,8 +188,59 @@ pub fn submit_start(s: &mut UiState) {
         Vec::new()
     };
     let is_prompt = matches!(&deliver, crate::model::compose::Deliver::Prompt(_));
+    if let Some(ref bot) = selected_start_bot {
+        let curr_comp = s.current_computer().to_owned();
+        if !is_prompt || prompt.trim().is_empty() {
+            s.toast_error(tr_ref(s.cfg.general.language, "Could not open Bot"), None);
+            return;
+        }
+        if worktree {
+            s.toast_error(
+                tr_ref(s.cfg.general.language, "Could not open Bot"),
+                Some(tr(
+                    s.cfg.general.language,
+                    "Turn off New worktree before starting with a Named Bot",
+                )),
+            );
+            return;
+        }
+        if !super::orchestration::gateway_has_bot_modes(s, &curr_comp)
+            || (mao_active && !super::orchestration::gateway_dispatch_available(s))
+        {
+            s.toast_error(
+                tr_ref(
+                    s.cfg.general.language,
+                    "Update this Gateway to use Named Bot modes",
+                ),
+                None,
+            );
+            return;
+        }
+        let remote_bot = bot
+            .spec
+            .machine
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .is_some_and(|m| {
+                !m.eq_ignore_ascii_case("self")
+                    && !m.eq_ignore_ascii_case("local")
+                    && !m.eq_ignore_ascii_case(&s.computer_short_name(&curr_comp))
+            });
+        if !mao_active && remote_bot {
+            s.toast_error(
+                tr_ref(s.cfg.general.language, "Could not open Bot"),
+                Some(tr(
+                    s.cfg.general.language,
+                    "Enable Shepherd orchestration to start a remote Named Bot",
+                )),
+            );
+            return;
+        }
+    }
     if mao_active
         && is_prompt
+        && selected_start_bot.is_none()
         && (!explicit_lead
             || super::orchestration::is_start_candidate_exhausted(s, &agent, model.as_ref()))
     {
@@ -311,6 +362,12 @@ pub fn submit_start(s: &mut UiState) {
         .earlier_exhausted = true;
 
     if !gateway_mao && !gateway_bot_solo {
+        if selected_bot_id.is_some() {
+            s.echo_submitted(token, false);
+            s.cleanup_pending_start();
+            s.toast_error(tr_ref(s.cfg.general.language, "Could not open Bot"), None);
+            return;
+        }
         let computer_ids = composer::prompt_wire_computer_ids(s, Slot::Start, computer_ids);
         s.send(Command::Compose(ComposeCommand::Submit {
             token,

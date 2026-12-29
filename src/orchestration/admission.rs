@@ -1088,6 +1088,7 @@ pub(crate) async fn run_overview_json(
         }
         if let Some(act) = crate::tasks::service::session_activity_json(
             state,
+            Some(&TaskId(view.task_id.clone())),
             &view.binding,
             view.state,
             None,

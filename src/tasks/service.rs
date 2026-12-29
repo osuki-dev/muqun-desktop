@@ -3388,6 +3388,7 @@ impl TaskService {
             }
             let live_activity = session_activity_json(
                 state,
+                Some(&task.id),
                 &task.binding,
                 task.state,
                 task.cwd.as_deref(),
@@ -7261,6 +7262,7 @@ async fn session_manager(
 /// tool calls or messages for 10+ minutes.
 pub(crate) async fn session_activity_json(
     state: &AppState,
+    task_id: Option<&TaskId>,
     binding: &TaskBinding,
     task_state: TaskState,
     cwd: Option<&str>,
@@ -7295,7 +7297,7 @@ pub(crate) async fn session_activity_json(
         }
         None => (None, None),
     };
-    let bg = active_cwd_background_processes(cwd, fallback_ms);
+    let bg = task_owned_background_processes(state, task_id, binding, cwd, fallback_ms).await;
     if !OPEN_STATES.contains(&task_state) && last_tool_call_ms.is_none() && bg.is_empty() {
         return None;
     }
@@ -7353,7 +7355,13 @@ pub(crate) async fn workspace_progress_json(
             .filter(|out| out.status.success())
         }
     };
-    let (log_out, status_out) = tokio::join!(
+    let (count_out, log_out, status_out) = tokio::join!(
+        run_git(vec![
+            "rev-list".into(),
+            "--count".into(),
+            since_arg.clone(),
+            "HEAD".into(),
+        ]),
         run_git(vec![
             "log".into(),
             since_arg,
@@ -7375,6 +7383,15 @@ pub(crate) async fn workspace_progress_json(
                 .collect()
         })
         .unwrap_or_default();
+    let total_commits = count_out
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or(commits.len())
+        .max(commits.len());
     let dirty_lines: Vec<String> = String::from_utf8_lossy(&status_out.stdout)
         .lines()
         .filter(|line| line.len() >= 4)
@@ -7382,70 +7399,214 @@ pub(crate) async fn workspace_progress_json(
         .filter(|p| !p.is_empty())
         .collect();
     let dirty_count = dirty_lines.len();
-    if !always_include_zero && commits.is_empty() && dirty_count == 0 {
+    if !always_include_zero && total_commits == 0 && dirty_count == 0 {
         return None;
     }
     let sample: Vec<String> = dirty_lines.into_iter().take(20).collect();
     Some(json!({
-        "commits_count": commits.len(),
+        "commits_count": total_commits,
+        "commits_truncated": total_commits > commits.len(),
         "commits_since_start": commits,
         "uncommitted_files_count": dirty_count,
+        "uncommitted_files_truncated": dirty_count > sample.len(),
         "uncommitted_files": sample,
     }))
 }
 
-/// Read-only scan of live same-UID background processes started at or after
-/// `since_ms` whose working directory lies inside `cwd` (never reads
-/// `/proc/<pid>/environ`). Helps diagnose `idle_unconfirmed` tasks whose turn
-/// ended while detached `&` child test/build commands were still running.
-pub(crate) fn active_cwd_background_processes(cwd: Option<&str>, since_ms: u64) -> Vec<Value> {
+fn command_executable_basename(goal: &str) -> String {
+    let tokens: Vec<&str> = goal.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ';'));
+        if tok.is_empty() || (tok.contains('=') && !tok.starts_with('-')) {
+            i += 1;
+            continue;
+        }
+        match tok {
+            "env" | "nohup" | "time" => {
+                i += 1;
+                while i < tokens.len() && (tokens[i].starts_with('-') || tokens[i].contains('=')) {
+                    i += 1;
+                }
+            }
+            "nice" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    let needs_val = tokens[i] == "-n" || tokens[i] == "--adjustment";
+                    i += 1 + usize::from(needs_val);
+                }
+            }
+            "timeout" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    let needs_val = matches!(tokens[i], "-k" | "--kill-after" | "-s" | "--signal");
+                    i += 1 + usize::from(needs_val);
+                }
+                // Skip the duration positional token of `timeout` (e.g. `60`, `30s`, `5m`).
+                if i < tokens.len() {
+                    i += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    let first = tokens
+        .get(i)
+        .copied()
+        .or_else(|| tokens.first().copied())
+        .unwrap_or("command")
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ';'));
+    let base = std::path::Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first);
+    let clean: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | '.'))
+        .take(32)
+        .collect();
+    if clean.is_empty() {
+        "command".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Provably task-owned background activity diagnostic:
+/// 1. Direct active `exec.run` child command tasks (`parent == task_id`).
+/// 2. On Linux, live same-UID OS processes inside an unshared `cwd` whose
+///    process ancestry or systemd cgroup belongs to this task's agent runtime.
+///
+/// Never reads `/proc/<pid>/cmdline` or `/proc/<pid>/environ`: exposes only
+/// executable basename (`comm`), `pid` (or `task_id`), and `elapsed_ms`.
+pub(crate) async fn task_owned_background_processes(
+    state: &AppState,
+    task_id: Option<&TaskId>,
+    binding: &TaskBinding,
+    cwd: Option<&str>,
+    since_ms: u64,
+) -> Vec<Value> {
+    let now = now_ms();
+    let mut out = Vec::new();
+    let open = state
+        .tasks
+        .open_tasks(TaskFilter::default())
+        .await
+        .unwrap_or_default();
+
+    if let Some(tid) = task_id {
+        for cmd in &open {
+            if out.len() >= 6 {
+                return out;
+            }
+            if cmd.kind == TaskKind::Command && cmd.parent.as_ref() == Some(tid) {
+                let exe = command_executable_basename(&cmd.goal);
+                out.push(json!({
+                    "task_id": cmd.id.0,
+                    "command": exe,
+                    "elapsed_ms": now.saturating_sub(cmd.created_ms),
+                }));
+            }
+        }
+    }
+
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (cwd, since_ms);
-        Vec::new()
+        let _ = (binding, cwd, since_ms);
+        out
     }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
+        let TaskBinding::AgentSession { agent_id, asid } = binding else {
+            return out;
+        };
         let Some(raw_cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Vec::new();
+            return out;
         };
         let Ok(canon_cwd) = std::fs::canonicalize(raw_cwd) else {
-            return Vec::new();
+            return out;
         };
+
+        // Exclude shared worktrees: if another open task or another active/recent
+        // session operates in an overlapping directory, OS processes by `cwd`
+        // cannot be uniquely attributed to this session.
+        for other in &open {
+            if Some(&other.id) == task_id || (task_id.is_some() && other.parent.as_ref() == task_id)
+            {
+                continue;
+            }
+            if let TaskBinding::AgentSession {
+                asid: ref other_asid,
+                ..
+            } = other.binding
+            {
+                if other_asid == asid {
+                    continue;
+                }
+            }
+            if let Some(other_dir) = other
+                .cwd
+                .as_deref()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+            {
+                if paths_overlap(&canon_cwd, &other_dir) {
+                    return out;
+                }
+            }
+        }
+        for mgr in state.agent_runtime.all_managers().await {
+            for snap in mgr.mirror().pending_snapshots().await {
+                if snap.info.asid.0 == *asid {
+                    continue;
+                }
+                if !is_running(snap.info.status) && snap.info.updated_ms < since_ms {
+                    continue;
+                }
+                if let Some(other_dir) = snap
+                    .info
+                    .directory
+                    .as_deref()
+                    .and_then(|p| std::fs::canonicalize(p).ok())
+                {
+                    if paths_overlap(&canon_cwd, &other_dir) {
+                        return out;
+                    }
+                }
+            }
+        }
+
         let Ok(self_meta) = std::fs::metadata("/proc/self") else {
-            return Vec::new();
+            return out;
         };
         let my_uid = self_meta.uid();
         let my_pid = std::process::id();
-        // Convert process start ticks via `/proc/uptime` + `CLK_TCK` (100 Hz on Linux).
-        let now = now_ms();
+        let self_cgroup = std::fs::read_to_string("/proc/self/cgroup")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let agent_scope_needle = format!("muqun-agent-{}-", agent_id.to_ascii_lowercase());
         let uptime_ms = std::fs::read_to_string("/proc/uptime")
             .ok()
             .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
             .map(|secs| (secs * 1000.0) as u64);
         let Some(uptime_ms) = uptime_ms else {
-            return Vec::new();
+            return out;
         };
         let boot_ms = now.saturating_sub(uptime_ms);
         let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
         let Ok(entries) = std::fs::read_dir("/proc") else {
-            return Vec::new();
+            return out;
         };
-        const AGENT_BINS: &[&str] = &[
-            "muqun-gateway",
-            "muqun-desktop",
-            "herdr-core",
-            "opencode",
-            "claude",
-            "codex",
-            "pi",
-        ];
-        let mut out = Vec::new();
+
+        // First pass: collect same-UID `ppid` ancestry and candidate processes in `canon_cwd`.
+        let mut ppid_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut candidates: Vec<(u32, u64, String)> = Vec::new();
         for entry in entries.flatten() {
-            if out.len() >= 6 {
-                break;
-            }
             let name = entry.file_name();
             let Some(pid_str) = name.to_str() else {
                 continue;
@@ -7453,20 +7614,11 @@ pub(crate) fn active_cwd_background_processes(cwd: Option<&str>, since_ms: u64) 
             let Ok(pid) = pid_str.parse::<u32>() else {
                 continue;
             };
-            if pid == my_pid {
-                continue;
-            }
             let proc_dir = entry.path();
             let Ok(meta) = std::fs::metadata(&proc_dir) else {
                 continue;
             };
             if meta.uid() != my_uid {
-                continue;
-            }
-            let Ok(proc_cwd) = std::fs::read_link(proc_dir.join("cwd")) else {
-                continue;
-            };
-            if !proc_cwd.starts_with(&canon_cwd) {
                 continue;
             }
             let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) else {
@@ -7476,45 +7628,82 @@ pub(crate) fn active_cwd_background_processes(cwd: Option<&str>, since_ms: u64) 
                 continue;
             };
             let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
-            // field 0 is state ('Z' = zombie), field 19 is starttime in clock ticks.
             if fields.first().is_none_or(|st| *st == "Z" || *st == "X") {
+                continue;
+            }
+            if let Some(ppid) = fields.get(1).and_then(|v| v.parse::<u32>().ok()) {
+                ppid_map.insert(pid, ppid);
+            }
+            if pid == my_pid {
+                continue;
+            }
+            let Ok(proc_cwd) = std::fs::read_link(proc_dir.join("cwd")) else {
+                continue;
+            };
+            if !proc_cwd.starts_with(&canon_cwd) {
                 continue;
             }
             let Some(start_ticks) = fields.get(19).and_then(|v| v.parse::<u64>().ok()) else {
                 continue;
             };
             let proc_start_ms = boot_ms.saturating_add(start_ticks.saturating_mul(1000) / clk_tck);
-            // Allow 2s clock jitter below `since_ms`.
             if proc_start_ms.saturating_add(2000) < since_ms {
                 continue;
             }
-            let Ok(cmdline_raw) = std::fs::read(proc_dir.join("cmdline")) else {
-                continue;
-            };
-            if cmdline_raw.is_empty() {
+            let cgroup = std::fs::read_to_string(proc_dir.join("cgroup"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            candidates.push((pid, proc_start_ms, cgroup));
+        }
+
+        const AGENT_BINS: &[&str] = &[
+            "muqun-gateway",
+            "muqun-desktop",
+            "herdr-core",
+            "opencode",
+            "claude",
+            "codex",
+            "pi",
+        ];
+        let is_gateway_descendant = |mut cur: u32| -> bool {
+            for _ in 0..32 {
+                let Some(&parent) = ppid_map.get(&cur) else {
+                    return false;
+                };
+                if parent == my_pid {
+                    return true;
+                }
+                if parent <= 1 || parent == cur {
+                    return false;
+                }
+                cur = parent;
+            }
+            false
+        };
+
+        for (pid, proc_start_ms, cgroup) in candidates {
+            if out.len() >= 6 {
+                break;
+            }
+            let in_terminal_holder = cgroup.contains("hc-serve-") || cgroup.contains("hc-hold-");
+            let same_gateway_cgroup =
+                !self_cgroup.is_empty() && cgroup == self_cgroup && !in_terminal_holder;
+            let in_agent_daemon_scope = cgroup.contains(&agent_scope_needle);
+            if !is_gateway_descendant(pid) && !same_gateway_cgroup && !in_agent_daemon_scope {
                 continue;
             }
-            let argv: Vec<String> = cmdline_raw
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect();
-            let Some(argv0) = argv.first() else {
+            let Ok(comm_raw) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
                 continue;
             };
-            let bin_name = std::path::Path::new(argv0)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(argv0.as_str());
-            if AGENT_BINS.iter().any(|b| bin_name.eq_ignore_ascii_case(b)) {
+            let comm = comm_raw.trim();
+            if comm.is_empty() || AGENT_BINS.iter().any(|b| comm.eq_ignore_ascii_case(b)) {
                 continue;
             }
-            let joined = argv.join(" ");
-            let (redacted, _) = crate::mcp::reducer::redact_secrets(&joined);
-            let clipped: String = redacted.chars().take(140).collect();
             out.push(json!({
                 "pid": pid,
-                "command": clipped,
+                "command": comm,
+                "elapsed_ms": now.saturating_sub(proc_start_ms),
             }));
         }
         out
@@ -9933,5 +10122,53 @@ mod tests {
             fallback_permission_summary("exec", Some("bash"), "run it?"),
             "run it?"
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_progress_counts_all_commits_past_sample_cap_and_strips_command_arguments() {
+        assert_eq!(
+            command_executable_basename(
+                "SECRET_TOKEN=topsecret /usr/local/bin/pytest --password mypass tests/auth.py"
+            ),
+            "pytest"
+        );
+        assert_eq!(
+            command_executable_basename("timeout 60 cargo test -- --nocapture"),
+            "cargo"
+        );
+
+        let dir = crate::test_state_dir().join(format!("ws-prog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "qa@example.invalid"]);
+        run(&["config", "user.name", "QA"]);
+        for idx in 0..12 {
+            std::fs::write(dir.join("log.txt"), format!("step {idx}\n")).unwrap();
+            run(&["add", "log.txt"]);
+            run(&["commit", "-q", "-m", &format!("commit {idx}")]);
+        }
+        std::fs::write(dir.join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let progress = workspace_progress_json(dir.to_str(), 1_000, false)
+            .await
+            .expect("expected workspace progress");
+        assert_eq!(progress["commits_count"], serde_json::json!(12));
+        assert_eq!(progress["commits_truncated"], serde_json::json!(true));
+        assert_eq!(
+            progress["commits_since_start"].as_array().unwrap().len(),
+            10
+        );
+        assert_eq!(progress["uncommitted_files_count"], serde_json::json!(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

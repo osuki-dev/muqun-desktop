@@ -1820,5 +1820,10 @@
   "Jelly": "Jelly",
   "Raven": "Raven",
   "Ghost": "Ghost",
-  "Satellite Rabbit": "Satellite Rabbit"
+  "Satellite Rabbit": "Satellite Rabbit",
+  "Turn off New worktree before starting with a Named Bot": "Tắt Cây làm việc mới trước khi bắt đầu với Bot định danh",
+  "Update this Gateway to use Named Bot modes": "Cập nhật Gateway này để dùng các chế độ Bot định danh",
+  "Enable Shepherd orchestration to start a remote Named Bot": "Bật điều phối Shepherd để khởi chạy Bot từ xa",
+  "Could not load full session history": "Không thể tải toàn bộ lịch sử phiên",
+  "Open the session and load earlier messages before handing over": "Mở phiên và tải các tin nhắn cũ hơn trước khi bàn giao"
 }

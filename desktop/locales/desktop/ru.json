@@ -1820,5 +1820,10 @@
   "Jelly": "Медуза",
   "Raven": "Меха-ворон",
   "Ghost": "Призрак",
-  "Satellite Rabbit": "Спутниковый кролик"
+  "Satellite Rabbit": "Спутниковый кролик",
+  "Turn off New worktree before starting with a Named Bot": "Отключите «Новое рабочее дерево» перед запуском с именованным ботом",
+  "Update this Gateway to use Named Bot modes": "Обновите этот Gateway для использования режимов именованных ботов",
+  "Enable Shepherd orchestration to start a remote Named Bot": "Включите оркестрацию Shepherd для запуска удалённого бота",
+  "Could not load full session history": "Не удалось загрузить полную историю сессии",
+  "Open the session and load earlier messages before handing over": "Откройте сессию и загрузите более ранние сообщения перед передачей"
 }

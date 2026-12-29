@@ -1541,7 +1541,12 @@ impl Core {
             }
             Command::ReadDetail(asid) => {
                 let mut read = match self.hub.peek(&asid).await {
-                    Ok(Some(snapshot)) => Ok(snapshot),
+                    Ok(Some(snapshot))
+                        if !snapshot.timeline.is_empty()
+                            || snapshot.earlier_exhausted.is_some() =>
+                    {
+                        Ok(snapshot)
+                    }
                     _ => self.hub.snapshot(&asid).await,
                 };
                 if let Ok(ref mut snapshot) = read {

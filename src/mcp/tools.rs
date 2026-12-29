@@ -4660,6 +4660,7 @@ impl MuqunMcp {
                 }
                 if let Some(act) = crate::tasks::service::session_activity_json(
                     state,
+                    Some(&observed.id),
                     &observed.binding,
                     observed.state,
                     observed.cwd.as_deref(),

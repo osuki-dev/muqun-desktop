@@ -1816,5 +1816,10 @@
   "Jelly": "Jelly",
   "Raven": "Raven",
   "Ghost": "Ghost",
-  "Satellite Rabbit": "Satellite Rabbit"
+  "Satellite Rabbit": "Satellite Rabbit",
+  "Turn off New worktree before starting with a Named Bot": "Turn off New worktree before starting with a Named Bot",
+  "Update this Gateway to use Named Bot modes": "Update this Gateway to use Named Bot modes",
+  "Enable Shepherd orchestration to start a remote Named Bot": "Enable Shepherd orchestration to start a remote Named Bot",
+  "Could not load full session history": "Could not load full session history",
+  "Open the session and load earlier messages before handing over": "Open the session and load earlier messages before handing over"
 }

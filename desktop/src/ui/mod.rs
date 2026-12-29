@@ -6719,12 +6719,17 @@ impl UiState {
                     items,
                     exhausted,
                 } => {
+                    let count = items.len();
+                    let cur_comp = self.current_computer().to_string();
                     if self.timelines.contains_key(&asid) {
                         self.remember_timeline_lineage(&asid, &items);
                     }
                     if let Some(tl) = self.timelines.get_mut(&asid) {
                         tl.prepend(items, exhausted);
                     }
+                    orchestration::on_pending_handover_earlier(
+                        self, &cur_comp, &asid, count, exhausted,
+                    );
                 }
                 Update::TimelineGroupLoaded {
                     asid,
@@ -8326,12 +8331,18 @@ impl UiState {
                 items,
                 exhausted,
             } => {
-                if self.session_open_on_computer(&computer, &asid) {
+                let count = items.len();
+                if self.session_open_on_computer(&computer, &asid)
+                    || orchestration::is_pending_handover_session(self, &computer, &asid)
+                {
                     self.remember_timeline_lineage(&asid, &items);
                     if let Some(tl) = self.timelines.get_mut(&asid) {
                         tl.prepend(items, exhausted);
                     }
                 }
+                orchestration::on_pending_handover_earlier(
+                    self, &computer, &asid, count, exhausted,
+                );
             }
             Update::TimelineGroupLoaded {
                 asid,

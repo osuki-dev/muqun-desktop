@@ -665,6 +665,7 @@ enum Route {
         pending: String,
         target: Target,
         machine: Option<String>,
+        bot_id: Option<String>,
         strict_lead: bool,
     },
 }
@@ -735,9 +736,10 @@ enum Failed {
 struct HomeFailed {
     computer: String,
     request: crate::hub::OrchestrationRequest,
-    /// What it was started from: folder, agent, model, mode and target machine.
+    /// What it was started from: folder, agent, model, mode, target machine, and Bot identity.
     target: Target,
     machine: Option<String>,
+    bot_id: Option<String>,
     message: ShepherdMessage,
     /// The request's ticket while a late answer may still come.
     ticket: Option<u64>,
@@ -748,6 +750,7 @@ impl HomeFailed {
         let Route::Start {
             target,
             machine,
+            bot_id,
             strict_lead,
             ..
         } = &out.route
@@ -762,18 +765,24 @@ impl HomeFailed {
             request: out.request.clone(),
             target: target.clone(),
             machine: norm_start_machine(machine.as_deref()),
+            bot_id: bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(str::to_owned),
             message: out.message.clone(),
             ticket,
         })
     }
 
-    /// Whether starting `message` from `target` on `computer` (and `machine`)
-    /// is this start again.
+    /// Whether starting `message` from `target` on `computer` (with `machine`
+    /// and `bot_id`) is this start again.
     fn is_again(
         &self,
         computer: &str,
         target: &Target,
         machine: Option<&str>,
+        bot_id: Option<&str>,
         message: &ShepherdMessage,
     ) -> bool {
         let (
@@ -795,8 +804,13 @@ impl HomeFailed {
         else {
             return false;
         };
+        let norm_bot = bot_id
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_owned);
         self.computer == computer
             && self.machine == norm_start_machine(machine)
+            && self.bot_id == norm_bot
             && self.message.text == message.text
             && self.message.attachments == message.attachments
             && self.message.computer_ids == message.computer_ids
@@ -931,7 +945,7 @@ pub(crate) fn gateway_lacks_bot_avatars(s: &UiState, computer: &str) -> bool {
 
 /// Whether `computer`'s gateway advertises flexible Named Bot modes
 /// (`agent_orchestration_bot_modes_v1`).
-pub(crate) fn gateway_has_bot_modes(s: &UiState, computer: &str) -> bool {
+pub fn gateway_has_bot_modes(s: &UiState, computer: &str) -> bool {
     let key = crate::config::normalize_active_computer(computer);
     s.orchestration.intake.bot_modes.contains(&key)
 }
@@ -1534,17 +1548,22 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
     // The same start made again from Home after a failure is the same
     // message: it goes as the same request.
     let again = match (start.asid.as_ref(), start.strict_lead) {
-        (None, false) => s
-            .orchestration
-            .intake
-            .home_failed
-            .take_if(|f| f.is_again(&computer, &target, start.machine.as_deref(), &message)),
+        (None, false) => s.orchestration.intake.home_failed.take_if(|f| {
+            f.is_again(
+                &computer,
+                &target,
+                start.machine.as_deref(),
+                start.bot_id.as_deref(),
+                &message,
+            )
+        }),
         _ => None,
     };
     let route = Route::Start {
         pending: start.pending.clone(),
         target,
         machine: start.machine.clone(),
+        bot_id: start.bot_id.clone(),
         strict_lead: start.strict_lead,
     };
     if let Some(again) = again {
@@ -2235,6 +2254,60 @@ pub(crate) fn adopt_gateway_coder_session(
     dir: Option<String>,
     goal: Option<&str>,
 ) {
+    adopt_gateway_started_session(
+        s,
+        computer,
+        pending_asid,
+        token,
+        real_asid,
+        agent_id,
+        dir,
+        goal,
+        true,
+        true,
+    );
+}
+
+/// Adopt a newly started independent Solo Bot project session (`orchestrate: false`)
+/// without turning Shepherd orchestration back on or elevating `auto_approve`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adopt_gateway_solo_session(
+    s: &mut UiState,
+    computer: &str,
+    pending_asid: &str,
+    token: u64,
+    real_asid: &str,
+    agent_id: &str,
+    dir: Option<String>,
+    goal: Option<&str>,
+) {
+    adopt_gateway_started_session(
+        s,
+        computer,
+        pending_asid,
+        token,
+        real_asid,
+        agent_id,
+        dir,
+        goal,
+        false,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adopt_gateway_started_session(
+    s: &mut UiState,
+    computer: &str,
+    pending_asid: &str,
+    token: u64,
+    real_asid: &str,
+    agent_id: &str,
+    dir: Option<String>,
+    goal: Option<&str>,
+    orchestrate: bool,
+    elevate_auto_approve: bool,
+) {
     if stored_computer(s, computer).is_some() {
         adopt_elsewhere(
             s,
@@ -2245,6 +2318,8 @@ pub(crate) fn adopt_gateway_coder_session(
             agent_id,
             dir,
             goal,
+            orchestrate,
+            elevate_auto_approve,
         );
         return;
     }
@@ -2274,13 +2349,19 @@ pub(crate) fn adopt_gateway_coder_session(
         if pending_asid.starts_with("new-") {
             s.orchestration.enabled_sessions.remove(pending_asid);
         }
-        if s.cfg.ui.mao.session_overrides.get(real_asid) != Some(&false) {
-            s.orchestration
-                .enabled_sessions
-                .insert(real_asid.to_string());
-            set_session_mao_override(s, real_asid, true);
+        if orchestrate {
+            if s.cfg.ui.mao.session_overrides.get(real_asid) != Some(&false) {
+                s.orchestration
+                    .enabled_sessions
+                    .insert(real_asid.to_string());
+                set_session_mao_override(s, real_asid, true);
+            }
+        } else {
+            super::prefs::store_session_switch(s, real_asid, false);
         }
-        s.auto_approve.insert(real_asid.to_string(), true);
+        if elevate_auto_approve {
+            s.auto_approve.insert(real_asid.to_string(), true);
+        }
         s.send(Command::FocusSession(AgentSessionId(real_asid.to_string())));
         if let Some(info) = s.session_by_id(real_asid).cloned() {
             s.session_opened(&info);
@@ -2288,12 +2369,18 @@ pub(crate) fn adopt_gateway_coder_session(
     } else {
         s.echo_submitted(token, true);
         s.echo_rows(real_asid);
-        if s.cfg.ui.mao.session_overrides.get(real_asid) != Some(&false) {
-            s.orchestration
-                .enabled_sessions
-                .insert(real_asid.to_string());
+        if orchestrate {
+            if s.cfg.ui.mao.session_overrides.get(real_asid) != Some(&false) {
+                s.orchestration
+                    .enabled_sessions
+                    .insert(real_asid.to_string());
+            }
+        } else {
+            super::prefs::store_session_switch(s, real_asid, false);
         }
-        s.auto_approve.insert(real_asid.to_string(), true);
+        if elevate_auto_approve {
+            s.auto_approve.insert(real_asid.to_string(), true);
+        }
     }
     s.status = "Running…".into();
     s.sync_watch();
@@ -2325,6 +2412,8 @@ fn adopt_elsewhere(
     agent_id: &str,
     dir: Option<String>,
     goal: Option<&str>,
+    orchestrate: bool,
+    elevate_auto_approve: bool,
 ) {
     let new = pending_asid.starts_with("new-") || real_asid != pending_asid;
     mark_sent_elsewhere(s, computer, pending_asid, token);
@@ -2348,15 +2437,21 @@ fn adopt_elsewhere(
     if pending_asid.starts_with("new-") {
         s.orchestration.enabled_sessions.remove(pending_asid);
     }
-    if s.cfg.ui.mao.session_overrides.get(real_asid) != Some(&false) {
-        s.orchestration
-            .enabled_sessions
-            .insert(real_asid.to_string());
-        if new {
-            set_session_mao_override(s, real_asid, true);
+    if orchestrate {
+        if s.cfg.ui.mao.session_overrides.get(real_asid) != Some(&false) {
+            s.orchestration
+                .enabled_sessions
+                .insert(real_asid.to_string());
+            if new {
+                set_session_mao_override(s, real_asid, true);
+            }
         }
+    } else {
+        super::prefs::store_session_switch(s, real_asid, false);
     }
-    s.auto_approve.insert(real_asid.to_string(), true);
+    if elevate_auto_approve {
+        s.auto_approve.insert(real_asid.to_string(), true);
+    }
 }
 
 pub fn on_gateway_orchestration(

@@ -144,6 +144,9 @@ pub(crate) async fn start_value(
         return Err(client_ref_conflict());
     }
     // Replay is a read, even when the original workspace or agent is gone.
+    let exact_recorded_run = recorded
+        .as_ref()
+        .is_some_and(|rec| rec.routed == Routed::Run && rec.body_hash == body_hash);
     let replays_run = recorded
         .as_ref()
         .is_none_or(|recorded| recorded.routed == Routed::Run);
@@ -153,8 +156,11 @@ pub(crate) async fn start_value(
             .map_err(internal)?,
         false => None,
     } {
+        if exact_recorded_run {
+            return routed(view(&state, &existing.id).await, "run");
+        }
         // A retry is the request it repeats, whatever the settings say now.
-        if !sends_pools {
+        if !sends_pools || existing.request.bot_id.is_some() {
             request.shepherd_pool = existing.request.shepherd_pool.clone();
             request.agent_pool = existing.request.agent_pool.clone();
         }
@@ -350,6 +356,16 @@ async fn start_run(
             request.shepherd_pool = merged_pool;
         }
         lead_bot = Some(resolved);
+    } else if let Some(asid) = request.asid.as_deref() {
+        if let Some((bot, _)) =
+            crate::orchestration::bots::store::bot_for_home_asid(&state.db, asid)
+                .await
+                .ok()
+                .flatten()
+        {
+            request.bot_id = Some(bot.id.clone());
+            lead_bot = Some(bot);
+        }
     }
 
     // In a session that already has messages its own agent leads, and the
@@ -610,6 +626,24 @@ async fn start_run(
         }
     }
     let worker_statuses = super::router::probe_worker_pool(&state, &request).await;
+    let resident_home_role_rev = match (&lead_bot, effective_asid.as_deref()) {
+        (Some(bot), Some(asid)) => crate::orchestration::bots::store::bot_home(&state.db, &bot.id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|h| h.asid == asid)
+            .map(|h| h.role_rev),
+        _ => None,
+    };
+    let resident_pending_handoff = match (&lead_bot, effective_asid.as_deref()) {
+        (Some(_), Some(asid)) => {
+            crate::orchestration::bots::store::pending_handoff(&state.db, asid)
+                .await
+                .ok()
+                .flatten()
+        }
+        _ => None,
+    };
     let body_state = state.clone();
     let (run, _) = write_run(
         &state,
@@ -687,22 +721,27 @@ async fn start_run(
         };
         // `reviewer`, `auto_review` and `max_review_rounds` are kept on the
         // request but no longer choose how the Lead is started.
-        let mut dispatch_goal = run.coding_prompt();
+        let merge_lead_instructions = |parts: &[Option<&str>]| -> Option<String> {
+            let joined: Vec<&str> = parts
+                .iter()
+                .flatten()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!joined.is_empty()).then(|| joined.join("\n\n"))
+        };
+        let base_coding_goal = run.coding_prompt();
+        let handoff_ctx = resident_pending_handoff
+            .as_ref()
+            .map(|h| h.context.trim())
+            .filter(|c| !c.is_empty());
+        let base_with_handoff = match handoff_ctx {
+            Some(ctx) => format!("{base_coding_goal}\n\n{ctx}"),
+            None => base_coding_goal.clone(),
+        };
         let lead_bot_role_block = lead_bot
             .as_ref()
             .map(|b| crate::orchestration::bots::role_block(&b.name, &b.role));
-        if effective_asid.is_none() {
-            if let Some(ref block) = lead_bot_role_block {
-                let takes_inst = state
-                    .agent_runtime
-                    .manager_for_agent(&effective_coder.agent)
-                    .await
-                    .is_some_and(|mgr| mgr.agent().takes_session_instructions());
-                if !takes_inst {
-                    dispatch_goal = format!("{block}\n\n{dispatch_goal}");
-                }
-            }
-        }
         run.state.worker_statuses = worker_statuses.clone();
         // Deliver a compact Shepherd Lead briefing with the live quota % of the
         // Bot pool and how to talk to a running Bot through `tasks.send`
@@ -721,6 +760,40 @@ async fn start_run(
         } else {
             None
         };
+        let is_local_lead = is_self_machine(&state, coder_target_machine.as_deref());
+        let lead_takes_inst = is_local_lead
+            && state
+                .agent_runtime
+                .manager_for_agent(&effective_coder.agent)
+                .await
+                .is_some_and(|mgr| mgr.agent().takes_session_instructions());
+        let need_bot_role_now = match (&lead_bot, &lead_bot_role_block, &effective_asid) {
+            (Some(_), Some(_), None) => true,
+            (Some(bot), Some(_), Some(_)) => {
+                lead_takes_inst || resident_home_role_rev != Some(bot.rev)
+            }
+            _ => false,
+        };
+        let (dispatch_goal, initial_extra_inst) = if is_local_lead {
+            (
+                base_with_handoff,
+                merge_lead_instructions(&[
+                    need_bot_role_now
+                        .then_some(lead_bot_role_block.as_deref())
+                        .flatten(),
+                    extra_pool_inst.as_deref(),
+                ]),
+            )
+        } else {
+            let remote_goal = match need_bot_role_now
+                .then_some(lead_bot_role_block.as_deref())
+                .flatten()
+            {
+                Some(block) => format!("{block}\n\n{base_with_handoff}"),
+                None => base_with_handoff,
+            };
+            (remote_goal, extra_pool_inst.clone())
+        };
         let start_auto_approve = crate::orchestration::run_auto_approve(&request);
         let lead_seat = crate::tasks::attempts::RunSeat {
             run_id: run.id.clone(),
@@ -734,7 +807,7 @@ async fn start_run(
                 &state,
                 by.clone(),
                 DelegateRequest {
-                    goal: dispatch_goal.clone(),
+                    goal: dispatch_goal,
                     cwd: dispatch_cwd,
                     agent_id: Some(effective_coder.agent.clone()),
                     model: effective_coder.model.clone(),
@@ -753,7 +826,7 @@ async fn start_run(
                 effective_asid.as_deref(),
                 Some(&request.goal),
                 start_auto_approve,
-                extra_pool_inst.as_deref(),
+                initial_extra_inst.as_deref(),
                 Some(&lead_seat),
             )
             .await;
@@ -838,6 +911,22 @@ async fn start_run(
                         .machine
                         .clone()
                         .or_else(|| request.machine.clone());
+                    let fo_local = is_self_machine(&state, fo_machine.as_deref());
+                    let (fo_goal, fo_extra_inst) = if fo_local {
+                        (
+                            base_coding_goal.clone(),
+                            merge_lead_instructions(&[
+                                lead_bot_role_block.as_deref(),
+                                extra_pool_inst.as_deref(),
+                            ]),
+                        )
+                    } else {
+                        let remote_goal = match lead_bot_role_block.as_deref() {
+                            Some(block) => format!("{block}\n\n{base_coding_goal}"),
+                            None => base_coding_goal.clone(),
+                        };
+                        (remote_goal, extra_pool_inst.clone())
+                    };
                     let fo_cwd = dispatch_cwd_for_machine(&state, &cwd, fo_machine.as_deref(), false);
                     lead_ref = format!("{}:failover:{fo_num}", run.task_ref());
                     delegated = state
@@ -846,7 +935,7 @@ async fn start_run(
                             &state,
                             by.clone(),
                             DelegateRequest {
-                                goal: dispatch_goal.clone(),
+                                goal: fo_goal,
                                 cwd: fo_cwd,
                                 agent_id: Some(effective_coder.agent.clone()),
                                 model: effective_coder.model.clone(),
@@ -865,7 +954,7 @@ async fn start_run(
                             None,
                             Some(&request.goal),
                             start_auto_approve,
-                            extra_pool_inst.as_deref(),
+                            fo_extra_inst.as_deref(),
                             Some(&lead_seat),
                         )
                         .await;
@@ -900,6 +989,24 @@ async fn start_run(
                                         )
                                         .await;
                                 }
+                            }
+                            let _ = crate::orchestration::bots::store::mark_role_delivered(
+                                &state.db,
+                                &bot.id,
+                                &lead_agent_id,
+                                &asid,
+                                bot.rev,
+                            )
+                            .await;
+                        }
+                        if effective_asid.as_deref() == Some(asid.as_str()) {
+                            if let Some(ref h) = resident_pending_handoff {
+                                let _ = crate::orchestration::bots::store::clear_pending_handoff(
+                                    &state.db,
+                                    &asid,
+                                    Some(h.created_ms),
+                                )
+                                .await;
                             }
                         }
                         if let Ok(changed) = super::settings::set_session_switch(
@@ -1015,9 +1122,13 @@ async fn start_run(
 /// picked then, whatever the pool says now.
 fn take_lead(request: &mut Start, stored: &Start) {
     request.coordinator = stored.coordinator.clone();
+    request.preferred_coordinator = stored.preferred_coordinator.clone();
     request.model = stored.model.clone();
     request.variant = stored.variant.clone();
     request.machine = stored.machine.clone();
+    if request.bot_id.is_some() {
+        request.bot_id = stored.bot_id.clone();
+    }
 }
 
 fn lead_unavailable() -> (StatusCode, Json<Value>) {

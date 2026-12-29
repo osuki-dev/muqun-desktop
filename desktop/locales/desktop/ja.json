@@ -1820,5 +1820,10 @@
   "Jelly": "ネオンジェリー",
   "Raven": "メカレイヴン",
   "Ghost": "グラフィティゴースト",
-  "Satellite Rabbit": "サテライトラビット"
+  "Satellite Rabbit": "サテライトラビット",
+  "Turn off New worktree before starting with a Named Bot": "名前付き Bot で開始する前に新しいワークツリーをオフにしてください",
+  "Update this Gateway to use Named Bot modes": "名前付き Bot モードを使用するにはこの Gateway を更新してください",
+  "Enable Shepherd orchestration to start a remote Named Bot": "リモートの名前付き Bot を開始するには Shepherd オーケストレーションを有効にしてください",
+  "Could not load full session history": "セッション履歴の全体を読み込めませんでした",
+  "Open the session and load earlier messages before handing over": "引き継ぐ前にセッションを開いて以前のメッセージを読み込んでください"
 }

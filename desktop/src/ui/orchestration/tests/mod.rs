@@ -3020,10 +3020,11 @@ fn sign_in_expired_timeline_overrides_done_shepherd_banner_and_manual_handover_p
         "seq": 3u64,
     }))
     .unwrap();
-    s.timelines
-        .entry("sess-auth-1".into())
-        .or_default()
-        .replace(vec![user_msg, real_progress, auth_err]);
+    {
+        let tl = s.timelines.entry("sess-auth-1".into()).or_default();
+        tl.earlier_exhausted = true;
+        tl.replace(vec![user_msg, real_progress, auth_err]);
+    }
 
     let k = Kit::neutral(true);
     let normal_prose: muqun_gateway::agents::TimelineItem =
@@ -3769,6 +3770,393 @@ fn handover_places_routable_candidates_first_and_restores_banner_when_gateway_re
         quota_exhausted_banner_for(&s, &k, "sess-auth-1", false).is_some(),
         "retry banner must be restored when handover start fails"
     );
+}
+
+#[test]
+fn solo_bot_adoption_keeps_shepherd_off_and_never_elevates_auto_approve_in_either_event_order() {
+    let (tx, _rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.cfg.ui.mao.enabled = true;
+    note_gateway_capabilities(
+        &mut s,
+        "local",
+        1,
+        &[
+            "agent_orchestration_bots_v1".into(),
+            "agent_orchestration_bot_sessions_v1".into(),
+            "agent_orchestration_bot_modes_v1".into(),
+            "agent_orchestration_session_switch_v1".into(),
+        ],
+    );
+
+    // Order 1: StartSolo HTTP response arrives BEFORE SessionSwitch { enabled: false }.
+    s.pending_start = Some(("new-701".into(), 701));
+    gateway::adopt_gateway_solo_session(
+        &mut s,
+        "local",
+        "new-701",
+        701,
+        "solo-asid-1",
+        "claude",
+        Some("/tmp/proj".into()),
+        Some("Quick solo fix"),
+    );
+    assert!(
+        !is_session_mao_enabled(&s, "solo-asid-1"),
+        "StartSolo response arriving first must keep Shepherd OFF"
+    );
+    assert_eq!(
+        s.cfg.ui.mao.session_overrides.get("solo-asid-1"),
+        Some(&false)
+    );
+    assert!(
+        !s.auto_approve.contains_key("solo-asid-1"),
+        "StartSolo must never elevate auto_approve"
+    );
+    prefs::store_session_switch(&mut s, "solo-asid-1", false);
+    assert!(!is_session_mao_enabled(&s, "solo-asid-1"));
+
+    // Order 2: SessionSwitch { enabled: false } arrives BEFORE StartSolo HTTP response,
+    // AND on a background computer (`adopt_elsewhere`) after switching active computer!
+    s.computer_data
+        .insert("mini".into(), crate::ui::ComputerData::default());
+    prefs::store_session_switch(&mut s, "solo-asid-2", false);
+    gateway::adopt_gateway_solo_session(
+        &mut s,
+        "mini",
+        "new-702",
+        702,
+        "solo-asid-2",
+        "claude",
+        Some("/tmp/proj".into()),
+        Some("Remote solo fix"),
+    );
+    assert!(!is_session_mao_enabled(&s, "solo-asid-2"));
+    assert!(
+        !s.auto_approve.contains_key("solo-asid-2"),
+        "adopt_elsewhere for StartSolo must never elevate auto_approve"
+    );
+}
+
+#[test]
+fn home_bot_start_blocks_worktree_and_missing_capability_and_separates_retry_by_bot_id() {
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.hub_label = "osk".into();
+    s.agents = vec![test_agent("claude", "Claude Code")];
+    s.start_agent = "claude".into();
+    s.start_cwd = rune::TextEdit::new("/tmp");
+    s.orchestration.bots.by_computer.insert(
+        "local".into(),
+        bots::Listing::Listed(vec![
+            bots::MaoBot {
+                id: "b_alpha".into(),
+                name: "Alpha".into(),
+                role: "Role Alpha".into(),
+                spec: bots::MaoBotSpec {
+                    agent: "claude".into(),
+                    model: None,
+                    variant: None,
+                    machine: None,
+                },
+                fallback: vec![],
+                default_shepherd: false,
+                rev: 1,
+                updated_ms: 1,
+                active_asid: None,
+                active_agent: None,
+                backing_asids: vec![],
+                persona_asids: vec![],
+                avatar: None,
+            },
+            bots::MaoBot {
+                id: "b_beta".into(),
+                name: "Beta".into(),
+                role: "Role Beta".into(),
+                spec: bots::MaoBotSpec {
+                    agent: "claude".into(),
+                    model: None,
+                    variant: None,
+                    machine: None,
+                },
+                fallback: vec![],
+                default_shepherd: true,
+                rev: 1,
+                updated_ms: 1,
+                active_asid: None,
+                active_agent: None,
+                backing_asids: vec![],
+                persona_asids: vec![],
+                avatar: None,
+            },
+        ]),
+    );
+
+    // 1. Old Gateway lacking `agent_orchestration_bot_modes_v1`: keeps draft, never submits plain!
+    note_gateway_capabilities(&mut s, "local", 1, &["agent_orchestration_bots_v1".into()]);
+    s.start_bot_id = Some("b_alpha".into());
+    s.cfg.ui.mao.enabled = false;
+    s.start_draft = rune::TextEdit::new("Keep my Bot identity");
+    while rx.try_recv().is_ok() {}
+    crate::ui::home::submit_start(&mut s);
+    assert_eq!(
+        s.start_draft.text, "Keep my Bot identity",
+        "draft must be preserved when Gateway lacks bot_modes"
+    );
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(
+            !matches!(cmd, Command::Compose(ComposeCommand::Submit { .. })),
+            "must never silently submit as anonymous plain agent: {cmd:?}"
+        );
+    }
+
+    // 2. Gateway supports `bot_modes`, but `start_worktree = true`: keeps draft, refuses cleanly!
+    note_gateway_capabilities(
+        &mut s,
+        "local",
+        2,
+        &[
+            "agent_orchestration_bots_v1".into(),
+            "agent_orchestration_bot_modes_v1".into(),
+            "agent_orchestration_intake_v1".into(),
+        ],
+    );
+    s.start_worktree = true;
+    crate::ui::home::submit_start(&mut s);
+    assert_eq!(s.start_draft.text, "Keep my Bot identity");
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(!matches!(
+            cmd,
+            Command::Compose(ComposeCommand::Submit { .. })
+        ));
+    }
+
+    // 3. `HomeFailed` retry separation by `bot_id`: failing with `b_alpha` then switching to `b_beta`
+    //    with the exact same agent, folder, and prompt text MUST send `bot_id = "b_beta"`!
+    s.start_worktree = false;
+    s.cfg.ui.mao.enabled = true;
+    s.start_bot_id = Some("b_alpha".into());
+    s.start_draft = rune::TextEdit::new("Same goal text");
+    while rx.try_recv().is_ok() {}
+    crate::ui::home::submit_start(&mut s);
+    let mut first_ticket = None;
+    let mut first_ref = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            ticket,
+            request: crate::hub::OrchestrationRequest::Start(body),
+            ..
+        } = cmd
+        {
+            assert_eq!(body["bot_id"], "b_alpha");
+            first_ref = body["client_ref"].as_str().map(str::to_owned);
+            first_ticket = Some(ticket);
+        }
+    }
+    s.apply_updates(vec![crate::ui::Update::Orchestration {
+        computer: "local".into(),
+        ticket: first_ticket.unwrap(),
+        result: Err(crate::hub::OrchestrationError {
+            message: "temporary error".into(),
+            uncertain: false,
+            unsupported: false,
+        }),
+    }]);
+
+    // Switch to `b_beta` and resend exact same prompt text:
+    s.start_bot_id = Some("b_beta".into());
+    s.start_draft = rune::TextEdit::new("Same goal text");
+    crate::ui::home::submit_start(&mut s);
+    let mut second_bot_id = None;
+    let mut second_ref = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            request: crate::hub::OrchestrationRequest::Start(body),
+            ..
+        } = cmd
+        {
+            second_bot_id = body["bot_id"].as_str().map(str::to_owned);
+            second_ref = body["client_ref"].as_str().map(str::to_owned);
+        }
+    }
+    assert_eq!(second_bot_id.as_deref(), Some("b_beta"));
+    assert_ne!(
+        first_ref, second_ref,
+        "switching Bot must not reuse failed request of previous Bot"
+    );
+}
+
+#[test]
+fn handover_pages_all_earlier_history_before_submitting_and_aborts_when_history_incomplete() {
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.hub_label = "osk".into();
+    s.agents = vec![
+        test_agent("claude", "Claude Code"),
+        test_agent("codex", "Codex"),
+    ];
+    note_gateway_capabilities(
+        &mut s,
+        "local",
+        1,
+        &["agent_orchestration_intake_v1".into()],
+    );
+    let sess: muqun_gateway::agents::AgentSessionInfo = serde_json::from_value(serde_json::json!({
+        "asid": "sess-paged-1",
+        "agent_id": "claude",
+        "title": "Long refactor",
+        "directory": "/tmp",
+        "status": "idle",
+        "updated_ms": 100u64,
+    }))
+    .unwrap();
+    s.sessions.push(sess.clone());
+    s.orchestration
+        .enabled_sessions
+        .insert("sess-paged-1".into());
+
+    // Seed only the latest page (`earlier_exhausted = false`) so the original goal is NOT in memory yet.
+    let tl = s.timelines.entry("sess-paged-1".into()).or_default();
+    tl.earlier_exhausted = false;
+    tl.replace(vec![serde_json::from_value(serde_json::json!({
+        "id": "u-latest",
+        "message_id": "mu-latest",
+        "role": "user",
+        "part": { "type": "text", "text": "Now verify edge case Z" },
+        "updated_ms": 90u64,
+        "seq": 20u64
+    }))
+    .unwrap()]);
+
+    while rx.try_recv().is_ok() {}
+    switch_session_to_role(
+        &mut s,
+        "sess-paged-1",
+        MaoRole {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+        SwitchReasonKind::Manual,
+    );
+
+    // Must NOT submit handover yet; must request `Command::LoadEarlier`!
+    let mut asked_earlier = false;
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(
+            !matches!(
+                cmd,
+                Command::Orchestration {
+                    request: crate::hub::OrchestrationRequest::Start(_),
+                    ..
+                }
+            ),
+            "must not submit handover while earlier_exhausted is false"
+        );
+        if matches!(cmd, Command::LoadEarlier(ref id) if id.0 == "sess-paged-1") {
+            asked_earlier = true;
+        }
+    }
+    assert!(asked_earlier, "expected LoadEarlier command");
+
+    // Feed older page 1 with `exhausted: true` containing the original goal & constraint!
+    let older_items: Vec<muqun_gateway::agents::TimelineItem> =
+        serde_json::from_value(serde_json::json!([
+            {
+                "id": "u-orig",
+                "message_id": "mu-orig",
+                "role": "user",
+                "part": { "type": "text", "text": "ORIGIN_GOAL_ALPHA: keep public API stable" },
+                "updated_ms": 10u64,
+                "seq": 1u64
+            },
+            {
+                "id": "a-mid",
+                "message_id": "ma-mid",
+                "role": "assistant",
+                "part": { "type": "text", "text": "Implemented step 1." },
+                "updated_ms": 50u64,
+                "seq": 10u64
+            }
+        ]))
+        .unwrap();
+    s.apply_updates(vec![crate::ui::Update::Earlier {
+        asid: "sess-paged-1".into(),
+        items: older_items,
+        exhausted: true,
+    }]);
+
+    let mut submitted_goal = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            request: crate::hub::OrchestrationRequest::Start(body),
+            ..
+        } = cmd
+        {
+            submitted_goal = body["goal"].as_str().map(str::to_owned);
+        }
+    }
+    let goal = submitted_goal.expect("handover must submit once earlier history is exhausted");
+    assert!(
+        goal.contains("ORIGIN_GOAL_ALPHA") && goal.contains("Now verify edge case Z"),
+        "paged handover prompt must include both page-1 original goal and latest turn: {goal}"
+    );
+
+    // Failure case: if paging fails (`items: [], exhausted: false` twice), abort handover cleanly!
+    let sess2: muqun_gateway::agents::AgentSessionInfo =
+        serde_json::from_value(serde_json::json!({
+            "asid": "sess-paged-fail",
+            "agent_id": "claude",
+            "title": "Broken history",
+            "directory": "/tmp",
+            "status": "idle",
+            "updated_ms": 100u64,
+        }))
+        .unwrap();
+    s.sessions.push(sess2);
+    let tl2 = s.timelines.entry("sess-paged-fail".into()).or_default();
+    tl2.earlier_exhausted = false;
+    tl2.replace(vec![serde_json::from_value(serde_json::json!({
+        "id": "u-2",
+        "message_id": "mu-2",
+        "role": "user",
+        "part": { "type": "text", "text": "Follow-up only" },
+        "updated_ms": 90u64,
+        "seq": 5u64
+    }))
+    .unwrap()]);
+    while rx.try_recv().is_ok() {}
+    switch_session_to_role(
+        &mut s,
+        "sess-paged-fail",
+        MaoRole {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+        SwitchReasonKind::Manual,
+    );
+    // First empty+unexhausted triggers 1 cursor recovery retry; second aborts handover!
+    for _ in 0..2 {
+        s.apply_updates(vec![crate::ui::Update::Earlier {
+            asid: "sess-paged-fail".into(),
+            items: vec![],
+            exhausted: false,
+        }]);
+    }
+    assert!(s.orchestration.pending_handover.is_none());
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(
+            !matches!(
+                cmd,
+                Command::Orchestration {
+                    request: crate::hub::OrchestrationRequest::Start(_),
+                    ..
+                }
+            ),
+            "incomplete history must abort handover instead of sending truncated prompt"
+        );
+    }
 }
 
 mod control;

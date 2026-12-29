@@ -2852,3 +2852,258 @@ async fn bot_supports_both_shepherd_orchestrated_lead_and_solo_project_sessions(
     assert!(personas.contains(&json!(solo_asid)), "{bot_view}");
     assert!(personas.contains(&json!(lead_asid)), "{bot_view}");
 }
+
+#[tokio::test]
+async fn bot_lead_first_turn_merges_role_across_new_resident_failover_busy_and_replay() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let s = state();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+
+    // 1. `opencode` (`takes_session_instructions() == true`) + `codex` (`takes_session_instructions() == false`).
+    let mut opencode = crate::test_support::FakeAgent::new("opencode")
+        .with_sessions(&[("oc_lead_1", 1), ("oc_res_1", 2)]);
+    opencode.mcp = Some(std::sync::Arc::new(std::sync::Mutex::new(
+        crate::test_support::FakeMcp {
+            connected: true,
+            ..Default::default()
+        },
+    )));
+    opencode
+        .next_asids
+        .lock()
+        .unwrap()
+        .extend(["oc_lead_1", "oc_res_1"].map(String::from));
+    let oc_prompts = opencode.prompts.clone();
+    s.agent_runtime.attach_for_test(opencode.manager()).await;
+
+    let mut codex = crate::test_support::FakeAgent::new("codex")
+        .without_session_instructions()
+        .with_sessions(&[("cx_res_1", 1), ("cx_fo_1", 2)]);
+    codex.mcp = Some(std::sync::Arc::new(std::sync::Mutex::new(
+        crate::test_support::FakeMcp {
+            connected: true,
+            ..Default::default()
+        },
+    )));
+    codex
+        .next_asids
+        .lock()
+        .unwrap()
+        .extend(["cx_res_1", "cx_fo_1"].map(String::from));
+    let cx_prompts = codex.prompts.clone();
+    s.agent_runtime.attach_for_test(codex.manager()).await;
+
+    // Create Bot A on `opencode` (`takes_session_instructions() == true`) with fallback `codex`.
+    let (st, bot_oc) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({
+            "name": "Raven Architect",
+            "role": "Enforce hexagonal boundaries (TOKEN_RAVEN_101).",
+            "spec": { "agent": "opencode" },
+            "fallback": [{ "agent": "codex" }],
+            "default_shepherd": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_oc}");
+    let bot_oc_id = bot_oc["id"].as_str().unwrap().to_string();
+
+    // Case A: New Lead on `opencode` (`takes_session_instructions() == true`) + idempotent `client_ref` replay!
+    let start_body = json!({
+        "client_ref": "bot-oc-replay-ref-1",
+        "goal": "Design the storage adapter",
+        "cwd": cwd,
+        "resident": false,
+        "orchestrate": true
+    });
+    let (st1, run1) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_oc_id}/start"),
+        start_body.clone(),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "{run1}");
+    assert_eq!(run1["routed"], json!("run"));
+    let run1_id = run1["run"]["id"].as_str().unwrap().to_string();
+    let first_oc_wire = oc_prompts.lock().unwrap().first().cloned().unwrap();
+    assert!(
+        first_oc_wire.contains("TOKEN_RAVEN_101"),
+        "takes_session_instructions Lead MUST receive Bot role on turn 1 before send_prompt: {first_oc_wire}"
+    );
+
+    // Exact replay with same `client_ref` returns 200 with the same `run.id` (no false 409!).
+    let (st_rep, run_rep) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_oc_id}/start"),
+        start_body,
+    )
+    .await;
+    assert_eq!(st_rep, StatusCode::OK, "{run_rep}");
+    assert_eq!(run_rep["run"]["id"], json!(run1_id));
+
+    // Modified body with the same `client_ref` still returns 409 `client_ref_conflict`!
+    let (st_conf, err_conf) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_oc_id}/start"),
+        json!({
+            "client_ref": "bot-oc-replay-ref-1",
+            "goal": "Different mutated goal",
+            "cwd": cwd,
+            "resident": false,
+            "orchestrate": true
+        }),
+    )
+    .await;
+    assert_eq!(st_conf, StatusCode::CONFLICT, "{err_conf}");
+    assert_eq!(err_conf["error"]["code"], json!("client_ref_conflict"));
+
+    // Case B: Resident Lead on `codex` (`takes_session_instructions() == false`):
+    // opening home first leaves `role_rev = 0`, and starting a resident Shepherd Lead
+    // MUST still inject the Bot role into turn 1!
+    let (st, bot_cx) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({
+            "name": "Ghost Reviewer",
+            "role": "Check edge cases carefully (TOKEN_GHOST_202).",
+            "spec": { "agent": "codex" },
+            "default_shepherd": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_cx}");
+    let bot_cx_id = bot_cx["id"].as_str().unwrap().to_string();
+
+    let (st_open, opened_cx) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_cx_id}/open"),
+        json!({ "cwd": cwd }),
+    )
+    .await;
+    assert_eq!(st_open, StatusCode::OK, "{opened_cx}");
+    let cx_home_asid = opened_cx["asid"].as_str().unwrap().to_string();
+
+    let res_req = json!({
+        "client_ref": "bot-cx-res-lead-1",
+        "goal": "Audit error recovery",
+        "cwd": cwd,
+        "resident": true,
+        "orchestrate": true
+    });
+    let (st_res, res_run) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_cx_id}/start"),
+        res_req.clone(),
+    )
+    .await;
+    assert_eq!(st_res, StatusCode::OK, "{res_run}");
+    assert_eq!(res_run["routed"], json!("run"));
+    let first_cx_wire = cx_prompts.lock().unwrap().first().cloned().unwrap();
+    assert!(
+        first_cx_wire.contains("TOKEN_GHOST_202"),
+        "resident Lead without session-instruction channel MUST receive Bot role on turn 1: {first_cx_wire}"
+    );
+
+    // Same `client_ref` replay while resident run is active still returns 200 idempotently...
+    let (st_res_rep, res_rep) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_cx_id}/start"),
+        res_req,
+    )
+    .await;
+    assert_eq!(st_res_rep, StatusCode::OK, "{res_rep}");
+    assert_eq!(res_rep["run"]["id"], res_run["run"]["id"]);
+
+    // ...while a NEW `client_ref` on the busy/active resident Lead returns 409 `bot_busy`
+    // with `asid`, NEVER silently dropping the prompt via `200 {"routed": "plain"}`!
+    let (st_busy, busy_err) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_cx_id}/start"),
+        json!({
+            "client_ref": "bot-cx-res-lead-2",
+            "goal": "Concurrent conflicting goal",
+            "cwd": cwd,
+            "resident": true,
+            "orchestrate": true
+        }),
+    )
+    .await;
+    assert_eq!(st_busy, StatusCode::CONFLICT, "{busy_err}");
+    assert_eq!(busy_err["error"]["code"], json!("bot_busy"));
+    assert_eq!(busy_err["asid"], json!(cx_home_asid));
+
+    // Case C: Failover from `grok` (quota failure on dispatch) to `codex` fallback preserves Bot role!
+    let mut grok_fail = crate::test_support::FakeAgent::new("grok")
+        .refusing_dispatch(crate::test_support::DispatchError::Quota)
+        .with_sessions(&[("grok_fail_1", 1)]);
+    grok_fail.mcp = Some(std::sync::Arc::new(std::sync::Mutex::new(
+        crate::test_support::FakeMcp {
+            connected: true,
+            ..Default::default()
+        },
+    )));
+    grok_fail
+        .next_asids
+        .lock()
+        .unwrap()
+        .push_back("grok_fail_1".into());
+    s.agent_runtime.attach_for_test(grok_fail.manager()).await;
+
+    let (st_fo_bot, fo_bot) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({
+            "name": "Satellite Failover",
+            "role": "Keep telemetry clean (TOKEN_FAILOVER_303).",
+            "spec": { "agent": "grok" },
+            "fallback": [{ "agent": "codex" }],
+            "default_shepherd": true
+        }),
+    )
+    .await;
+    assert_eq!(st_fo_bot, StatusCode::CREATED, "{fo_bot}");
+    let fo_bot_id = fo_bot["id"].as_str().unwrap();
+    let (st_fo, fo_run) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{fo_bot_id}/start"),
+        json!({
+            "client_ref": "bot-fo-lead-1",
+            "goal": "Ship metrics exporter",
+            "cwd": cwd,
+            "resident": false,
+            "orchestrate": true
+        }),
+    )
+    .await;
+    assert_eq!(st_fo, StatusCode::OK, "{fo_run}");
+    let last_cx_wire = cx_prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        last_cx_wire.contains("TOKEN_FAILOVER_303"),
+        "failover Lead candidate must also receive Bot role on turn 1: {last_cx_wire}"
+    );
+}

@@ -1820,5 +1820,10 @@
   "Jelly": "霓虹水母",
   "Raven": "機械烏鴉",
   "Ghost": "塗鴉幽靈",
-  "Satellite Rabbit": "衛星兔"
+  "Satellite Rabbit": "衛星兔",
+  "Turn off New worktree before starting with a Named Bot": "使用命名 Bot 啟動前請先關閉「新建工作樹」",
+  "Update this Gateway to use Named Bot modes": "請升級此 Gateway 以使用 Bot 獨立專案與編排模式",
+  "Enable Shepherd orchestration to start a remote Named Bot": "啟動遠端電腦上的 Bot 請先開啟 Shepherd 編排",
+  "Could not load full session history": "無法載入完整工作階段歷史",
+  "Open the session and load earlier messages before handing over": "請先開啟該工作階段載入更早的訊息後再執行交接"
 }

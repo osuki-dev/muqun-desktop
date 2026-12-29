@@ -1006,12 +1006,16 @@ pub enum SwitchReasonKind {
     Manual,
 }
 
+const MAX_HANDOVER_HISTORY_PAGES: u16 = 64;
+
 #[derive(Debug, Clone)]
 pub struct PendingHandover {
     pub computer: String,
     pub source_asid: String,
     pub fallback: MaoRole,
     pub reason_kind: SwitchReasonKind,
+    pub pages_loaded: u16,
+    pub cursor_retries: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -1652,10 +1656,43 @@ pub fn switch_session_to_fallback(s: &mut UiState, asid: &str) {
     switch_session_to_role(s, asid, fallback, kind);
 }
 
-fn timeline_ready_for_handover(s: &UiState, asid: &str) -> bool {
-    s.timelines
-        .get(asid)
-        .is_some_and(|tl| !tl.items.is_empty() || tl.earlier_exhausted)
+fn agent_supports_earlier_on(s: &UiState, computer: &str, agent_id: &str) -> Option<bool> {
+    s.agents_for_computer(computer)
+        .iter()
+        .find(|agent| agent.id.eq_ignore_ascii_case(agent_id))
+        .and_then(|agent| {
+            agent
+                .features
+                .extra
+                .get("timelineEarlier")
+                .and_then(serde_json::Value::as_bool)
+        })
+}
+
+fn timeline_ready_for_handover(s: &UiState, computer: &str, asid: &str, agent_id: &str) -> bool {
+    s.timelines.get(asid).is_some_and(|tl| {
+        tl.earlier_exhausted
+            || (!tl.items.is_empty()
+                && agent_supports_earlier_on(s, computer, agent_id) == Some(false))
+    })
+}
+
+pub fn is_pending_handover_session(s: &UiState, computer: &str, asid: &str) -> bool {
+    let comp = crate::config::normalize_active_computer(computer);
+    s.orchestration
+        .pending_handover
+        .as_ref()
+        .is_some_and(|p| p.computer == comp && p.source_asid == asid)
+}
+
+fn request_next_handover_earlier_page(s: &mut UiState, asid: &str) {
+    let already_loading = s.timelines.get(asid).is_some_and(|tl| tl.loading_earlier);
+    if !already_loading {
+        if let Some(tl) = s.timelines.get_mut(asid) {
+            tl.loading_earlier = true;
+        }
+        s.send(Command::LoadEarlier(AgentSessionId(asid.to_owned())));
+    }
 }
 
 fn validate_handover_preconditions(
@@ -1726,19 +1763,31 @@ pub fn switch_session_to_role(
     if !validate_handover_preconditions(s, asid, &info, &fallback) {
         return;
     }
-    if !timeline_ready_for_handover(s, asid) {
+    if !timeline_ready_for_handover(s, &cur_comp, asid, &info.agent_id) {
         let already_reading = s
             .orchestration
             .pending_handover
             .as_ref()
             .is_some_and(|p| p.computer == cur_comp && p.source_asid == asid);
+        let has_initial_window = s.timelines.get(asid).is_some_and(|tl| !tl.items.is_empty());
+        let prev_progress = s
+            .orchestration
+            .pending_handover
+            .as_ref()
+            .filter(|p| p.computer == cur_comp && p.source_asid == asid)
+            .map(|p| (p.pages_loaded, p.cursor_retries))
+            .unwrap_or((0, 0));
         s.orchestration.pending_handover = Some(PendingHandover {
             computer: cur_comp,
             source_asid: asid.to_owned(),
             fallback,
             reason_kind,
+            pages_loaded: prev_progress.0,
+            cursor_retries: prev_progress.1,
         });
-        if !already_reading {
+        if has_initial_window {
+            request_next_handover_earlier_page(s, asid);
+        } else if !already_reading {
             s.send(Command::ReadDetail(AgentSessionId(asid.to_owned())));
         }
         return;
@@ -1778,14 +1827,20 @@ pub fn on_pending_handover_detail(
         Ok(snapshot) => {
             s.merge_sessions_on(&comp, vec![snapshot.info.clone()]);
             s.remember_timeline_lineage(&snapshot.info.asid.0, &snapshot.timeline);
+            let supports_earlier = agent_supports_earlier_on(s, &comp, &snapshot.info.agent_id);
+            let exhausted =
+                supports_earlier == Some(false) || snapshot.earlier_exhausted == Some(true);
             let flat = s.cfg.general.flat_tool_calls;
             let tl = s.timelines.entry(asid.to_owned()).or_default();
             tl.flat = flat;
-            tl.earlier_exhausted = snapshot
-                .earlier_exhausted
-                .unwrap_or(snapshot.timeline.is_empty());
+            tl.earlier_exhausted = exhausted;
             tl.replace(snapshot.timeline.clone());
             if !validate_handover_preconditions(s, asid, &snapshot.info, &pending.fallback) {
+                return;
+            }
+            if !exhausted {
+                s.orchestration.pending_handover = Some(pending);
+                request_next_handover_earlier_page(s, asid);
                 return;
             }
             execute_session_handover(
@@ -1808,12 +1863,7 @@ pub fn on_pending_handover_detail(
 
 pub fn on_pending_handover_snapshot(s: &mut UiState, computer: &str, asid: &str) {
     let comp = crate::config::normalize_active_computer(computer);
-    let matches_pending = s
-        .orchestration
-        .pending_handover
-        .as_ref()
-        .is_some_and(|p| p.computer == comp && p.source_asid == asid);
-    if !matches_pending {
+    if !is_pending_handover_session(s, &comp, asid) {
         return;
     }
     let Some(pending) = s.orchestration.pending_handover.take() else {
@@ -1822,18 +1872,79 @@ pub fn on_pending_handover_snapshot(s: &mut UiState, computer: &str, asid: &str)
     if crate::config::normalize_active_computer(s.current_computer()) != comp {
         return;
     }
-    if let Some(tl) = s.timelines.get_mut(asid) {
-        if tl.items.is_empty() {
-            tl.earlier_exhausted = true;
-        }
-    }
-    let Some(info) = s.session_by_id(asid).cloned() else {
+    let Some(info) = s
+        .session_by_id(asid)
+        .or_else(|| s.session_on_computer(&comp, asid))
+        .cloned()
+    else {
         return;
     };
     if !validate_handover_preconditions(s, asid, &info, &pending.fallback) {
         return;
     }
+    if !timeline_ready_for_handover(s, &comp, asid, &info.agent_id) {
+        s.orchestration.pending_handover = Some(pending);
+        request_next_handover_earlier_page(s, asid);
+        return;
+    }
     execute_session_handover(s, asid, &info, pending.fallback, pending.reason_kind);
+}
+
+pub fn on_pending_handover_earlier(
+    s: &mut UiState,
+    computer: &str,
+    asid: &str,
+    item_count: usize,
+    exhausted: bool,
+) {
+    let comp = crate::config::normalize_active_computer(computer);
+    if !is_pending_handover_session(s, &comp, asid) {
+        return;
+    }
+    let Some(mut pending) = s.orchestration.pending_handover.take() else {
+        return;
+    };
+    if crate::config::normalize_active_computer(s.current_computer()) != comp {
+        return;
+    }
+    let Some(info) = s
+        .session_by_id(asid)
+        .or_else(|| s.session_on_computer(&comp, asid))
+        .cloned()
+    else {
+        return;
+    };
+    if !validate_handover_preconditions(s, asid, &info, &pending.fallback) {
+        return;
+    }
+    if exhausted || timeline_ready_for_handover(s, &comp, asid, &info.agent_id) {
+        execute_session_handover(s, asid, &info, pending.fallback, pending.reason_kind);
+        return;
+    }
+    if item_count > 0 && pending.pages_loaded < MAX_HANDOVER_HISTORY_PAGES {
+        pending.pages_loaded = pending.pages_loaded.saturating_add(1);
+        pending.cursor_retries = 0;
+        s.orchestration.pending_handover = Some(pending);
+        request_next_handover_earlier_page(s, asid);
+        return;
+    }
+    if item_count == 0 && pending.cursor_retries == 0 {
+        pending.cursor_retries = 1;
+        s.orchestration.pending_handover = Some(pending);
+        request_next_handover_earlier_page(s, asid);
+        return;
+    }
+    s.notify(
+        ToastLevel::Warning,
+        tr(
+            s.cfg.general.language,
+            "Could not load full session history",
+        ),
+        Some(tr(
+            s.cfg.general.language,
+            "Open the session and load earlier messages before handing over",
+        )),
+    );
 }
 
 fn execute_session_handover(

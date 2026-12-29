@@ -1602,9 +1602,41 @@ pub(crate) async fn start_bot(
     // 2. Orchestrated Shepherd Lead (either inside the Bot's resident session
     //    or in a brand-new project session).
     if orchestrate {
-        let client_ref = match body.client_ref {
-            Some(r) if !r.trim().is_empty() => r,
-            _ => format!("botstart-{}", uuid::Uuid::new_v4().simple()),
+        let explicit_ref = body
+            .client_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned);
+        let is_recorded_replay = match explicit_ref.as_deref() {
+            Some(cref) => {
+                crate::orchestration::intake::recorded(&state.db, &caller.device_id, cref)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                    || crate::orchestration::store::by_ref(
+                        &state.db,
+                        caller.device_id.clone(),
+                        cref.to_owned(),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            }
+            None => false,
+        };
+        let client_ref =
+            explicit_ref.unwrap_or_else(|| format!("botstart-{}", uuid::Uuid::new_v4().simple()));
+        let bot_busy_err = |asid: &str| -> (StatusCode, Json<Value>) {
+            let (status, Json(mut payload)) = api_error(
+                StatusCode::CONFLICT,
+                "bot_busy",
+                "This Bot's resident session is currently busy or has an active Shepherd run; wait for it to finish, message the live session directly, or start an independent project session (resident: false)",
+            );
+            payload["asid"] = json!(asid);
+            (status, Json(payload))
         };
         let (target_asid, fallback_cwd) = if resident {
             let lock = bot_lock(&state.generation, &bot.id);
@@ -1622,10 +1654,33 @@ pub(crate) async fn start_bot(
                 auto_approve,
             )
             .await?;
+            let home_asid = prepared.info.asid.0.clone();
+            if !is_recorded_replay {
+                let open_tasks = state
+                    .tasks
+                    .open_tasks(active_bot_tasks_filter(home_asid.clone()))
+                    .await
+                    .unwrap_or_default();
+                let active_run = crate::orchestration::store::latest_for_caller(
+                    &state.db,
+                    Some(&home_asid),
+                    None,
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|run| !crate::orchestration::attention::finished(&run));
+                if prepared.info.status != AgentSessionStatus::Idle
+                    || !open_tasks.is_empty()
+                    || active_run
+                {
+                    return Err(bot_busy_err(&home_asid));
+                }
+            }
             if let Ok(changed) = crate::orchestration::settings::set_session_switch(
                 &state.db,
                 &prepared.info.agent_id,
-                &prepared.info.asid.0,
+                &home_asid,
                 true,
                 &format!("device:{}", caller.device_id),
             )
@@ -1635,12 +1690,12 @@ pub(crate) async fn start_bot(
                     let _ = state
                         .orchestration_events
                         .send(OrchestrationEvent::SessionSwitch {
-                            asid: prepared.info.asid.0.clone(),
+                            asid: home_asid.clone(),
                             enabled: true,
                         });
                 }
             }
-            (Some(prepared.info.asid.0), prepared.info.directory)
+            (Some(home_asid), prepared.info.directory)
         } else {
             (None, None)
         };
@@ -1656,7 +1711,7 @@ pub(crate) async fn start_bot(
             "computer_ids": body.computer_ids,
             "auto_approve": auto_approve,
         });
-        if let Some(asid) = target_asid {
+        if let Some(ref asid) = target_asid {
             start_json["asid"] = json!(asid);
         }
         if let Some(model) = body.model.filter(|m| !m.trim().is_empty()) {
@@ -1668,12 +1723,14 @@ pub(crate) async fn start_bot(
         if let Some(mode) = body.mode.filter(|m| !m.trim().is_empty()) {
             start_json["mode"] = json!(mode);
         }
-        return crate::orchestration::routes::start_value(
-            state.clone(),
-            headers.clone(),
-            start_json,
-        )
-        .await;
+        let ans =
+            crate::orchestration::routes::start_value(state.clone(), headers.clone(), start_json)
+                .await?;
+        if ans.0.get("routed").and_then(Value::as_str) == Some("plain") {
+            let busy_asid = target_asid.as_deref().unwrap_or("");
+            return Err(bot_busy_err(busy_asid));
+        }
+        return Ok(ans);
     }
 
     // 3. New Independent Project Session · Solo (`resident == false && orchestrate == false`).

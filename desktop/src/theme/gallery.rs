@@ -58,6 +58,13 @@ pub struct IndexEntry {
     pub assets: Option<i64>,
     /// Relative to the base, e.g. `dist/previews/<id>.webp`.
     pub preview: Option<String>,
+    /// Optional publication timestamp (`publishedAt`) from the shared catalogue.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "publishedAt"
+    )]
+    pub published_at: Option<String>,
 }
 
 fn unreadable() -> anyhow::Error {
@@ -134,6 +141,7 @@ pub fn parse_theme_index(text: &str) -> anyhow::Result<Vec<IndexEntry>> {
                 .filter(|a| a.fract() == 0.0 && a.is_finite())
                 .map(|a| a as i64),
             preview: text(row, "preview", 2048),
+            published_at: text(row, "publishedAt", 64),
         });
     }
     Ok(entries)
@@ -685,5 +693,25 @@ mod tests {
         );
         let decoded = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (THUMB_W, THUMB_H));
+    }
+
+    #[test]
+    fn newest_first_index_order_and_published_at_are_preserved_verbatim() {
+        let text = r#"{"format":"muqun-themes-index","themes":[
+            {"id":"vermilion-loop","name":"Vermilion Loop","version":"1.0.0","package":"dist/vermilion-loop.muqun-theme","bytes":100,"publishedAt":"2026-12-29T13:19:50+08:00"},
+            {"id":"neon-relay","name":"Neon Relay","version":"1.0.0","package":"dist/neon-relay.muqun-theme","bytes":120,"publishedAt":"2026-12-29T13:20:27+08:00"},
+            {"id":"acacia-afterglow","name":"Acacia Afterglow","version":"1.0.0","package":"dist/acacia-afterglow.muqun-theme","bytes":90,"publishedAt":"2026-08-01T10:00:00Z"}
+        ]}"#;
+        let entries = parse_theme_index(text).unwrap();
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["vermilion-loop", "neon-relay", "acacia-afterglow"],
+            "gallery must preserve catalogue chronology instead of re-sorting alphabetically"
+        );
+        assert_eq!(
+            entries[0].published_at.as_deref(),
+            Some("2026-12-29T13:19:50+08:00")
+        );
     }
 }

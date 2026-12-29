@@ -1070,10 +1070,14 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
         }
     }
     if child.state == TaskState::IdleUnconfirmed {
-        let bg = super::service::active_cwd_background_processes(
+        let bg = super::service::task_owned_background_processes(
+            state,
+            Some(&child.id),
+            &child.binding,
             child.cwd.as_deref(),
             child.reopened_ms.unwrap_or(child.created_ms),
-        );
+        )
+        .await;
         if !bg.is_empty() {
             let sample = bg[0]
                 .get("command")

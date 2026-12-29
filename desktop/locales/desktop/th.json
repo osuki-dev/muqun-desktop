@@ -1820,5 +1820,10 @@
   "Jelly": "Jelly",
   "Raven": "Raven",
   "Ghost": "Ghost",
-  "Satellite Rabbit": "Satellite Rabbit"
+  "Satellite Rabbit": "Satellite Rabbit",
+  "Turn off New worktree before starting with a Named Bot": "ปิดเวิร์กทรีใหม่ก่อนเริ่มใช้งานด้วย Bot ที่ตั้งชื่อ",
+  "Update this Gateway to use Named Bot modes": "อัปเดต Gateway นี้เพื่อใช้โหมด Bot ที่ตั้งชื่อ",
+  "Enable Shepherd orchestration to start a remote Named Bot": "เปิดใช้งาน Shepherd orchestration เพื่อเริ่ม Bot ระยะไกล",
+  "Could not load full session history": "ไม่สามารถโหลดประวัติเซสชันทั้งหมดได้",
+  "Open the session and load earlier messages before handing over": "เปิดเซสชันและโหลดข้อความก่อนหน้าก่อนทำการส่งต่อ"
 }

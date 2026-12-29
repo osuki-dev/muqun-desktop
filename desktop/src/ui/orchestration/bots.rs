@@ -1183,7 +1183,7 @@ pub(super) fn on_answer(
                         .and_then(|v| v.as_str())
                         .unwrap_or(&s.start_agent)
                         .to_string();
-                    super::gateway::adopt_gateway_coder_session(
+                    super::gateway::adopt_gateway_solo_session(
                         s,
                         &computer,
                         &pending_asid,
