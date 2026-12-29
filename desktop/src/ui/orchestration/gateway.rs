@@ -6,7 +6,7 @@ pub fn gateway_dispatch_available(s: &UiState) -> bool {
     !s.hub_label.is_empty()
 }
 
-fn format_gateway_model_id(model: &ModelRef) -> String {
+pub(super) fn format_gateway_model_id(model: &ModelRef) -> String {
     if model.provider_id.is_empty() {
         model.model_id.clone()
     } else {
@@ -493,7 +493,9 @@ pub fn dispatch_gateway_start_with_computers(
             asid: existing_asid.map(str::to_string),
             computer: None,
             machine: None,
+            bot_id: None,
             explicit_lead: existing_asid.is_none() && coder_model.is_some(),
+            strict_lead: false,
         },
         message,
     )
@@ -523,7 +525,9 @@ pub fn dispatch_gateway_handover_start(
             asid: None,
             computer: None,
             machine,
+            bot_id: None,
             explicit_lead: true,
+            strict_lead: true,
         },
         message,
     )
@@ -542,6 +546,7 @@ pub fn dispatch_gateway_start_from_home(
     attachments: &[String],
     computer_ids: &[String],
     explicit_lead: bool,
+    bot_id: Option<String>,
 ) -> bool {
     let message = ShepherdMessage::new(
         token,
@@ -561,7 +566,9 @@ pub fn dispatch_gateway_start_from_home(
             asid: None,
             computer: None,
             machine: None,
+            bot_id,
             explicit_lead,
+            strict_lead: false,
         },
         message,
     )
@@ -628,9 +635,23 @@ struct StartTarget {
     /// Explicit peer computer name (`Start.machine`) when the Lead itself is
     /// placed on a linked computer.
     machine: Option<String>,
+    /// Optional Named Bot leading this new independent project session.
+    bot_id: Option<String>,
     /// True when the user explicitly chose the agent, model, or effort on Home
     /// (or selected a specific handover target).
     explicit_lead: bool,
+    /// True for explicit session handover: pins `(agent, model, machine)`
+    /// strictly with zero pool machine inheritance or failover to another Lead.
+    strict_lead: bool,
+}
+
+fn norm_start_machine(machine: Option<&str>) -> Option<String> {
+    let trimmed = machine.map(str::trim).filter(|m| !m.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("self") || trimmed.eq_ignore_ascii_case("local") {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
 }
 
 /// How a message request was routed, so that it can go again exactly as it
@@ -640,7 +661,12 @@ enum Route {
     /// A requirement of `run`, typed in `asid`.
     Requirement { asid: String, run: String },
     /// A start, answered back to `pending` (`new-…` from Home).
-    Start { pending: String, target: Target },
+    Start {
+        pending: String,
+        target: Target,
+        machine: Option<String>,
+        strict_lead: bool,
+    },
 }
 
 impl Route {
@@ -709,8 +735,9 @@ enum Failed {
 struct HomeFailed {
     computer: String,
     request: crate::hub::OrchestrationRequest,
-    /// What it was started from: folder, agent, model and mode.
+    /// What it was started from: folder, agent, model, mode and target machine.
     target: Target,
+    machine: Option<String>,
     message: ShepherdMessage,
     /// The request's ticket while a late answer may still come.
     ticket: Option<u64>,
@@ -718,21 +745,37 @@ struct HomeFailed {
 
 impl HomeFailed {
     fn of(out: &Outgoing, ticket: Option<u64>) -> Option<Self> {
-        let Route::Start { target, .. } = &out.route else {
+        let Route::Start {
+            target,
+            machine,
+            strict_lead,
+            ..
+        } = &out.route
+        else {
             return None;
         };
+        if *strict_lead {
+            return None;
+        }
         Some(Self {
             computer: out.computer.clone(),
             request: out.request.clone(),
             target: target.clone(),
+            machine: norm_start_machine(machine.as_deref()),
             message: out.message.clone(),
             ticket,
         })
     }
 
-    /// Whether starting `message` from `target` on `computer` is this
-    /// start again.
-    fn is_again(&self, computer: &str, target: &Target, message: &ShepherdMessage) -> bool {
+    /// Whether starting `message` from `target` on `computer` (and `machine`)
+    /// is this start again.
+    fn is_again(
+        &self,
+        computer: &str,
+        target: &Target,
+        machine: Option<&str>,
+        message: &ShepherdMessage,
+    ) -> bool {
         let (
             Target::New {
                 agent,
@@ -753,6 +796,7 @@ impl HomeFailed {
             return false;
         };
         self.computer == computer
+            && self.machine == norm_start_machine(machine)
             && self.message.text == message.text
             && self.message.attachments == message.attachments
             && self.message.computer_ids == message.computer_ids
@@ -796,6 +840,12 @@ pub struct Intake {
     /// Computers whose gateway supports persistent resident Bot sessions
     /// (`agent_orchestration_bot_sessions_v1`).
     bot_sessions: HashSet<String>,
+    /// Computers whose gateway supports custom Bot avatars
+    /// (`agent_orchestration_bot_avatars_v1`).
+    bot_avatars: HashSet<String>,
+    /// Computers whose gateway supports flexible Named Bot modes
+    /// (`agent_orchestration_bot_modes_v1`).
+    bot_modes: HashSet<String>,
     /// Computers whose gateway does not start runs at all: messages there
     /// go as typed until it reports again.
     no_orchestration: HashSet<String>,
@@ -846,6 +896,8 @@ pub fn note_gateway_capabilities(
             &mut intake.bot_sessions,
             crate::hub::BOT_SESSIONS_CAPABILITY,
         ),
+        (&mut intake.bot_avatars, crate::hub::BOT_AVATARS_CAPABILITY),
+        (&mut intake.bot_modes, crate::hub::BOT_MODES_CAPABILITY),
     ] {
         if has(name) {
             known.insert(key.clone());
@@ -867,6 +919,21 @@ pub(crate) fn gateway_lacks_bot_sessions(s: &UiState, computer: &str) -> bool {
     let key = crate::config::normalize_active_computer(computer);
     s.orchestration.intake.reported.contains(&key)
         && !s.orchestration.intake.bot_sessions.contains(&key)
+}
+
+/// Whether `computer`'s gateway has reported its capabilities and lacks
+/// custom Bot avatars (`agent_orchestration_bot_avatars_v1`).
+pub(crate) fn gateway_lacks_bot_avatars(s: &UiState, computer: &str) -> bool {
+    let key = crate::config::normalize_active_computer(computer);
+    s.orchestration.intake.reported.contains(&key)
+        && !s.orchestration.intake.bot_avatars.contains(&key)
+}
+
+/// Whether `computer`'s gateway advertises flexible Named Bot modes
+/// (`agent_orchestration_bot_modes_v1`).
+pub(crate) fn gateway_has_bot_modes(s: &UiState, computer: &str) -> bool {
+    let key = crate::config::normalize_active_computer(computer);
+    s.orchestration.intake.bot_modes.contains(&key)
 }
 
 /// Whether `computer`'s gateway is known to route messages itself.
@@ -1250,6 +1317,7 @@ fn fail_home_start(
         s.cleanup_pending_start();
     } else {
         // Another computer is shown: the text goes back where it was typed.
+        let handover_source = super::live::settle_in_flight_handover(s, token, false);
         let current = s.current_computer().to_string();
         match s
             .computer_data
@@ -1260,13 +1328,15 @@ fn fail_home_start(
                 let text = drop_placeholder(data, pending)
                     .and_then(|echoes| echoes.into_iter().next())
                     .map(|echo| echo.text);
-                if let Some(text) = text {
-                    if data
-                        .start_draft
-                        .as_ref()
-                        .is_none_or(|d| d.text.trim().is_empty())
-                    {
-                        data.start_draft = Some(rune::TextEdit::new(text));
+                if handover_source.is_none() {
+                    if let Some(text) = text {
+                        if data
+                            .start_draft
+                            .as_ref()
+                            .is_none_or(|d| d.text.trim().is_empty())
+                        {
+                            data.start_draft = Some(rune::TextEdit::new(text));
+                        }
                     }
                 }
             }
@@ -1391,7 +1461,9 @@ fn start_in_session(s: &mut UiState, asid: &str, message: ShepherdMessage) -> bo
         asid: Some(asid.to_string()),
         computer: None,
         machine: None,
+        bot_id: None,
         explicit_lead: false,
+        strict_lead: false,
     };
     send_start(s, start, message)
 }
@@ -1461,17 +1533,19 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
     };
     // The same start made again from Home after a failure is the same
     // message: it goes as the same request.
-    let again = match start.asid {
-        None => s
+    let again = match (start.asid.as_ref(), start.strict_lead) {
+        (None, false) => s
             .orchestration
             .intake
             .home_failed
-            .take_if(|f| f.is_again(&computer, &target, &message)),
-        Some(_) => None,
+            .take_if(|f| f.is_again(&computer, &target, start.machine.as_deref(), &message)),
+        _ => None,
     };
     let route = Route::Start {
         pending: start.pending.clone(),
         target,
+        machine: start.machine.clone(),
+        strict_lead: start.strict_lead,
     };
     if let Some(again) = again {
         if let Some(old) = again.ticket {
@@ -1513,11 +1587,15 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
         body["variant"] = serde_json::json!(lead_model.and_then(|m| m.variant));
         body["reviewer"] = build_reviewer_spec_json(s, &reviewer);
         body["max_review_rounds"] = serde_json::json!(effective_max_rounds(s, asid));
-        body["auto_failover"] = serde_json::json!(effective_auto_failover(s, asid));
+        body["auto_failover"] =
+            serde_json::json!(!start.strict_lead && effective_auto_failover(s, asid));
         body["auto_review"] = serde_json::json!(effective_auto_review(s, asid));
     } else if start.asid.is_none() && start.explicit_lead {
         if !start.agent.trim().is_empty() {
             body["preferred_coordinator"] = serde_json::json!(start.agent);
+        }
+        if start.strict_lead {
+            body["strict_preferred_coordinator"] = serde_json::json!(true);
         }
         if let Some(m) = start.model.as_ref() {
             body["model"] = serde_json::json!(format_gateway_model_id(m));
@@ -1525,6 +1603,14 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
                 body["variant"] = serde_json::json!(v);
             }
         }
+    }
+    if let Some(bot_id) = start
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        body["bot_id"] = serde_json::json!(bot_id);
     }
     if let Some(machine) = start
         .machine
@@ -2139,7 +2225,7 @@ fn session_stub(
 /// that computer whenever the answer comes, and opened only when that
 /// computer is the one shown.
 #[allow(clippy::too_many_arguments)]
-fn adopt_gateway_coder_session(
+pub(crate) fn adopt_gateway_coder_session(
     s: &mut UiState,
     computer: &str,
     pending_asid: &str,
@@ -2529,6 +2615,7 @@ pub fn on_gateway_orchestration(
     }
 
     if let Some((pending_asid, token)) = pending_start {
+        let _ = super::live::settle_in_flight_handover(s, token, true);
         let run_id = payload
             .pointer("/run/id")
             .and_then(|v| v.as_str())

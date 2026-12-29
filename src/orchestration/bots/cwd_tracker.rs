@@ -2030,6 +2030,7 @@ mod tests {
                     machine: None,
                 },
                 fallback: vec![],
+                default_shepherd: false,
             })
             .unwrap(),
             "dev-1",

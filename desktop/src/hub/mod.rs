@@ -43,6 +43,15 @@ pub const TIMELINE_GROUPS_CAPABILITY: &str = "agent_timeline_groups_v1";
 /// sessions (`/api/orchestrations/bots/{id}/{open,dispatch}`).
 pub const BOT_SESSIONS_CAPABILITY: &str = "agent_orchestration_bot_sessions_v1";
 
+/// Capability advertised by Gateways implementing custom Named Bot avatars
+/// (`/api/orchestrations/bots/{id}/avatar*`).
+pub const BOT_AVATARS_CAPABILITY: &str = "agent_orchestration_bot_avatars_v1";
+
+/// Capability advertised by Gateways implementing flexible Named Bot modes
+/// (`default_shepherd`, `persona_asids`, `POST /api/orchestrations/bots/{id}/start`,
+/// and `Start.bot_id` Shepherd Lead support).
+pub const BOT_MODES_CAPABILITY: &str = "agent_orchestration_bot_modes_v1";
+
 /// Copyable shell command shown when a Gateway must be upgraded manually once.
 pub const REMOTE_GATEWAY_MANUAL_UPGRADE_CMD: &str = "curl -fsSL https://muqun.dev/gateway.sh | sh";
 

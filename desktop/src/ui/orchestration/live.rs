@@ -1014,6 +1014,14 @@ pub struct PendingHandover {
     pub reason_kind: SwitchReasonKind,
 }
 
+#[derive(Debug, Clone)]
+pub struct InFlightHandover {
+    pub source_asid: String,
+    pub prev_name: String,
+    pub next_name: String,
+    pub reason_kind: SwitchReasonKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoverCandidate {
     pub role: MaoRole,
@@ -1542,6 +1550,10 @@ pub fn handover_menu_candidates_for_session(
             });
         }
     }
+    // Stable-partition routable candidates ahead of disabled unroutable remote
+    // pool entries so `.take(4)` in context menus never hides healthy local
+    // fallbacks behind offline remotes.
+    out.sort_by_key(|c| !c.routable);
     out
 }
 
@@ -1892,6 +1904,15 @@ fn execute_session_handover(
     s.orchestration
         .dismissed_quota_banners
         .insert(asid.to_string());
+    s.orchestration.in_flight_handovers.insert(
+        token,
+        InFlightHandover {
+            source_asid: asid.to_string(),
+            prev_name: prev_name.clone(),
+            next_name: next_name.clone(),
+            reason_kind,
+        },
+    );
     let title = if info.title.trim().is_empty() {
         concise_excerpt(&first_goal, 40)
     } else {
@@ -1931,16 +1952,38 @@ fn execute_session_handover(
             auto_approve: is_session_mao_enabled(s, asid),
         }));
     }
-    let toast_title = if reason_kind == SwitchReasonKind::Manual {
-        tr(s.cfg.general.language, "Handed over to another agent")
-    } else {
-        tr(s.cfg.general.language, "Switched to backup agent")
-    };
+    let toast_title = tr(s.cfg.general.language, "Handing over to another agent…");
     s.notify(
         ToastLevel::Info,
         toast_title,
         Some(format!("{prev_name} → {next_name}")),
     );
+}
+
+pub(crate) fn settle_in_flight_handover(
+    s: &mut UiState,
+    token: u64,
+    accepted: bool,
+) -> Option<String> {
+    let in_flight = s.orchestration.in_flight_handovers.remove(&token)?;
+    if accepted {
+        let toast_title = if in_flight.reason_kind == SwitchReasonKind::Manual {
+            tr(s.cfg.general.language, "Handed over to another agent")
+        } else {
+            tr(s.cfg.general.language, "Switched to backup agent")
+        };
+        s.notify(
+            ToastLevel::Info,
+            toast_title,
+            Some(format!("{} → {}", in_flight.prev_name, in_flight.next_name)),
+        );
+        None
+    } else {
+        s.orchestration
+            .dismissed_quota_banners
+            .remove(&in_flight.source_asid);
+        Some(in_flight.source_asid)
+    }
 }
 
 pub(super) fn quota_exhausted_banner_for(

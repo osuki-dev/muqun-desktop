@@ -3569,15 +3569,17 @@ fn mount_popup(
                 .child(super::agents::mark(agent_id, 15.0, k.dark))
                 .a11y_hidden()
         } else if let Some(bot_id) = id.strip_prefix("b:") {
-            let agent = mention_bots(s, slot)
+            if let Some(bot) = mention_bots(s, slot)
                 .into_iter()
                 .find(|bot| bot.id == bot_id)
-                .map(|bot| bot.spec.agent)
-                .unwrap_or_else(|| "agent".into());
-            el().size(16.0, 16.0)
-                .center()
-                .child(super::agents::mark(&agent, 15.0, k.dark))
-                .a11y_hidden()
+            {
+                super::orchestration::bots::bot_avatar_circle(s, k, &bot, 16.0).a11y_hidden()
+            } else {
+                el().size(16.0, 16.0)
+                    .center()
+                    .child(super::agents::mark("agent", 15.0, k.dark))
+                    .a11y_hidden()
+            }
         } else if let Some(rest) = id.strip_prefix("ss:") {
             let (asid, _) = rest.split_once('|').unwrap_or((rest, ""));
             let session_agent = s

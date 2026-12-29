@@ -5,7 +5,10 @@
 
 use rusqlite::{params, OptionalExtension};
 
-use super::{distinct_fallback, name_key, Bot, BotPatch, NewBot, MAX_BOTS};
+use super::{
+    avatar::{AvatarCrop, BotAvatar, PreparedAvatar, StoredAvatarBytes},
+    distinct_fallback, name_key, Bot, BotPatch, NewBot, MAX_BOTS,
+};
 use crate::orchestration::ReviewerSpec;
 use crate::platform::store::sqlite::{Migration, SqliteStore};
 
@@ -71,6 +74,27 @@ INSERT OR IGNORE INTO bot_name_aliases(bot_id, name_key)
 SELECT id, name_key FROM bots;
 CREATE INDEX bot_homes_by_asid ON bot_homes(asid);
 CREATE INDEX bot_sessions_by_asid ON bot_sessions(asid);",
+        "CREATE TABLE bot_avatars(
+     bot_id TEXT PRIMARY KEY,
+     original_mime TEXT NOT NULL,
+     original_bytes BLOB NOT NULL,
+     original_sha256 TEXT NOT NULL,
+     original_width INTEGER NOT NULL,
+     original_height INTEGER NOT NULL,
+     crop_x REAL NOT NULL,
+     crop_y REAL NOT NULL,
+     crop_size REAL NOT NULL,
+     rendered_mime TEXT NOT NULL,
+     rendered_bytes BLOB NOT NULL,
+     rendered_sha256 TEXT NOT NULL,
+     updated_ms INTEGER NOT NULL);
+ALTER TABLE bots ADD COLUMN default_shepherd INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE bot_persona_sessions(
+     asid TEXT PRIMARY KEY,
+     bot_id TEXT NOT NULL,
+     agent_id TEXT NOT NULL,
+     created_ms INTEGER NOT NULL);
+CREATE INDEX bot_persona_sessions_by_bot ON bot_persona_sessions(bot_id);",
     ],
 };
 
@@ -130,12 +154,90 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
         role: row.get(2)?,
         spec: json_column(3, row.get(3)?)?,
         fallback: json_column(4, row.get(4)?)?,
+        default_shepherd: false,
         rev: row.get::<_, i64>(5)? as u64,
         updated_ms: row.get::<_, i64>(6)? as u64,
         active_asid: None,
         active_agent: None,
         backing_asids: Vec::new(),
+        persona_asids: Vec::new(),
+        avatar: None,
     })
+}
+
+fn has_default_shepherd_column(db: &rusqlite::Connection) -> bool {
+    let Ok(mut stmt) = db.prepare("PRAGMA table_info(bots)") else {
+        return false;
+    };
+    let found = match stmt.query_map([], |r| r.get::<_, String>(1)) {
+        Ok(rows) => rows.flatten().any(|col| col == "default_shepherd"),
+        Err(_) => false,
+    };
+    found
+}
+
+fn has_bot_persona_sessions_table(db: &rusqlite::Connection) -> bool {
+    db.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_persona_sessions' LIMIT 1",
+        [],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn has_bot_avatars_table(db: &rusqlite::Connection) -> bool {
+    db.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_avatars' LIMIT 1",
+        [],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn read_avatar_meta(
+    db: &rusqlite::Connection,
+    bot_id: &str,
+) -> rusqlite::Result<Option<BotAvatar>> {
+    if !has_bot_avatars_table(db) {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT rendered_sha256, original_sha256, rendered_mime, original_mime,
+                original_width, original_height, crop_x, crop_y, crop_size
+         FROM bot_avatars WHERE bot_id=?1",
+        [bot_id],
+        |r| {
+            let sha256: String = r.get(0)?;
+            let original_sha256: String = r.get(1)?;
+            let mime: String = r.get(2)?;
+            let original_mime: String = r.get(3)?;
+            let original_width = r.get::<_, i64>(4)?.max(1) as u32;
+            let original_height = r.get::<_, i64>(5)?.max(1) as u32;
+            let crop = AvatarCrop {
+                x: r.get::<_, f64>(6)? as f32,
+                y: r.get::<_, f64>(7)? as f32,
+                size: r.get::<_, f64>(8)? as f32,
+            };
+            let url = BotAvatar::avatar_url(bot_id, &sha256);
+            Ok(BotAvatar {
+                sha256,
+                original_sha256,
+                mime,
+                original_mime,
+                original_width,
+                original_height,
+                crop,
+                url,
+            })
+        },
+    )
+    .optional()
 }
 
 fn legacy_bot_task_sessions(
@@ -261,6 +363,30 @@ fn hydrate(db: &rusqlite::Connection, mut bot: Bot) -> rusqlite::Result<Bot> {
         }
     }
     bot.backing_asids = backing;
+    if has_default_shepherd_column(db) {
+        bot.default_shepherd = db
+            .query_row(
+                "SELECT default_shepherd FROM bots WHERE id=?1",
+                [&bot.id],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .optional()?
+            .unwrap_or(false);
+    }
+    if has_bot_persona_sessions_table(db) {
+        let mut stmt = db.prepare(
+            "SELECT asid FROM bot_persona_sessions WHERE bot_id=?1 ORDER BY created_ms DESC, asid ASC",
+        )?;
+        let mut personas = Vec::new();
+        for item in stmt.query_map([&bot.id], |r| r.get::<_, String>(0))? {
+            let asid = item?;
+            if !bot.backing_asids.contains(&asid) && !personas.contains(&asid) {
+                personas.push(asid);
+            }
+        }
+        bot.persona_asids = personas;
+    }
+    bot.avatar = read_avatar_meta(db, &bot.id)?;
     Ok(bot)
 }
 
@@ -279,24 +405,47 @@ fn by(db: &rusqlite::Connection, column: &str, value: &str) -> rusqlite::Result<
 }
 
 fn save(db: &rusqlite::Connection, bot: &Bot, key: &str, by: &str) -> anyhow::Result<()> {
-    db.execute(
-        "INSERT INTO bots(id,name,name_key,role,spec,fallback,rev,updated_ms,updated_by)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
-         ON CONFLICT(id) DO UPDATE SET name=excluded.name, name_key=excluded.name_key,
-           role=excluded.role, spec=excluded.spec, fallback=excluded.fallback, rev=excluded.rev,
-           updated_ms=excluded.updated_ms, updated_by=excluded.updated_by",
-        params![
-            bot.id,
-            bot.name,
-            key,
-            bot.role,
-            serde_json::to_string(&bot.spec)?,
-            serde_json::to_string(&bot.fallback)?,
-            bot.rev as i64,
-            bot.updated_ms as i64,
-            by,
-        ],
-    )?;
+    if has_default_shepherd_column(db) {
+        db.execute(
+            "INSERT INTO bots(id,name,name_key,role,spec,fallback,default_shepherd,rev,updated_ms,updated_by)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, name_key=excluded.name_key,
+               role=excluded.role, spec=excluded.spec, fallback=excluded.fallback,
+               default_shepherd=excluded.default_shepherd, rev=excluded.rev,
+               updated_ms=excluded.updated_ms, updated_by=excluded.updated_by",
+            params![
+                bot.id,
+                bot.name,
+                key,
+                bot.role,
+                serde_json::to_string(&bot.spec)?,
+                serde_json::to_string(&bot.fallback)?,
+                i64::from(bot.default_shepherd),
+                bot.rev as i64,
+                bot.updated_ms as i64,
+                by,
+            ],
+        )?;
+    } else {
+        db.execute(
+            "INSERT INTO bots(id,name,name_key,role,spec,fallback,rev,updated_ms,updated_by)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, name_key=excluded.name_key,
+               role=excluded.role, spec=excluded.spec, fallback=excluded.fallback, rev=excluded.rev,
+               updated_ms=excluded.updated_ms, updated_by=excluded.updated_by",
+            params![
+                bot.id,
+                bot.name,
+                key,
+                bot.role,
+                serde_json::to_string(&bot.spec)?,
+                serde_json::to_string(&bot.fallback)?,
+                bot.rev as i64,
+                bot.updated_ms as i64,
+                by,
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -351,6 +500,7 @@ pub(crate) async fn create(
         let bot = Bot {
             id: format!("b_{}", uuid::Uuid::new_v4().simple()),
             fallback: distinct_fallback(&new.spec, new.fallback),
+            default_shepherd: new.default_shepherd,
             name: new.name,
             role: new.role,
             spec: new.spec,
@@ -359,6 +509,8 @@ pub(crate) async fn create(
             active_asid: None,
             active_agent: None,
             backing_asids: Vec::new(),
+            persona_asids: Vec::new(),
+            avatar: None,
         };
         save(&tx, &bot, &key, &by_device)?;
         tx.execute(
@@ -393,17 +545,21 @@ pub(crate) async fn update(
             name: patch.name.unwrap_or_else(|| stored.name.clone()),
             role: patch.role.unwrap_or_else(|| stored.role.clone()),
             fallback: distinct_fallback(&spec, fallback),
+            default_shepherd: patch.default_shepherd.unwrap_or(stored.default_shepherd),
             spec,
             rev: stored.rev + 1,
             updated_ms: crate::tasks::domain::now_ms(),
             active_asid: stored.active_asid.clone(),
             active_agent: stored.active_agent.clone(),
             backing_asids: stored.backing_asids.clone(),
+            persona_asids: stored.persona_asids.clone(),
+            avatar: stored.avatar.clone(),
         };
         let same = next.name == stored.name
             && next.role == stored.role
             && next.spec == stored.spec
-            && next.fallback == stored.fallback;
+            && next.fallback == stored.fallback
+            && next.default_shepherd == stored.default_shepherd;
         if same {
             return Ok(Wrote::Unchanged(stored));
         }
@@ -453,11 +609,185 @@ pub(crate) async fn delete(
         tx.execute("DELETE FROM bot_pending_handoffs WHERE bot_id=?1", [&id])?;
         tx.execute("DELETE FROM bot_name_aliases WHERE bot_id=?1", [&id])?;
         tx.execute("DELETE FROM bot_dispatch_queue WHERE bot_id=?1", [&id])?;
+        if has_bot_avatars_table(&tx) {
+            tx.execute("DELETE FROM bot_avatars WHERE bot_id=?1", [&id])?;
+        }
+        if has_bot_persona_sessions_table(&tx) {
+            tx.execute("DELETE FROM bot_persona_sessions WHERE bot_id=?1", [&id])?;
+        }
         tx.commit()?;
         Ok(Wrote::Deleted(Bot {
             rev: stored.rev + 1,
             ..stored
         }))
+    })
+    .await
+}
+
+/// Bind an independent project session `asid` (Shepherd-orchestrated or solo)
+/// to Named Bot `bot_id` without replacing its persistent resident `bot_homes`
+/// session, so project lists keep the session under its repo while UI surfaces
+/// display the Bot's identity and custom avatar.
+pub(crate) async fn record_persona_session(
+    db: &SqliteStore,
+    bot_id: &str,
+    agent_id: &str,
+    asid: &str,
+) -> anyhow::Result<Option<Bot>> {
+    let (bot_id, agent_id, asid) = (bot_id.to_owned(), agent_id.to_owned(), asid.to_owned());
+    db.call(move |db| {
+        if asid.trim().is_empty() || !has_bot_persona_sessions_table(db) {
+            return Ok(by(db, "id", &bot_id)?);
+        }
+        let tx = db.transaction()?;
+        let now = crate::tasks::domain::now_ms() as i64;
+        tx.execute(
+            "INSERT OR REPLACE INTO bot_persona_sessions(asid, bot_id, agent_id, created_ms)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![asid, bot_id, agent_id, now],
+        )?;
+        let hydrated = by(&tx, "id", &bot_id)?;
+        tx.commit()?;
+        Ok(hydrated)
+    })
+    .await
+}
+
+/// Atomically store or replace `bot_id`'s custom avatar, incrementing `bots.rev`.
+pub(crate) async fn set_avatar(
+    db: &SqliteStore,
+    id: &str,
+    prepared: PreparedAvatar,
+    base_rev: Option<u64>,
+    by_device: &str,
+) -> anyhow::Result<Wrote> {
+    let (id, by_device) = (id.to_owned(), by_device.to_owned());
+    db.call(move |db| {
+        let tx = db.transaction()?;
+        let Some(stored) = by(&tx, "id", &id)? else {
+            return Ok(Wrote::NotFound);
+        };
+        if base_rev.is_some_and(|base| base != stored.rev) {
+            return Ok(Wrote::Conflict(stored));
+        }
+        let unchanged = stored.avatar.as_ref().is_some_and(|cur| {
+            cur.sha256 == prepared.rendered_sha256
+                && cur.original_sha256 == prepared.original_sha256
+                && cur.crop == prepared.crop
+        });
+        if unchanged {
+            return Ok(Wrote::Unchanged(stored));
+        }
+        let now = crate::tasks::domain::now_ms();
+        tx.execute(
+            "INSERT INTO bot_avatars(
+                 bot_id, original_mime, original_bytes, original_sha256,
+                 original_width, original_height, crop_x, crop_y, crop_size,
+                 rendered_mime, rendered_bytes, rendered_sha256, updated_ms
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(bot_id) DO UPDATE SET
+                 original_mime=excluded.original_mime,
+                 original_bytes=excluded.original_bytes,
+                 original_sha256=excluded.original_sha256,
+                 original_width=excluded.original_width,
+                 original_height=excluded.original_height,
+                 crop_x=excluded.crop_x,
+                 crop_y=excluded.crop_y,
+                 crop_size=excluded.crop_size,
+                 rendered_mime=excluded.rendered_mime,
+                 rendered_bytes=excluded.rendered_bytes,
+                 rendered_sha256=excluded.rendered_sha256,
+                 updated_ms=excluded.updated_ms",
+            params![
+                id,
+                prepared.original_mime,
+                prepared.original_bytes,
+                prepared.original_sha256,
+                prepared.original_width as i64,
+                prepared.original_height as i64,
+                prepared.crop.x as f64,
+                prepared.crop.y as f64,
+                prepared.crop.size as f64,
+                prepared.rendered_mime,
+                prepared.rendered_bytes,
+                prepared.rendered_sha256,
+                now as i64,
+            ],
+        )?;
+        let next_rev = stored.rev + 1;
+        tx.execute(
+            "UPDATE bots SET rev=?1, updated_ms=?2, updated_by=?3 WHERE id=?4",
+            params![next_rev as i64, now as i64, by_device, id],
+        )?;
+        let updated = by(&tx, "id", &id)?
+            .ok_or_else(|| anyhow::anyhow!("Bot vanished during avatar update"))?;
+        tx.commit()?;
+        Ok(Wrote::Changed(updated))
+    })
+    .await
+}
+
+/// Remove `bot_id`'s custom avatar (falling back to name initial), bumping `rev`
+/// when an avatar was present.
+pub(crate) async fn delete_avatar(
+    db: &SqliteStore,
+    id: &str,
+    base_rev: Option<u64>,
+    by_device: &str,
+) -> anyhow::Result<Wrote> {
+    let (id, by_device) = (id.to_owned(), by_device.to_owned());
+    db.call(move |db| {
+        let tx = db.transaction()?;
+        let Some(stored) = by(&tx, "id", &id)? else {
+            return Ok(Wrote::NotFound);
+        };
+        if base_rev.is_some_and(|base| base != stored.rev) {
+            return Ok(Wrote::Conflict(stored));
+        }
+        if stored.avatar.is_none() || !has_bot_avatars_table(&tx) {
+            return Ok(Wrote::Unchanged(stored));
+        }
+        tx.execute("DELETE FROM bot_avatars WHERE bot_id=?1", [&id])?;
+        let now = crate::tasks::domain::now_ms();
+        let next_rev = stored.rev + 1;
+        tx.execute(
+            "UPDATE bots SET rev=?1, updated_ms=?2, updated_by=?3 WHERE id=?4",
+            params![next_rev as i64, now as i64, by_device, id],
+        )?;
+        let updated = by(&tx, "id", &id)?
+            .ok_or_else(|| anyhow::anyhow!("Bot vanished during avatar removal"))?;
+        tx.commit()?;
+        Ok(Wrote::Changed(updated))
+    })
+    .await
+}
+
+/// Read stored avatar image bytes (`original = true` for preserved source bytes,
+/// `false` for the square PNG derivative).
+pub(crate) async fn get_avatar_bytes(
+    db: &SqliteStore,
+    id: &str,
+    original: bool,
+) -> anyhow::Result<Option<StoredAvatarBytes>> {
+    let id = id.to_owned();
+    db.call(move |db| {
+        if !has_bot_avatars_table(db) {
+            return Ok(None);
+        }
+        let sql = if original {
+            "SELECT original_sha256, original_mime, original_bytes FROM bot_avatars WHERE bot_id=?1"
+        } else {
+            "SELECT rendered_sha256, rendered_mime, rendered_bytes FROM bot_avatars WHERE bot_id=?1"
+        };
+        Ok(db
+            .query_row(sql, [&id], |r| {
+                Ok(StoredAvatarBytes {
+                    sha256: r.get(0)?,
+                    mime: r.get(1)?,
+                    bytes: r.get(2)?,
+                })
+            })
+            .optional()?)
     })
     .await
 }

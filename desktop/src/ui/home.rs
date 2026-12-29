@@ -134,7 +134,14 @@ pub fn submit_start(s: &mut UiState) {
         Some((crate::hub::HandoffTarget::Agent { agent_id, .. }, _)) => Some(agent_id.clone()),
         _ => None,
     };
+    let selected_start_bot = s.start_bot_id.as_deref().and_then(|bid| {
+        super::orchestration::bots::listed(s, s.current_computer())
+            .iter()
+            .find(|b| b.id == bid)
+            .cloned()
+    });
     let explicit_lead = mentioned_agent.is_some()
+        || selected_start_bot.is_some()
         || s.start_agent_explicit
         || s.start_model_explicit
         || s.start_model.is_some();
@@ -248,6 +255,7 @@ pub fn submit_start(s: &mut UiState) {
     if is_prompt && (!prompt.trim().is_empty() || !staged_files.is_empty()) {
         s.echo_sent(&pending_asid, token, prompt.clone(), &staged_files, None);
     }
+    let selected_bot_id = selected_start_bot.as_ref().map(|b| b.id.clone());
     let gateway_mao = mao_active
         && !worktree
         && is_prompt
@@ -263,7 +271,28 @@ pub fn submit_start(s: &mut UiState) {
             &attachments,
             &computer_ids,
             explicit_lead,
+            selected_bot_id.clone(),
         );
+    let gateway_bot_solo = !gateway_mao
+        && !mao_active
+        && !worktree
+        && is_prompt
+        && selected_bot_id.as_deref().is_some_and(|bid| {
+            let curr = s.current_computer().to_owned();
+            super::orchestration::bots::start_solo_project_bot_session(
+                s,
+                &curr,
+                bid,
+                &pending_asid,
+                token,
+                &prompt,
+                &cwd.display().to_string(),
+                model.as_ref(),
+                mode.as_deref(),
+                &attachments,
+                &computer_ids,
+            )
+        });
     s.pending_start = Some((pending_asid.clone(), token));
     s.tiles_restored = true;
     if let Some(i) = s
@@ -281,7 +310,7 @@ pub fn submit_start(s: &mut UiState) {
         .or_default()
         .earlier_exhausted = true;
 
-    if !gateway_mao {
+    if !gateway_mao && !gateway_bot_solo {
         let computer_ids = composer::prompt_wire_computer_ids(s, Slot::Start, computer_ids);
         s.send(Command::Compose(ComposeCommand::Submit {
             token,
@@ -307,6 +336,7 @@ pub(super) fn pick_agent(s: &mut UiState, id: String) {
     }
     s.completions.clear();
     s.send(Command::LoadProjects { agent: id.clone() });
+    s.start_bot_id = None;
     s.start_agent = id;
     s.start_agent_explicit = true;
     s.start_model = None;
@@ -314,6 +344,36 @@ pub(super) fn pick_agent(s: &mut UiState, id: String) {
     s.start_mode = None;
     s.start_catalog = None;
     s.menu = None;
+    s.refresh_start_catalog();
+}
+
+pub(super) fn pick_bot(s: &mut UiState, bot_id: String) {
+    let curr = s.current_computer().to_owned();
+    let Some(bot) = super::orchestration::bots::listed(s, &curr)
+        .iter()
+        .find(|b| b.id == bot_id)
+        .cloned()
+    else {
+        return;
+    };
+    let agent_id = bot.spec.agent.clone();
+    if !s.start_cwd_explicit {
+        s.start_cwd =
+            rune::TextEdit::new(s.start_default_directory(&agent_id).display().to_string());
+    }
+    s.completions.clear();
+    s.send(Command::LoadProjects {
+        agent: agent_id.clone(),
+    });
+    s.start_bot_id = Some(bot.id.clone());
+    s.start_agent = agent_id;
+    s.start_agent_explicit = true;
+    s.start_model = super::orchestration::bots::spec_role(&bot.spec).and_then(|r| r.model);
+    s.start_model_explicit = s.start_model.is_some();
+    s.start_mode = None;
+    s.start_catalog = None;
+    s.menu = None;
+    super::orchestration::set_start_enabled(s, bot.default_shepherd);
     s.refresh_start_catalog();
 }
 
@@ -385,10 +445,21 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             );
     }
     let open = s.menu == Some(OpenMenu::StartAgents);
-    let selected = super::agents::name(&s.start_agent, &s.agents);
-    let agent_id = s.start_agent.clone();
-    let dark = s.dark;
-    let arrow = super::art::directional_arrow(
+    let curr_comp = s.current_computer();
+    let home_bots = super::orchestration::bots::listed(s, curr_comp);
+    let active_bot = s
+        .start_bot_id
+        .as_deref()
+        .and_then(|bid| home_bots.iter().find(|b| b.id == bid));
+    let selected = match active_bot {
+        Some(bot) => bot.name.clone(),
+        None => super::agents::name(&s.start_agent, &s.agents),
+    };
+    let lead_el = match active_bot {
+        Some(bot) => super::orchestration::bots::bot_avatar_circle(s, k, bot, composer::AGENT_ICON),
+        None => super::agents::mark(&s.start_agent, composer::AGENT_ICON, s.dark),
+    };
+    let arrow = super::art::directional_disclosure(
         s,
         k,
         12.0,
@@ -405,7 +476,7 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             row()
                 .gap(8.0)
                 .center_y()
-                .child(super::agents::mark(&agent_id, composer::AGENT_ICON, dark))
+                .child(lead_el)
                 .child(text(selected).font(font).color(ink))
                 .child(arrow)
         })
@@ -432,13 +503,33 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .placement(rune_kit::Placement::TopStart)
         .trigger(trigger)
         .open(open)
-        .min_width(220.0)
+        .min_width(230.0)
         .on_close(|s: &mut UiState| s.menu = None);
+    if !home_bots.is_empty() {
+        menu = menu.group_label(tr_ref(language, "Bots"));
+        for bot in home_bots {
+            let bid = bot.id.clone();
+            let is_picked = s.start_bot_id.as_deref() == Some(bid.as_str());
+            let mut item = rune_kit::MenuItem::new(bot.name.clone())
+                .lead(super::orchestration::bots::bot_avatar_circle(
+                    s, k, bot, 16.0,
+                ))
+                .checked(is_picked)
+                .on_select(move |s: &mut UiState| pick_bot(s, bid.clone()));
+            if bot.default_shepherd {
+                item = item.description("Shepherd");
+            }
+            menu = menu.item(item);
+        }
+        menu = menu.separator().group_label(tr_ref(language, "Agents"));
+    }
     for agent in usable {
         let id = agent.id;
+        let is_picked = s.start_bot_id.is_none() && s.start_agent == id;
         menu = menu.item(
             rune_kit::MenuItem::new(super::agents::name(&id, &s.agents))
                 .lead(super::agents::mark(&id, 15.0, s.dark))
+                .checked(is_picked)
                 .on_select(move |s: &mut UiState| pick_agent(s, id.clone())),
         );
     }
@@ -1042,7 +1133,7 @@ fn start_computer(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             None => k.c.icon_muted,
         },
     };
-    let arrow = super::art::directional_arrow(
+    let arrow = super::art::directional_disclosure(
         s,
         k,
         10.0,
@@ -1053,6 +1144,13 @@ fn start_computer(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         },
         k.c.icon_muted,
     );
+    let comp_icon = super::art::icon_or_glyph(
+        s,
+        "home.computer",
+        &super::parts::glyphs::COMPUTER,
+        14.0,
+        status_color,
+    );
     let trigger = Button::new(label.clone())
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -1061,7 +1159,7 @@ fn start_computer(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             row()
                 .gap(6.0)
                 .center_y()
-                .child(rune::icon(&super::parts::glyphs::COMPUTER, 14.0).color(status_color))
+                .child(comp_icon.clone())
                 .child(
                     text(super::timeline::clip(&label, 20))
                         .font(font)

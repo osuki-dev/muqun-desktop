@@ -408,8 +408,13 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                 } else {
                     s.agent_name(&info.agent_id)
                 };
+                let tile_identity =
+                    match super::orchestration::bots::bot_for_asid(s, &tile_comp, asid) {
+                        Some(bot) => super::orchestration::bots::bot_avatar_circle(s, k, bot, 16.0),
+                        None => super::agents::mark(&info.agent_id, 14.0, k.dark),
+                    };
                 head = head
-                    .child(super::agents::mark(&info.agent_id, 14.0, k.dark).a11y_hidden())
+                    .child(tile_identity.a11y_hidden())
                     .child(
                         look.legible_text(
                             k,
@@ -1432,7 +1437,13 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
                     s.tile_pick_selected = idx;
                 })
                 .on_press(move |s: &mut UiState| fill_tile_on(s, i, &pick_comp, &asid))
-                .child(super::agents::mark(&info.agent_id, 16.0, s.dark).a11y_hidden())
+                .child(
+                    match super::orchestration::bots::bot_for_asid(s, comp, &info.asid.0) {
+                        Some(bot) => super::orchestration::bots::bot_avatar_circle(s, k, bot, 18.0),
+                        None => super::agents::mark(&info.agent_id, 16.0, s.dark),
+                    }
+                    .a11y_hidden(),
+                )
                 .child(
                     col()
                         .grow(1.0)

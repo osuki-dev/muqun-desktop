@@ -9753,6 +9753,7 @@ mod tests {
                     machine: None,
                 },
                 fallback: Vec::new(),
+                default_shepherd: false,
             },
             "owner",
         )

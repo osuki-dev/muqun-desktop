@@ -1787,11 +1787,14 @@ mod tests {
                     machine: None,
                 },
                 fallback: Vec::new(),
+                default_shepherd: false,
                 rev: 1,
                 updated_ms: now,
                 active_asid: Some("ses_mypi_active".into()),
                 active_agent: Some("pi".into()),
                 backing_asids: vec!["ses_mypi_active".into(), "ses_mypi_retired".into()],
+                persona_asids: Vec::new(),
+                avatar: None,
             }]),
         );
 

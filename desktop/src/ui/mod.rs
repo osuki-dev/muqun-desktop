@@ -701,6 +701,9 @@ pub struct UiState {
     pub start_draft: TextEdit,
     pub start_agent: String,
     pub start_agent_explicit: bool,
+    /// Optional Named Bot selected on Home to lead a new independent project
+    /// session (either Shepherd-orchestrated or solo).
+    pub start_bot_id: Option<String>,
     pub start_cwd: TextEdit,
     start_cwd_explicit: bool,
     pub start_worktree: bool,
@@ -1129,6 +1132,7 @@ impl UiState {
             start_draft,
             start_agent,
             start_agent_explicit: false,
+            start_bot_id: None,
             start_cwd: TextEdit::new(start_cwd_text),
             start_cwd_explicit: false,
             start_worktree: false,
@@ -2819,27 +2823,43 @@ impl UiState {
 
     /// Clean up an optimistic `new-{token}` session placeholder when creation fails.
     pub fn cleanup_pending_start(&mut self) {
-        let Some((pending_asid, _)) = self.pending_start.take() else {
+        let Some((pending_asid, token)) = self.pending_start.take() else {
             return;
         };
+        let handover_source = orchestration::settle_in_flight_handover(self, token, false);
         self.sessions.retain(|s| s.asid.0 != pending_asid);
         if let Some(mut echoes) = self.echoes.remove(&pending_asid) {
-            if self.start_draft.text.trim().is_empty() {
+            if handover_source.is_none() && self.start_draft.text.trim().is_empty() {
                 if let Some(first) = echoes.drain(..).next() {
                     self.start_draft = TextEdit::new(first.text);
                 }
             }
         }
         self.timelines.remove(&pending_asid);
+        let restored_in_place = handover_source
+            .as_deref()
+            .filter(|id| self.sessions.iter().any(|s| s.asid.0 == *id));
         if let Some(i) = self.tile_of(&pending_asid) {
-            if self.in_split() {
+            if let Some(src) = restored_in_place {
+                let comp = self
+                    .computer_of_session(src)
+                    .unwrap_or_else(|| self.current_computer().to_string());
+                self.tiles[i].set_session_on(&comp, src);
+            } else if self.in_split() {
                 self.close_tile(i);
             } else {
                 self.tiles[i].asid = None;
                 self.tiles[i].content = TileContent::Empty;
             }
         }
-        if self.selected.as_deref() == Some(pending_asid.as_str()) {
+        if let Some(src) = restored_in_place {
+            if self.timelines.contains_key(src) {
+                self.selected = Some(src.to_string());
+                self.mode = Mode::Session;
+            } else {
+                self.open_session_current(src);
+            }
+        } else if self.selected.as_deref() == Some(pending_asid.as_str()) {
             self.selected = self
                 .last_selected
                 .take()
@@ -8589,6 +8609,9 @@ impl UiState {
                 self.plugin_source = TextEdit::new(path.to_string_lossy().as_ref())
             }
             UiAction::ThemeFilePicked(path) => self.send(Command::ThemeImportFile(path)),
+            UiAction::BotAvatarFilePicked(path) => {
+                orchestration::bots::on_avatar_file_picked(self, path);
+            }
             UiAction::ViewerLoaded { path, loaded } => self.viewer_loaded(&path, *loaded),
             UiAction::FileSaved(result) => self.file_saved(result),
             UiAction::VoiceKey(store) => self.voice_form.key_saved = store,
@@ -8763,6 +8786,8 @@ impl UiState {
                         .is_some_and(|(_, pending_tok)| *pending_tok == token)
                 {
                     self.cleanup_pending_start();
+                } else if ok {
+                    let _ = orchestration::settle_in_flight_handover(self, token, true);
                 }
                 // Read before `echo_submitted`, which clears it.
                 let pending = self.pending_submit;

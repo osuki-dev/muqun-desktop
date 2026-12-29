@@ -1084,6 +1084,14 @@ impl SessionHub for RemoteHub {
                             "Update Gateway to use @Bot resident sessions".into(),
                         )));
                     }
+                    if path.starts_with("bots/")
+                        && (path.ends_with("/avatar") || path.contains("/avatar/"))
+                        && !self.has_capability(super::BOT_AVATARS_CAPABILITY).await?
+                    {
+                        return Err(HubError::Agent(AgentError::Unsupported(
+                            "Update Gateway to customize Bot avatars".into(),
+                        )));
+                    }
                     let method = match method {
                         super::CallMethod::Get => Method::GET,
                         super::CallMethod::Post => Method::POST,

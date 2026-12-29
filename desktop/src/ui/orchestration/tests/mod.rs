@@ -3578,6 +3578,199 @@ fn shepherd_handover_preserves_unmodeled_agent_and_routes_or_rejects_remote_mach
     assert_eq!(s.selected.as_deref(), Some("sess-route-1"));
 }
 
+#[test]
+fn handover_places_routable_candidates_first_and_restores_banner_when_gateway_refuses() {
+    use crate::ui::orchestration::{
+        handover_menu_candidates_for_session, quota_exhausted_banner_for, switch_session_to_role,
+        MaoRole, MaoRoleConfig, SwitchReasonKind,
+    };
+
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.hub_label = "osk".into();
+    s.cfg.ui.mao.enabled = true;
+    report(
+        &mut s,
+        "local",
+        &[
+            "agent_orchestration_intake_v1",
+            "agent_orchestration_session_switch_v1",
+        ],
+    );
+    s.agents = vec![
+        test_agent("claude", "Claude Code"),
+        test_agent("codex", "Codex"),
+    ];
+    s.peers = vec![crate::hub::PeerMention {
+        server_id: "peer-mini".into(),
+        name: "mini".into(),
+        reachable: false,
+        revoked: false,
+        current: false,
+        url: None,
+        machine_id: None,
+    }];
+    // Four offline remote entries ahead of local Codex: `.take(4)` in menus
+    // must still include routable local Codex first!
+    s.cfg.ui.mao.shepherd_pool = vec![
+        MaoRoleConfig {
+            agent: "claude".into(),
+            model: None,
+            machine: Some("mini".into()),
+        },
+        MaoRoleConfig {
+            agent: "codex".into(),
+            model: None,
+            machine: Some("mini".into()),
+        },
+        MaoRoleConfig {
+            agent: "opencode".into(),
+            model: None,
+            machine: Some("mini".into()),
+        },
+        MaoRoleConfig {
+            agent: "pi".into(),
+            model: None,
+            machine: Some("mini".into()),
+        },
+        MaoRoleConfig {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+    ];
+
+    let mut sess = test_session("sess-auth-1", "claude", "Verify handover banner recovery");
+    sess.directory = Some("/tmp/handover-repo".into());
+    sess.status = AgentSessionStatus::Idle;
+    s.sessions = vec![sess];
+    s.selected = Some("sess-auth-1".into());
+    s.orchestration
+        .enabled_sessions
+        .insert("sess-auth-1".into());
+    let items: Vec<muqun_gateway::agents::TimelineItem> = serde_json::from_value(serde_json::json!([
+        {
+            "id": "u-1",
+            "message_id": "mu-1",
+            "role": "user",
+            "part": { "type": "text", "text": "Finish parser verification" },
+            "updated_ms": 10u64,
+            "seq": 1u64
+        },
+        {
+            "id": "a-err",
+            "message_id": "ma-err",
+            "role": "assistant",
+            "part": { "type": "text", "text": "Failed to authenticate: this login reached its time limit" },
+            "updated_ms": 20u64,
+            "seq": 2u64
+        }
+    ]))
+    .unwrap();
+    let tl = s.timelines.entry("sess-auth-1".into()).or_default();
+    tl.earlier_exhausted = true;
+    tl.replace(items);
+
+    let top4: Vec<_> = handover_menu_candidates_for_session(&s, Some("sess-auth-1"), "claude")
+        .into_iter()
+        .take(4)
+        .collect();
+    assert!(
+        top4.first()
+            .is_some_and(|c| c.routable && c.role.agent == "codex" && c.role.machine.is_none()),
+        "routable local Codex must appear ahead of offline remote entries: {top4:?}"
+    );
+
+    let k = rune_kit::Kit::neutral(true);
+    assert!(quota_exhausted_banner_for(&s, &k, "sess-auth-1", false).is_some());
+
+    while rx.try_recv().is_ok() {}
+    switch_session_to_role(
+        &mut s,
+        "sess-auth-1",
+        MaoRole {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+        SwitchReasonKind::Auth,
+    );
+    let mut start_ticket = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            ticket,
+            request: crate::hub::OrchestrationRequest::Start(body),
+            ..
+        } = cmd
+        {
+            assert_eq!(body["preferred_coordinator"], "codex", "{body}");
+            assert_eq!(body["strict_preferred_coordinator"], true, "{body}");
+            assert!(body.get("machine").is_none(), "{body}");
+            start_ticket = Some(ticket);
+        }
+    }
+    let ticket = start_ticket.expect("expected Start orchestration request");
+
+    // Simulate Gateway refusing the start: Desktop must return to `sess-auth-1`
+    // without dumping the synthetic handover prompt into Home `start_draft`, and
+    // restore the auth/quota retry banner!
+    s.apply_updates(vec![crate::ui::Update::Orchestration {
+        computer: "local".into(),
+        ticket,
+        result: Err(crate::hub::OrchestrationError {
+            message: "coordinator_unavailable".into(),
+            uncertain: false,
+            unsupported: false,
+        }),
+    }]);
+    assert_eq!(s.selected.as_deref(), Some("sess-auth-1"));
+    assert!(
+        s.start_draft.text.trim().is_empty(),
+        "failed handover must not dump synthetic prompt into Home composer"
+    );
+    assert!(
+        !s.orchestration
+            .dismissed_quota_banners
+            .contains("sess-auth-1"),
+        "failed handover must un-dismiss source session banner"
+    );
+    let reopened = serde_json::from_value(serde_json::json!({
+        "info": s.session_by_id("sess-auth-1").unwrap(),
+        "timeline": [
+            {
+                "id": "u-1",
+                "message_id": "mu-1",
+                "role": "user",
+                "part": { "type": "text", "text": "Finish parser verification" },
+                "updated_ms": 10u64,
+                "seq": 1u64
+            },
+            {
+                "id": "a-err",
+                "message_id": "ma-err",
+                "role": "assistant",
+                "part": { "type": "text", "text": "Failed to authenticate: this login reached its time limit" },
+                "updated_ms": 20u64,
+                "seq": 2u64
+            }
+        ],
+        "permissions": [],
+        "forms": [],
+        "inbox": [],
+        "seq": 2u64,
+        "earlier_exhausted": true
+    }))
+    .unwrap();
+    s.apply_updates(vec![crate::ui::Update::Detail {
+        asid: "sess-auth-1".into(),
+        result: Ok(Box::new(reopened)),
+    }]);
+    assert!(
+        quota_exhausted_banner_for(&s, &k, "sess-auth-1", false).is_some(),
+        "retry banner must be restored when handover start fails"
+    );
+}
+
 mod control;
 mod intake;
 mod items;

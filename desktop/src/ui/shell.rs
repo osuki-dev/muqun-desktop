@@ -1074,15 +1074,22 @@ fn session_identity(s: &UiState, k: &Kit, look: &Look) -> El {
         meta.push(folder);
     }
 
+    let active_comp = s.active_session_computer();
+    let header_bot = super::orchestration::bots::bot_for_asid(s, &active_comp, &info.asid.0);
+    let header_mark = match header_bot {
+        Some(bot) => super::orchestration::bots::bot_avatar_circle(s, k, bot, 26.0),
+        None => el()
+            .key("session-mark")
+            .size(26.0, 26.0)
+            .radius(k.radius.md)
+            .fill(super::agents::color(&info.agent_id, s.dark).alpha(0.14))
+            .center()
+            .child(super::agents::mark(&info.agent_id, 16.0, s.dark)),
+    };
     line = line
         .child(
             look.glow(
-                el().key("session-mark")
-                    .size(26.0, 26.0)
-                    .radius(k.radius.md)
-                    .fill(super::agents::color(&info.agent_id, s.dark).alpha(0.14))
-                    .center()
-                    .child(super::agents::mark(&info.agent_id, 16.0, s.dark)),
+                header_mark,
                 super::agents::color(&info.agent_id, s.dark),
                 if activity == Activity::Working {
                     0.45

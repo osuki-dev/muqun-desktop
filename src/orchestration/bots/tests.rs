@@ -24,6 +24,7 @@ fn new(name: &str, agent: &str) -> NewBot {
         role: String::new(),
         spec: spec(agent, None),
         fallback: Vec::new(),
+        default_shepherd: false,
     }
 }
 
@@ -799,6 +800,7 @@ async fn multiple_bots_keep_distinct_persistent_homes_migrate_across_agents_and_
 fn bot_capabilities_and_routes_are_announced_and_documented() {
     assert!(crate::API_CAPABILITIES.contains(&super::BOTS_CAPABILITY));
     assert!(crate::API_CAPABILITIES.contains(&super::BOT_SESSIONS_CAPABILITY));
+    assert!(crate::API_CAPABILITIES.contains(&super::BOT_AVATARS_CAPABILITY));
     let spec = crate::platform::openapi::openapi_spec();
     for path in [
         "/api/orchestrations/bots",
@@ -806,6 +808,11 @@ fn bot_capabilities_and_routes_are_announced_and_documented() {
         "/api/orchestrations/bots/{id}/delete",
         "/api/orchestrations/bots/{id}/open",
         "/api/orchestrations/bots/{id}/dispatch",
+        "/api/orchestrations/bots/{id}/avatar",
+        "/api/orchestrations/bots/{id}/avatar/crop",
+        "/api/orchestrations/bots/{id}/avatar/delete",
+        "/api/orchestrations/bots/{id}/avatar/data",
+        "/api/orchestrations/bots/{id}/avatar/original",
     ] {
         assert!(
             spec["paths"][path].is_object(),
@@ -2445,4 +2452,403 @@ async fn migration_step_two_backfills_bot_agent_homes_and_aliases_from_pre_upgra
     assert_eq!(home.agent_id, "opencode");
 
     let _ = std::fs::remove_file(&path);
+}
+
+fn sample_rect_png(width: u32, height: u32) -> Vec<u8> {
+    let mut img = image::RgbaImage::new(width, height);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        // Distinct quadrants so non-destructive crop changes produce distinct hashes/pixels.
+        let r = if x < width / 2 { 220 } else { 40 };
+        let g = if y < height / 2 { 60 } else { 200 };
+        let b = ((x + y) % 255) as u8;
+        *px = image::Rgba([r, g, b, 255]);
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+#[test]
+fn bot_name_initial_handles_ascii_cjk_and_blank_names() {
+    use super::avatar::bot_name_initial;
+    assert_eq!(bot_name_initial("work"), "W");
+    assert_eq!(bot_name_initial("  Home Assistant "), "H");
+    assert_eq!(bot_name_initial("小助手"), "小");
+    assert_eq!(bot_name_initial("   "), "?");
+}
+
+#[tokio::test]
+async fn bot_avatar_upload_recrop_rename_etag_and_removal_preserve_original() {
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use base64::Engine as _;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    let s = state();
+    let app =
+        crate::orchestration::routes::mount(crate::agents::routes::mount(axum::Router::new()))
+            .with_state(s.clone());
+    let mut events = s.orchestration_events.subscribe();
+
+    // 1. Create a Named Bot: initially has no `avatar` key in JSON (initial fallback).
+    let (status, created) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name": "Work", "role": "Merchant Bot", "spec": {"agent": "opencode"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert!(
+        created.get("avatar").is_none(),
+        "new Bot omits avatar: {created}"
+    );
+    let _ = events.try_recv();
+
+    // 2. Upload non-square 120x200 PNG via JSON base64 with top-aligned square crop.
+    let raw_png = sample_rect_png(120, 200);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_png);
+    let (status, with_avatar) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{id}/avatar"),
+        json!({
+            "data_base64": b64,
+            "crop": { "x": 0.0, "y": 0.0, "size": 1.0 },
+            "base_rev": 1
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{with_avatar}");
+    assert_eq!(with_avatar["rev"], 2);
+    let av1 = &with_avatar["avatar"];
+    let sha1 = av1["sha256"].as_str().unwrap().to_owned();
+    let orig_sha = av1["original_sha256"].as_str().unwrap().to_owned();
+    assert_eq!(av1["original_width"], 120);
+    assert_eq!(av1["original_height"], 200);
+    assert_eq!(av1["mime"], "image/png");
+    assert_eq!(av1["original_mime"], "image/png");
+    assert!(av1["url"]
+        .as_str()
+        .unwrap()
+        .starts_with(&format!("/api/orchestrations/bots/{id}/avatar?v=")));
+    // Live WS upsert frame carries the avatar metadata for all paired devices.
+    match events.try_recv().unwrap() {
+        crate::orchestration::events::OrchestrationEvent::Bots(super::BotsChange::Upsert(b)) => {
+            assert_eq!(b.id, id);
+            assert_eq!(b.avatar.as_ref().unwrap().sha256, sha1);
+        }
+        other => panic!("expected Bots Upsert event, got {other:?}"),
+    }
+
+    // 3. Fetch binary square avatar, verify dimensions (120x120) and ETag -> 304 Not Modified.
+    let get_req = Request::builder()
+        .method("GET")
+        .uri(av1["url"].as_str().unwrap())
+        .header(header::AUTHORIZATION, "Bearer token")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(get_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let etag = resp
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=31536000, immutable"
+    );
+    let served_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let decoded_sq = image::load_from_memory(&served_bytes).unwrap();
+    assert_eq!((decoded_sq.width(), decoded_sq.height()), (120, 120));
+
+    let cached_req = Request::builder()
+        .method("GET")
+        .uri(av1["url"].as_str().unwrap())
+        .header(header::AUTHORIZATION, "Bearer token")
+        .header(header::IF_NONE_MATCH, &etag)
+        .body(Body::empty())
+        .unwrap();
+    let cached_resp = app.clone().oneshot(cached_req).await.unwrap();
+    assert_eq!(cached_resp.status(), StatusCode::NOT_MODIFIED);
+
+    // 4. Non-destructive re-crop (`/avatar/crop`) adjusts square to bottom half without re-upload!
+    let (status, recropped) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{id}/avatar/crop"),
+        json!({
+            "crop": { "x": 0.0, "y": 0.4, "size": 1.0 },
+            "base_rev": 2
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recropped}");
+    assert_eq!(recropped["rev"], 3);
+    let av2 = &recropped["avatar"];
+    let sha2 = av2["sha256"].as_str().unwrap().to_owned();
+    assert_ne!(
+        sha1, sha2,
+        "re-cropping different quadrant must update rendered sha256 & URL"
+    );
+    assert_eq!(
+        av2["original_sha256"].as_str().unwrap(),
+        orig_sha,
+        "original image bytes must remain untouched across re-crops"
+    );
+
+    // Original variant still serves exact 120x200 source bytes!
+    let orig_req = Request::builder()
+        .method("GET")
+        .uri(format!("{BOTS}/{id}/avatar?variant=original"))
+        .header(header::AUTHORIZATION, "Bearer token")
+        .body(Body::empty())
+        .unwrap();
+    let orig_resp = app.clone().oneshot(orig_req).await.unwrap();
+    assert_eq!(orig_resp.status(), StatusCode::OK);
+    let orig_served = axum::body::to_bytes(orig_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(orig_served.as_ref(), raw_png.as_slice());
+
+    // 5. Peer gateway token is refused (`peer_forbidden`), while second paired device can read.
+    let (peer_status, _) = call(
+        &s,
+        "peer-token",
+        "GET",
+        &format!("{BOTS}/{id}/avatar/data"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(peer_status, StatusCode::FORBIDDEN);
+    let (other_status, other_data) = call(
+        &s,
+        "other-token",
+        "GET",
+        &format!("{BOTS}/{id}/avatar/data"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(other_status, StatusCode::OK);
+    assert_eq!(other_data["sha256"], sha2);
+
+    // 6. Renaming Bot or changing its underlying agent preserves its custom avatar!
+    let (status, renamed) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{id}"),
+        json!({
+            "name": "Work Companion",
+            "spec": { "agent": "claude" },
+            "base_rev": 3
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["rev"], 4);
+    assert_eq!(renamed["avatar"]["sha256"], sha2);
+
+    // 7. Stale base_rev on avatar upload returns 409 Conflict with current stored Bot.
+    let (status, conflict_body) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{id}/avatar/crop"),
+        json!({
+            "crop": { "x": 0.0, "y": 0.0, "size": 0.5 },
+            "base_rev": 2
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict_body["rev"], 4);
+
+    // 8. Reject SVG / non-image payloads and invalid crops cleanly without mutating stored avatar.
+    let bad_svg = base64::engine::general_purpose::STANDARD
+        .encode(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>");
+    let (status, svg_err) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{id}/avatar"),
+        json!({ "data_base64": bad_svg }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(svg_err["error"]["code"], "invalid_avatar_image");
+
+    let (status, crop_err) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{id}/avatar/crop"),
+        json!({ "crop": { "x": 0.0, "y": 0.0, "size": 0.0 } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(crop_err["error"]["code"], "invalid_avatar_crop");
+
+    // 9. Remove avatar -> Bot reverts cleanly to `avatar: None` (initial fallback), GET -> 404.
+    let (status, cleared) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{id}/avatar/delete"),
+        json!({ "base_rev": 4 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared["rev"], 5);
+    assert!(cleared.get("avatar").is_none());
+
+    let (status, after_clear) = call(
+        &s,
+        "token",
+        "GET",
+        &format!("{BOTS}/{id}/avatar/data"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(after_clear["error"]["code"], "avatar_not_found");
+}
+
+#[tokio::test]
+async fn bot_supports_both_shepherd_orchestrated_lead_and_solo_project_sessions() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    assert!(crate::API_CAPABILITIES.contains(&super::BOT_MODES_CAPABILITY));
+    let s = state();
+    let mut agent = crate::test_support::FakeAgent::new("claude").with_sessions(&[
+        ("ses_resident", 1),
+        ("ses_solo", 2),
+        ("ses_lead", 3),
+    ]);
+    agent.mcp = Some(std::sync::Arc::new(std::sync::Mutex::new(
+        crate::test_support::FakeMcp {
+            connected: true,
+            ..Default::default()
+        },
+    )));
+    agent
+        .next_asids
+        .lock()
+        .unwrap()
+        .extend(["ses_resident", "ses_solo", "ses_lead"].map(String::from));
+    s.agent_runtime.attach_for_test(agent.manager()).await;
+
+    let (status, created) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({
+            "name": "Turbo Rider",
+            "role": "Fast implementation partner.",
+            "spec": { "agent": "claude" },
+            "fallback": [],
+            "default_shepherd": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["default_shepherd"], json!(true));
+    let bot_id = created["id"].as_str().unwrap().to_string();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+
+    // 1. Open resident session -> `active_asid` & `backing_asids` populated,
+    //    and default Shepherd switch seeded to `true`.
+    let (status, opened) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_id}/open"),
+        json!({ "cwd": cwd }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let resident_asid = opened["asid"].as_str().unwrap().to_string();
+    let (_, sw) = call(
+        &s,
+        "token",
+        "GET",
+        &format!("/api/orchestrations/sessions/{resident_asid}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(sw["enabled"], json!(true), "{sw}");
+
+    // 2. Start a new independent Solo project session (`resident: false, orchestrate: false`):
+    //    keeps `active_asid == resident_asid` while adding the new session to `persona_asids`.
+    let (status, solo) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_id}/start"),
+        json!({
+            "goal": "Quick solo bugfix",
+            "cwd": cwd,
+            "resident": false,
+            "orchestrate": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{solo}");
+    assert_eq!(solo["routed"], json!("solo_session"));
+    let solo_asid = solo["asid"].as_str().unwrap().to_string();
+    assert_ne!(solo_asid, resident_asid);
+    assert_eq!(solo["bot"]["active_asid"], json!(resident_asid));
+    assert!(
+        solo["bot"]["persona_asids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(solo_asid)),
+        "{solo}"
+    );
+
+    // 3. Start a new independent Shepherd-orchestrated Lead project session
+    //    (`resident: false, orchestrate: true` / default_shepherd):
+    let (status, orch) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_id}/start"),
+        json!({
+            "goal": "Orchestrated multi-agent feature",
+            "cwd": cwd,
+            "resident": false,
+            "orchestrate": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{orch}");
+    assert_eq!(orch["routed"], json!("run"));
+    assert_eq!(orch["run"]["request"]["bot_id"], json!(bot_id));
+    let lead_asid = orch["coder"]["asid"]
+        .as_str()
+        .or_else(|| orch["run"]["state"]["coder_asid"].as_str())
+        .unwrap()
+        .to_string();
+    assert_ne!(lead_asid, resident_asid);
+
+    let (_, listed) = call(&s, "token", "GET", BOTS, json!({})).await;
+    let bot_view = &listed["bots"][0];
+    assert_eq!(bot_view["active_asid"], json!(resident_asid));
+    let personas = bot_view["persona_asids"].as_array().unwrap();
+    assert!(personas.contains(&json!(solo_asid)), "{bot_view}");
+    assert!(personas.contains(&json!(lead_asid)), "{bot_view}");
 }

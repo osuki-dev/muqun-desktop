@@ -392,6 +392,15 @@ pub fn is_start_enabled(s: &UiState) -> bool {
     plugin_enabled(s) && s.cfg.ui.mao.enabled
 }
 
+pub fn set_start_enabled(s: &mut UiState, enabled: bool) {
+    if !plugin_enabled(s) || s.cfg.ui.mao.enabled == enabled {
+        return;
+    }
+    let mut next = s.cfg.ui.mao.clone();
+    next.enabled = enabled;
+    save_mao_prefs(s, next);
+}
+
 pub fn is_session_mao_enabled(s: &UiState, asid: &str) -> bool {
     if !plugin_enabled(s) {
         return false;

@@ -77,6 +77,17 @@ pub(crate) struct Start {
     coordinator: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preferred_coordinator: Option<String>,
+    /// When `true` (explicit session handover), `preferred_coordinator` +
+    /// `model` + `machine` (local when `None`) are pinned strictly: Gateway
+    /// refuses with `coordinator_unavailable` instead of copying another
+    /// computer from `shepherd_pool` or failing over to a different Lead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) strict_preferred_coordinator: bool,
+    /// Optional Named Bot (`b_...` id or Bot name) leading this orchestration
+    /// run: fills model/fallbacks from the Bot when unset, injects the Bot's
+    /// role persona, and associates the session with the Bot's identity/avatar.
+    #[serde(default, alias = "bot", skip_serializing_if = "Option::is_none")]
+    pub(crate) bot_id: Option<String>,
     model: Option<String>,
     variant: Option<String>,
     #[serde(default)]

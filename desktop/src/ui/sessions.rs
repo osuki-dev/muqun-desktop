@@ -869,10 +869,23 @@ fn avatar_with_state(
     s: &UiState,
     k: &Kit,
     look: &crate::theme::look::Look,
+    computer: &str,
     info: &muqun_gateway::agents::AgentSessionInfo,
     activity: Activity,
 ) -> El {
-    let mark = super::agents::mark(&info.agent_id, 14.0, s.dark);
+    let persona_bot = super::orchestration::bots::bot_for_asid(s, computer, &info.asid.0);
+    let (box_sz, dot_pos, mark) = match persona_bot {
+        Some(bot) => (
+            20.0,
+            13.0,
+            super::orchestration::bots::bot_avatar_circle(s, k, bot, 18.0),
+        ),
+        None => (
+            16.0,
+            10.0,
+            super::agents::mark(&info.agent_id, 14.0, s.dark),
+        ),
+    };
     let dot = |c: rune::Color| {
         el().size(7.0, 7.0)
             .radius(3.5)
@@ -885,7 +898,7 @@ fn avatar_with_state(
             Some(
                 look.pulse(
                     el().size(7.0, 7.0)
-                        .absolute(10.0, 10.0)
+                        .absolute(dot_pos, dot_pos)
                         .child(look.spark(dot(c), c)),
                 ),
             )
@@ -895,15 +908,15 @@ fn avatar_with_state(
             Some(
                 look.pulse(
                     el().size(7.0, 7.0)
-                        .absolute(10.0, 10.0)
+                        .absolute(dot_pos, dot_pos)
                         .child(look.spark(dot(c), c)),
                 ),
             )
         }
-        Activity::Failed => Some(dot(k.c.danger.icon).absolute(10.0, 10.0)),
+        Activity::Failed => Some(dot(k.c.danger.icon).absolute(dot_pos, dot_pos)),
         Activity::Idle => None,
     };
-    let mut avatar = el().size(16.0, 16.0).center().child(mark);
+    let mut avatar = el().size(box_sz, box_sz).center().child(mark);
     if let Some(b) = badge {
         avatar = avatar.child(b.a11y_hidden());
     }
@@ -1251,7 +1264,7 @@ fn session_children_block(
                 s.agent_name(&child.agent_id),
                 title_of(child)
             ))
-            .child(avatar_with_state(s, k, &look, child, activity))
+            .child(avatar_with_state(s, k, &look, child_comp, child, activity))
             .child(
                 look.legible_text(
                     k,
@@ -1405,11 +1418,11 @@ fn session_row(
         k.c.text_muted
             .alpha(0.74 + 0.26 * look.text_contrast.clamp(0.0, 1.0));
     let row_h = if flat { 52.0 } else { 48.0 };
-    let avatar_el = avatar_with_state(s, k, &look, info, activity);
+    let avatar_el = avatar_with_state(s, k, &look, computer, info, activity);
     let mut row = SidebarRow::new(row_title.clone())
         .depth(if flat { 0 } else { 1 })
         .height(row_h)
-        .avatar(avatar_with_state(s, k, &look, info, activity))
+        .avatar(avatar_with_state(s, k, &look, computer, info, activity))
         .subtitle(subtitle.clone())
         .subtitle_color(sub_ink)
         .selected(row_is_selected);
@@ -2222,7 +2235,7 @@ fn bots_sidebar_view(s: &UiState, k: &Kit) -> Option<El> {
                 } else {
                     bot.name.clone()
                 };
-                let mark = super::agents::mark(&bot.spec.agent, 14.0, s.dark);
+                let mark = super::orchestration::bots::bot_avatar_circle(s, k, bot, 18.0);
                 let avatar = if waiting || working {
                     let lit = if waiting {
                         k.c.warning.icon

@@ -47,6 +47,22 @@ pub(super) async fn start(
     headers: HeaderMap,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Value>> {
+    let invalid = || {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid orchestration request",
+        )
+    };
+    let Json(body) = body.map_err(|_| invalid())?;
+    start_value(state, headers, body).await
+}
+
+pub(crate) async fn start_value(
+    state: AppState,
+    headers: HeaderMap,
+    mut body: Value,
+) -> ApiResult<Json<Value>> {
     let owner = require_device(&state, &headers)?;
     let invalid = || {
         api_error(
@@ -55,7 +71,6 @@ pub(super) async fn start(
             "Invalid orchestration request",
         )
     };
-    let Json(mut body) = body.map_err(|_| invalid())?;
     let body_hash = intake::body_hash(&body);
     let picks_lead = body.get("coordinator").is_none_or(Value::is_null);
     if picks_lead {
@@ -99,6 +114,10 @@ pub(super) async fn start(
             .preferred_coordinator
             .as_deref()
             .is_some_and(|v| !valid_name(v))
+        || request.bot_id.as_deref().is_some_and(|v| {
+            let t = v.trim();
+            t.is_empty() || t.chars().count() > 64 || t.chars().any(char::is_control)
+        })
         || request.model.as_deref().is_some_and(|v| !valid_name(v))
         || request.variant.as_deref().is_some_and(|v| !valid_name(v))
         || request.asid.as_deref().is_some_and(|v| !valid_name(v))
@@ -281,18 +300,69 @@ async fn start_run(
             request.agent_pool = local.agent_pool;
         }
     }
+    // Optional Named Bot leading this run: resolve its profile so its primary
+    // model, configured fallback chain, role persona, and session identity
+    // binding apply seamlessly in Shepherd Lead orchestration.
+    let mut lead_bot: Option<crate::orchestration::bots::Bot> = None;
+    if let Some(bot_key) = request
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let resolved = crate::orchestration::bots::store::resolve(&state.db, bot_key)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "bot_not_found", "No such Bot"))?;
+        request.bot_id = Some(resolved.id.clone());
+        if request.asid.is_none() {
+            if picks_lead && request.preferred_coordinator.is_none() {
+                request.preferred_coordinator = Some(resolved.spec.agent.clone());
+            } else if !picks_lead && request.coordinator.trim().is_empty() {
+                request.coordinator = resolved.spec.agent.clone();
+            }
+            if request.model.is_none() {
+                request.model = resolved.spec.model.clone();
+                if request.variant.is_none() {
+                    request.variant = resolved.spec.variant.clone();
+                }
+            }
+            if request.machine.is_none() {
+                request.machine = resolved.spec.machine.clone();
+            }
+            let mut merged_pool: Vec<ReviewerSpec> = Vec::new();
+            let mut push_unique = |spec: ReviewerSpec| {
+                let key = candidate_key(&spec);
+                if !merged_pool
+                    .iter()
+                    .any(|existing| candidate_key(existing) == key)
+                {
+                    merged_pool.push(spec);
+                }
+            };
+            push_unique(resolved.spec.clone());
+            for fb in &resolved.fallback {
+                push_unique(fb.clone());
+            }
+            for item in request.shepherd_pool.drain(..) {
+                push_unique(item);
+            }
+            request.shepherd_pool = merged_pool;
+        }
+        lead_bot = Some(resolved);
+    }
+
     // In a session that already has messages its own agent leads, and the
-    // run never moves to another one.
-    let mut keeps_session = request.asid.is_some();
+    // run never moves to another one. Explicit session handovers pin their
+    // chosen target `(agent, model, machine)` the same way.
+    let mut keeps_session = request.asid.is_some() || request.strict_preferred_coordinator;
     if picks_lead {
         let (lead, keeps) = pick_lead(&state, &request).await?;
-        keeps_session = keeps;
+        keeps_session = keeps || request.strict_preferred_coordinator;
         request.coordinator = lead.agent;
         request.model = lead.model;
         request.variant = lead.variant;
-        if lead.machine.is_some() {
-            request.machine = lead.machine;
-        }
+        request.machine = lead.machine;
     }
     let expanded =
         crate::agents::directories::expand_directory_param(Some(&request.cwd)).unwrap_or_default();
@@ -617,7 +687,22 @@ async fn start_run(
         };
         // `reviewer`, `auto_review` and `max_review_rounds` are kept on the
         // request but no longer choose how the Lead is started.
-        let dispatch_goal = run.coding_prompt();
+        let mut dispatch_goal = run.coding_prompt();
+        let lead_bot_role_block = lead_bot
+            .as_ref()
+            .map(|b| crate::orchestration::bots::role_block(&b.name, &b.role));
+        if effective_asid.is_none() {
+            if let Some(ref block) = lead_bot_role_block {
+                let takes_inst = state
+                    .agent_runtime
+                    .manager_for_agent(&effective_coder.agent)
+                    .await
+                    .is_some_and(|mgr| mgr.agent().takes_session_instructions());
+                if !takes_inst {
+                    dispatch_goal = format!("{block}\n\n{dispatch_goal}");
+                }
+            }
+        }
         run.state.worker_statuses = worker_statuses.clone();
         // Deliver a compact Shepherd Lead briefing with the live quota % of the
         // Bot pool and how to talk to a running Bot through `tasks.send`
@@ -799,7 +884,62 @@ async fn start_run(
                 // (`set_task_id`); the kernel is told of it.
                 let lead = TaskId(task.task_id.clone());
                 crate::orchestration::kernel::feed::feed(&state, &lead).await;
-                if let Some((_, asid)) = agent_asid(&task.binding) {
+                if let Some((lead_agent_id, asid)) = agent_asid(&task.binding) {
+                    if let Some(ref bot) = lead_bot {
+                        if let Some(ref block) = lead_bot_role_block {
+                            if let Some(mgr) =
+                                state.agent_runtime.manager_for_agent(&lead_agent_id).await
+                            {
+                                if mgr.agent().takes_session_instructions() {
+                                    let _ = mgr
+                                        .agent()
+                                        .set_session_instruction(
+                                            &asid,
+                                            crate::orchestration::bots::BOT_INSTRUCTION_KEY,
+                                            block,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                        if let Ok(changed) = super::settings::set_session_switch(
+                            &state.db,
+                            &lead_agent_id,
+                            &asid,
+                            true,
+                            &by.by.id,
+                        )
+                        .await
+                        {
+                            if changed {
+                                let _ = state.orchestration_events.send(
+                                    crate::orchestration::events::OrchestrationEvent::SessionSwitch {
+                                        asid: asid.clone(),
+                                        enabled: true,
+                                    },
+                                );
+                            }
+                        }
+                        if !bot.backing_asids.contains(&asid) {
+                            if let Ok(Some(updated_bot)) =
+                                crate::orchestration::bots::store::record_persona_session(
+                                    &state.db,
+                                    &bot.id,
+                                    &lead_agent_id,
+                                    &asid,
+                                )
+                                .await
+                            {
+                                let _ = state.orchestration_events.send(
+                                    crate::orchestration::events::OrchestrationEvent::Bots(
+                                        crate::orchestration::bots::BotsChange::Upsert(Box::new(
+                                            updated_bot,
+                                        )),
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     run.state.coder_asid = Some(asid.clone());
                     if let Some(coding_step) = run
                         .state
@@ -969,10 +1109,26 @@ async fn pick_lead(state: &AppState, request: &Start) -> ApiResult<(ReviewerSpec
         .map(str::trim)
         .filter(|a| !a.is_empty())
     {
-        let pool_match = request
-            .shepherd_pool
-            .iter()
-            .find(|spec| spec.agent.eq_ignore_ascii_case(preferred_agent));
+        let normalize_machine = |m: Option<&str>| -> Option<String> {
+            let trimmed = m.map(str::trim).filter(|s| !s.is_empty())?;
+            if trimmed.eq_ignore_ascii_case("self")
+                || trimmed.eq_ignore_ascii_case("local")
+                || trimmed.eq_ignore_ascii_case(&state.config.label)
+                || trimmed.eq_ignore_ascii_case(&state.config.server_id)
+            {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            }
+        };
+        let requested_machine_norm = normalize_machine(request.machine.as_deref());
+        let requested_machine = requested_machine_norm
+            .as_ref()
+            .and_then(|_| request.machine.as_deref().map(str::trim).map(str::to_owned));
+        let pool_match = request.shepherd_pool.iter().find(|spec| {
+            spec.agent.eq_ignore_ascii_case(preferred_agent)
+                && normalize_machine(spec.machine.as_deref()) == requested_machine_norm
+        });
         let preferred = if request.model.is_some() || request.variant.is_some() {
             ReviewerSpec {
                 agent: preferred_agent.to_owned(),
@@ -981,23 +1137,30 @@ async fn pick_lead(state: &AppState, request: &Start) -> ApiResult<(ReviewerSpec
                     .clone()
                     .or_else(|| pool_match.and_then(|spec| spec.model.clone())),
                 variant: request.variant.clone(),
-                machine: request
-                    .machine
-                    .clone()
-                    .or_else(|| pool_match.and_then(|spec| spec.machine.clone())),
+                machine: requested_machine,
             }
         } else if let Some(spec) = pool_match {
-            spec.clone()
+            ReviewerSpec {
+                machine: requested_machine,
+                ..spec.clone()
+            }
         } else {
             ReviewerSpec {
                 agent: preferred_agent.to_owned(),
                 model: None,
                 variant: None,
-                machine: request.machine.clone(),
+                machine: requested_machine,
             }
         };
         if check_candidate_quota(state, &preferred, true).await.is_ok() {
-            return Ok((preferred, false));
+            return Ok((preferred, request.strict_preferred_coordinator));
+        }
+        if request.strict_preferred_coordinator {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "coordinator_unavailable",
+                "Selected handover agent is unavailable",
+            ));
         }
     }
     for spec in &request.shepherd_pool {

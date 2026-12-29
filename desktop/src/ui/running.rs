@@ -211,21 +211,38 @@ fn entry_row(s: &UiState, k: &Kit, e: &Entry<'_>, now: u64) -> El {
             .as_deref()
             .map_or(k.c.text_accent, |a| super::agents::color(a, s.dark))
     };
-    let mark = match &agent {
-        Some(a) => super::agents::mark(a, 14.0, s.dark),
-        None => icon(&super::icons::TASK, 14.0).color(k.c.icon_muted),
+    let running_bot = asid
+        .as_deref()
+        .and_then(|id| super::orchestration::bots::bot_for_asid(s, &curr, id));
+    let avatar = if let Some(bot) = running_bot {
+        let dot = el()
+            .size(7.0, 7.0)
+            .radius(3.5)
+            .fill(lit)
+            .border(1.5, k.c.bg_deep)
+            .absolute(13.0, 13.0);
+        el().size(20.0, 20.0)
+            .center()
+            .child(super::orchestration::bots::bot_avatar_circle(
+                s, k, bot, 18.0,
+            ))
+            .child(look.pulse(dot).a11y_hidden())
+    } else {
+        let mark = match &agent {
+            Some(a) => super::agents::mark(a, 14.0, s.dark),
+            None => icon(&super::icons::TASK, 14.0).color(k.c.icon_muted),
+        };
+        let dot = el()
+            .size(7.0, 7.0)
+            .radius(3.5)
+            .fill(lit)
+            .border(1.5, k.c.bg_deep)
+            .absolute(10.0, 10.0);
+        el().size(16.0, 16.0)
+            .center()
+            .child(mark)
+            .child(look.pulse(dot).a11y_hidden())
     };
-    let dot = el()
-        .size(7.0, 7.0)
-        .radius(3.5)
-        .fill(lit)
-        .border(1.5, k.c.bg_deep)
-        .absolute(10.0, 10.0);
-    let avatar = el()
-        .size(16.0, 16.0)
-        .center()
-        .child(mark)
-        .child(look.pulse(dot).a11y_hidden());
     let help = title.clone();
     let mut r = SidebarRow::new(title)
         .depth(0)

@@ -31,6 +31,7 @@ use super::{art, icons, model_picker, parts, timeline, AdoptionRead};
 
 mod actions;
 mod banner;
+pub(crate) mod bot_presets;
 pub(crate) mod bots;
 mod bots_view;
 mod composer_bar;
@@ -554,6 +555,7 @@ pub struct View {
     pub dismissed_runs: HashSet<String>,
     pub dismissed_quota_banners: HashSet<String>,
     pub pending_handover: Option<PendingHandover>,
+    pub in_flight_handovers: HashMap<u64, live::InFlightHandover>,
     pub bots: bots::Bots,
     /// Commands sent for run buttons, by ticket, until their answer.
     pub control_tickets: HashMap<u64, actions::ControlPress>,
@@ -675,6 +677,7 @@ impl Default for View {
             dismissed_runs: HashSet::new(),
             dismissed_quota_banners: HashSet::new(),
             pending_handover: None,
+            in_flight_handovers: HashMap::new(),
             bots: Default::default(),
             control_tickets: HashMap::new(),
             intake: Intake::default(),
@@ -771,6 +774,10 @@ impl View {
         self.pending_handover
             .as_ref()
             .is_some_and(|p| p.source_asid == asid)
+            || self
+                .in_flight_handovers
+                .values()
+                .any(|h| h.source_asid == asid)
             || self.runs.iter().any(|run| {
                 run.coder_asid == asid
                     || run.reviewer_asid.as_deref() == Some(asid)

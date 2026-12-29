@@ -33,6 +33,8 @@ pub(super) fn request() -> Start {
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),
         coordinator: "opencode".into(),
         preferred_coordinator: None,
+        strict_preferred_coordinator: false,
+        bot_id: None,
         model: None,
         variant: None,
         asid: None,
@@ -2047,4 +2049,107 @@ fn dynamic_model_limit_exhausts_only_matching_model_and_matches_any_model_cli_li
             Some(23.0)
         );
     }
+}
+
+#[tokio::test]
+async fn strict_preferred_coordinator_does_not_copy_remote_pool_machine_or_fail_over() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let app_state = state();
+    let mut claude = FakeAgent::new("claude").with_sessions(&[("claude_new", 1)]);
+    claude.mcp = Some(Arc::new(Mutex::new(FakeMcp {
+        connected: true,
+        ..Default::default()
+    })));
+    app_state
+        .agent_runtime
+        .attach_for_test(claude.manager())
+        .await;
+    let mut codex = FakeAgent::new("codex").with_sessions(&[("codex_new", 1)]);
+    codex.mcp = Some(Arc::new(Mutex::new(FakeMcp {
+        connected: true,
+        ..Default::default()
+    })));
+    app_state
+        .agent_runtime
+        .attach_for_test(codex.manager())
+        .await;
+    let router = crate::orchestration::routes::mount(axum::Router::new()).with_state(app_state);
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/orchestrations")
+                .header("authorization", "Bearer token")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "client_ref": "strict-local-claude-1",
+                        "goal": "Handing over ongoing parser work",
+                        "cwd": cwd,
+                        "preferred_coordinator": "claude",
+                        "strict_preferred_coordinator": true,
+                        "shepherd_pool": [
+                            { "agent": "claude", "model": "claude/opus", "machine": "mini" },
+                            { "agent": "codex", "model": "openai/gpt-5" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        payload["run"]["request"]["coordinator"], "claude",
+        "{payload}"
+    );
+    assert!(
+        payload["run"]["request"]["machine"].is_null(),
+        "local handover must not copy remote pool machine: {payload}"
+    );
+
+    let refused = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/orchestrations")
+                .header("authorization", "Bearer token")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "client_ref": "strict-unavail-pi-1",
+                        "goal": "Handing over ongoing parser work",
+                        "cwd": cwd,
+                        "preferred_coordinator": "pi",
+                        "strict_preferred_coordinator": true,
+                        "shepherd_pool": [
+                            { "agent": "codex", "model": "openai/gpt-5" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let err_bytes = axum::body::to_bytes(refused.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let err_json: serde_json::Value = serde_json::from_slice(&err_bytes).unwrap();
+    assert_eq!(
+        err_json["error"]["code"], "coordinator_unavailable",
+        "{err_json}"
+    );
 }

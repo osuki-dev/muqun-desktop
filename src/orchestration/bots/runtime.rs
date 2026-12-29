@@ -70,6 +70,36 @@ pub(crate) struct DispatchBotBody {
     pub auto_approve: Option<bool>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StartBotBody {
+    pub goal: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// `Some(true)` = Shepherd Lead orchestration; `Some(false)` = solo;
+    /// `None` = follow `bot.default_shepherd`.
+    #[serde(default)]
+    pub orchestrate: Option<bool>,
+    /// `true` = run inside the Bot's single persistent resident session;
+    /// `false` (default) = create a new independent project session.
+    #[serde(default)]
+    pub resident: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub computer_ids: Vec<String>,
+    #[serde(default)]
+    pub client_ref: Option<String>,
+    #[serde(default)]
+    pub auto_approve: Option<bool>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct QueuedBotDispatch {
     clean_goal: String,
@@ -673,6 +703,27 @@ async fn ensure_home_locked(
             let pending_handoff = store::pending_handoff(&state.db, &info.asid.0)
                 .await
                 .map_err(super::super::routes::internal)?;
+            if updated_bot.default_shepherd {
+                if let Ok(changed) = crate::orchestration::settings::set_session_switch(
+                    &state.db,
+                    &agent_kind,
+                    &info.asid.0,
+                    true,
+                    "bot_default",
+                )
+                .await
+                {
+                    if changed {
+                        let _ =
+                            state
+                                .orchestration_events
+                                .send(OrchestrationEvent::SessionSwitch {
+                                    asid: info.asid.0.clone(),
+                                    enabled: true,
+                                });
+                    }
+                }
+            }
             publish_bot(state, &updated_bot);
             Ok(ExistingHome {
                 bot: updated_bot,
@@ -976,6 +1027,27 @@ async fn launch_bot_task_locked(
                 false,
             );
             updated_bot = saved;
+            if updated_bot.default_shepherd {
+                if let Ok(changed) = crate::orchestration::settings::set_session_switch(
+                    &state.db,
+                    agent_kind,
+                    &bound_asid,
+                    true,
+                    "bot_default",
+                )
+                .await
+                {
+                    if changed {
+                        let _ =
+                            state
+                                .orchestration_events
+                                .send(OrchestrationEvent::SessionSwitch {
+                                    asid: bound_asid.clone(),
+                                    enabled: true,
+                                });
+                    }
+                }
+            }
             publish_bot(state, &updated_bot);
         }
     } else if pending_role_block.is_some() && !bound_asid.is_empty() {
@@ -1434,6 +1506,370 @@ pub(crate) async fn dispatch_bot(
             })))
         }
     }
+}
+
+/// `POST /api/orchestrations/bots/{id}/start`: unified flexible entry point
+/// supporting all 4 usage combinations of a Named Bot:
+/// - `resident: false, orchestrate: true`  -> new project Shepherd Lead session
+/// - `resident: false, orchestrate: false` -> new project solo session
+/// - `resident: true,  orchestrate: true`  -> Shepherd Lead in Bot's resident session
+/// - `resident: true,  orchestrate: false` -> solo turn in Bot's resident session
+pub(crate) async fn start_bot(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    caller: Caller,
+    is_local_desktop: bool,
+    id_or_name: &str,
+    body: StartBotBody,
+) -> ApiResult<Json<Value>> {
+    if caller.kind == DeviceKind::Gateway {
+        return Err(crate::platform::http::peer_forbidden());
+    }
+    let clean_goal = body.goal.trim().to_owned();
+    if clean_goal.is_empty() || !valid_goal(&clean_goal) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Supply a non-empty goal (at most 32 KiB)",
+        ));
+    }
+    if body.attachments.len() > MAX_BOT_ATTACHMENTS
+        || body
+            .attachments
+            .iter()
+            .any(|a| a.trim().is_empty() || a.len() > 4096)
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "attachments must be at most 16 non-empty references",
+        ));
+    }
+
+    let bot = store::resolve(&state.db, id_or_name)
+        .await
+        .map_err(super::super::routes::internal)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "bot_not_found", "No such Bot"))?;
+
+    let orchestrate = body.orchestrate.unwrap_or(bot.default_shepherd);
+    let resident = body.resident.unwrap_or(false);
+    let auto_approve = body.auto_approve.unwrap_or(orchestrate)
+        && (state.config.allow_remote_auto_approve || is_local_desktop);
+
+    // 1. Resident + Solo -> set session switch off (if resident session exists)
+    //    and dispatch through the resident session pipeline.
+    if resident && !orchestrate {
+        if let (Some(agent_id), Some(asid)) =
+            (bot.active_agent.as_deref(), bot.active_asid.as_deref())
+        {
+            if let Ok(changed) = crate::orchestration::settings::set_session_switch(
+                &state.db,
+                agent_id,
+                asid,
+                false,
+                &format!("device:{}", caller.device_id),
+            )
+            .await
+            {
+                if changed {
+                    let _ = state
+                        .orchestration_events
+                        .send(OrchestrationEvent::SessionSwitch {
+                            asid: asid.to_owned(),
+                            enabled: false,
+                        });
+                }
+            }
+        }
+        return dispatch_bot(
+            state,
+            caller,
+            is_local_desktop,
+            &bot.id,
+            DispatchBotBody {
+                goal: clean_goal,
+                source_asid: None,
+                cwd: body.cwd,
+                attachments: body.attachments,
+                computer_ids: body.computer_ids,
+                client_ref: body.client_ref,
+                auto_approve: Some(auto_approve),
+            },
+        )
+        .await;
+    }
+
+    // 2. Orchestrated Shepherd Lead (either inside the Bot's resident session
+    //    or in a brand-new project session).
+    if orchestrate {
+        let client_ref = match body.client_ref {
+            Some(r) if !r.trim().is_empty() => r,
+            _ => format!("botstart-{}", uuid::Uuid::new_v4().simple()),
+        };
+        let (target_asid, fallback_cwd) = if resident {
+            let lock = bot_lock(&state.generation, &bot.id);
+            let _guard = lock.lock().await;
+            let fresh_bot = store::get(&state.db, &bot.id)
+                .await
+                .map_err(super::super::routes::internal)?
+                .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "bot_not_found", "No such Bot"))?;
+            let explicit_cwd = body.cwd.as_deref().is_some_and(|c| !c.trim().is_empty());
+            let prepared = ensure_home_locked(
+                state,
+                &fresh_bot,
+                body.cwd.as_deref(),
+                explicit_cwd,
+                auto_approve,
+            )
+            .await?;
+            if let Ok(changed) = crate::orchestration::settings::set_session_switch(
+                &state.db,
+                &prepared.info.agent_id,
+                &prepared.info.asid.0,
+                true,
+                &format!("device:{}", caller.device_id),
+            )
+            .await
+            {
+                if changed {
+                    let _ = state
+                        .orchestration_events
+                        .send(OrchestrationEvent::SessionSwitch {
+                            asid: prepared.info.asid.0.clone(),
+                            enabled: true,
+                        });
+                }
+            }
+            (Some(prepared.info.asid.0), prepared.info.directory)
+        } else {
+            (None, None)
+        };
+        let resolved_cwd = resolve_directory(body.cwd.as_deref(), fallback_cwd.as_deref())?
+            .or_else(|| dirs::home_dir().map(|h| h.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "/tmp".to_owned());
+        let mut start_json = json!({
+            "client_ref": client_ref,
+            "goal": clean_goal,
+            "cwd": resolved_cwd,
+            "bot_id": bot.id,
+            "attachments": body.attachments,
+            "computer_ids": body.computer_ids,
+            "auto_approve": auto_approve,
+        });
+        if let Some(asid) = target_asid {
+            start_json["asid"] = json!(asid);
+        }
+        if let Some(model) = body.model.filter(|m| !m.trim().is_empty()) {
+            start_json["model"] = json!(model);
+        }
+        if let Some(variant) = body.variant.filter(|v| !v.trim().is_empty()) {
+            start_json["variant"] = json!(variant);
+        }
+        if let Some(mode) = body.mode.filter(|m| !m.trim().is_empty()) {
+            start_json["mode"] = json!(mode);
+        }
+        return crate::orchestration::routes::start_value(
+            state.clone(),
+            headers.clone(),
+            start_json,
+        )
+        .await;
+    }
+
+    // 3. New Independent Project Session · Solo (`resident == false && orchestrate == false`).
+    if let Some(ref remote_machine) = bot.spec.machine {
+        if !crate::orchestration::candidates::is_self_machine(state, Some(remote_machine)) {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "bot_remote_machine_unsupported",
+                "Solo project session requires a local agent on this computer (or enable Shepherd orchestration)",
+            ));
+        }
+    }
+    let manager = state
+        .agent_runtime
+        .manager_for_agent(&bot.spec.agent)
+        .await
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::CONFLICT,
+                "agent_unavailable",
+                "The Bot's configured agent is not available on this computer",
+            )
+        })?;
+    let agent_kind = manager.agent().kind().to_owned();
+    let target_cwd = resolve_directory(body.cwd.as_deref(), None)?;
+    let mut mentions = Vec::new();
+    if !body.computer_ids.is_empty() {
+        if !crate::mcp::inject::enabled(&state.config) {
+            return Err(
+                crate::agents::computer_context::ComputerContextError::Unavailable
+                    .before_dispatch(),
+            );
+        }
+        crate::agents::computer_context::context(state, &body.computer_ids)
+            .await
+            .map_err(crate::agents::computer_context::ComputerContextError::before_dispatch)?;
+        let peers = state.peers.list().await.map_err(|_| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_mentions",
+                "Could not read linked computers",
+            )
+        })?;
+        mentions = body
+            .computer_ids
+            .iter()
+            .filter_map(|id| {
+                if id == &state.config.server_id {
+                    Some("self".to_owned())
+                } else {
+                    peers
+                        .iter()
+                        .find(|peer| &peer.server_id == id)
+                        .map(|peer| peer.name.clone())
+                }
+            })
+            .collect();
+    }
+    let block = role_block(&bot.name, &bot.role);
+    let takes_inst = manager.agent().takes_session_instructions();
+    let chosen_model = body
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| bot.spec.model.clone());
+    let chosen_variant = body
+        .variant
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| bot.spec.variant.clone());
+    let by = Requested {
+        forwarding: ForwardingContext::Unknown,
+        by: TaskPrincipal {
+            kind: PrincipalKind::Device,
+            id: caller.device_id.clone(),
+        },
+        origin: TaskOrigin::Device,
+        parent: None,
+        name: Some(caller.name),
+        server_id: None,
+    };
+    let request = DelegateRequest {
+        delivery: Some(Delivery::Session),
+        goal: clean_goal.clone(),
+        cwd: target_cwd.clone(),
+        agent_id: Some(agent_kind.clone()),
+        mode: body.mode.filter(|m| !m.trim().is_empty()),
+        model: chosen_model,
+        variant: chosen_variant,
+        machine: None,
+        label: Some(format!(
+            "{}: {}",
+            bot.name,
+            concise_excerpt(&clean_goal, 96)
+        )),
+        mentions,
+        computer_ids: body.computer_ids,
+        client_ref: body.client_ref,
+        session_id: None,
+        attachments: body.attachments,
+        spec: None,
+    };
+    let view = state
+        .tasks
+        .delegate_with(
+            state,
+            by,
+            request,
+            None,
+            Some(&clean_goal),
+            auto_approve,
+            Some(block.as_str()),
+            None,
+        )
+        .await
+        .map_err(map_task_err)?;
+    let bound_asid = match &view.binding {
+        crate::tasks::domain::TaskBinding::AgentSession { asid, .. } => asid.clone(),
+        _ => String::new(),
+    };
+    let mut updated_bot = bot.clone();
+    if !bound_asid.is_empty() {
+        state
+            .agent_runtime
+            .record_session_route(&bound_asid, &agent_kind)
+            .await;
+        if takes_inst {
+            let _ = manager
+                .agent()
+                .set_session_instruction(&bound_asid, BOT_INSTRUCTION_KEY, &block)
+                .await;
+        }
+        if let Ok(changed) = crate::orchestration::settings::set_session_switch(
+            &state.db,
+            &agent_kind,
+            &bound_asid,
+            false,
+            &format!("device:{}", caller.device_id),
+        )
+        .await
+        {
+            if changed {
+                let _ = state
+                    .orchestration_events
+                    .send(OrchestrationEvent::SessionSwitch {
+                        asid: bound_asid.clone(),
+                        enabled: false,
+                    });
+            }
+        }
+        if let Ok(Some(saved)) =
+            store::record_persona_session(&state.db, &bot.id, &agent_kind, &bound_asid).await
+        {
+            updated_bot = saved;
+            publish_bot(state, &updated_bot);
+        }
+    }
+    let session_info = manager
+        .sessions()
+        .get_session(&bound_asid)
+        .await
+        .unwrap_or_else(|_| AgentSessionInfo {
+            asid: AgentSessionId(bound_asid.clone()),
+            agent_id: agent_kind.clone(),
+            backend_session_id: String::new(),
+            title: concise_excerpt(&clean_goal, 60),
+            mode: None,
+            model: None,
+            status: AgentSessionStatus::Busy,
+            runtime: None,
+            context_usage: None,
+            git_info: None,
+            agent_name: None,
+            agent_role: None,
+            directory: target_cwd,
+            cost: None,
+            tokens: None,
+            limit: None,
+            parent_id: None,
+            project_id: None,
+            outcome: None,
+            error: None,
+            revert: None,
+            fork: None,
+            time_idle: None,
+            time_viewed: None,
+            prompt_suggestion: None,
+            deleted: false,
+            updated_ms: crate::tasks::domain::now_ms(),
+        });
+    Ok(Json(json!({
+        "routed": "solo_session",
+        "bot": updated_bot,
+        "asid": bound_asid,
+        "agent_id": agent_kind,
+        "task_id": view.task_id,
+        "session": session_info,
+    })))
 }
 
 /// Resume FIFO dispatch drainers on Gateway startup for any Bots that still
