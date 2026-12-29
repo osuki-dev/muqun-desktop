@@ -339,6 +339,7 @@ impl Fleet {
                 hub,
                 inbox.clone(),
                 self.ephemeral.clone(),
+                None,
             ));
         }
     }
@@ -513,11 +514,15 @@ async fn fetch_and_publish_sessions(
     hub: Arc<dyn SessionHub>,
     inbox: Arc<Inbox>,
     ephemeral: Arc<Mutex<super::projection::EphemeralSessions>>,
+    info_tx: Option<tokio::sync::mpsc::Sender<Vec<AgentSessionInfo>>>,
 ) {
     if let Some(mut sessions) = fetch_computer_sessions(hub).await {
         {
             let hidden = ephemeral.lock().unwrap();
             sessions.retain(|s| !hidden.contains(&s.asid));
+        }
+        if let Some(tx) = info_tx {
+            let _ = tx.try_send(sessions.clone());
         }
         inbox.push(Update::FleetSessions { computer, sessions });
     }
@@ -544,6 +549,8 @@ async fn watch(
     push_link(tracker.start(&mut link));
     let mut ledger = Ledger::default();
     let (tx, mut snapshots) = tokio::sync::mpsc::channel(8);
+    let (sessions_info_tx, mut sessions_info_rx) =
+        tokio::sync::mpsc::channel::<Vec<AgentSessionInfo>>(4);
     let mut epoch = 0;
     let mut read = tokio::spawn(reconcile(
         hub.clone(),
@@ -556,6 +563,7 @@ async fn watch(
         hub.clone(),
         inbox.clone(),
         ephemeral.clone(),
+        Some(sessions_info_tx.clone()),
     ));
     let mut last_read = Instant::now();
     let mut last_sessions_read = Instant::now();
@@ -603,6 +611,11 @@ async fn watch(
                 }
             },
             Some(next) = link_changed(&mut link) => push_link(tracker.update(next)),
+            Some(sessions) = sessions_info_rx.recv() => {
+                for session in sessions {
+                    ledger.info.insert(session.asid.0.clone(), session);
+                }
+            },
             Some(result) = snapshots.recv() => {
                 // It answered a read: a link still connecting is up.
                 push_link(tracker.answered());
@@ -634,6 +647,7 @@ async fn watch(
                         hub.clone(),
                         inbox.clone(),
                         ephemeral.clone(),
+                        Some(sessions_info_tx.clone()),
                     ));
                 }
                 let raised = ledger.gate.finished_attentions(Instant::now());

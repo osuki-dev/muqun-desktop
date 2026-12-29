@@ -278,7 +278,7 @@ pub(crate) async fn latest_for_caller(
     .await
 }
 
-pub(super) async fn list(db: &SqliteStore) -> anyhow::Result<Vec<Run>> {
+pub(crate) async fn list(db: &SqliteStore) -> anyhow::Result<Vec<Run>> {
     db.call(move |db| {
         let mut query = db.prepare(&format!(
             "SELECT {COLUMNS} FROM orchestration_runs ORDER BY created_ms DESC,id LIMIT 100"
@@ -289,6 +289,61 @@ pub(super) async fn list(db: &SqliteStore) -> anyhow::Result<Vec<Run>> {
         Ok(rows)
     })
     .await
+}
+
+/// Whether `asid` is bound to a non-Lead task inside any Shepherd orchestration
+/// run (such as an independent `Review`, `Verification`, `Advisor`, or delegated
+/// `Bot` attempt, even when `parent_task_id` is empty).
+pub(crate) async fn is_non_lead_run_session(db: &SqliteStore, asid: &str) -> bool {
+    let asid = asid.trim();
+    if asid.is_empty() {
+        return false;
+    }
+    let asid = asid.to_owned();
+    db.call(move |db| {
+        if !has_sqlite_table(db, "tasks") || !has_sqlite_table(db, "orchestration_runs") {
+            return Ok(false);
+        }
+        let has_attempts = has_sqlite_table(db, "task_attempts");
+        let found: i64 = if has_attempts {
+            db.query_row(
+                "SELECT EXISTS( \
+                   SELECT 1 FROM tasks t \
+                   JOIN orchestration_runs r ON r.id = t.run_id \
+                   LEFT JOIN task_attempts a ON a.task_id = t.id \
+                   WHERE (a.asid = ?1 \
+                          OR (json_extract(t.binding, '$.kind') = 'agent_session' \
+                              AND json_extract(t.binding, '$.asid') = ?1)) \
+                     AND t.id != COALESCE( \
+                           NULLIF(json_extract(r.state_json, '$.lead_task_id'), ''), \
+                           NULLIF(r.task_id, ''), \
+                           '' \
+                         ) \
+                 )",
+                params![asid],
+                |r| r.get(0),
+            )?
+        } else {
+            db.query_row(
+                "SELECT EXISTS( \
+                   SELECT 1 FROM tasks t \
+                   JOIN orchestration_runs r ON r.id = t.run_id \
+                   WHERE json_extract(t.binding, '$.kind') = 'agent_session' \
+                     AND json_extract(t.binding, '$.asid') = ?1 \
+                     AND t.id != COALESCE( \
+                           NULLIF(json_extract(r.state_json, '$.lead_task_id'), ''), \
+                           NULLIF(r.task_id, ''), \
+                           '' \
+                         ) \
+                 )",
+                params![asid],
+                |r| r.get(0),
+            )?
+        };
+        Ok(found != 0)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 pub(super) async fn by_ref(

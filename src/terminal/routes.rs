@@ -979,10 +979,12 @@ pub(crate) fn retire_activity_hub(state: &AppState, session_id: &str) -> bool {
 /// turn that ended ([`AgentPushGates`]).
 pub(crate) fn spawn_agent_permission_watchers(state: AppState) {
     let mut rx = state.agent_runtime.subscribe_events();
+    let mut orch_rx = state.orchestration_events.subscribe();
     let state = state.clone();
 
     tokio::spawn(async move {
         let mut gates = AgentPushGates::default();
+        let mut run_states = crate::orchestration::seed_run_push_states(&state).await;
         // A turn end is confirmed after `COMPLETION_GRACE` of idle, which no
         // event marks: the same two-second beat the pane watcher polls on.
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -995,6 +997,52 @@ pub(crate) fn spawn_agent_permission_watchers(state: AppState) {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
+                orch = orch_rx.recv() => {
+                    match orch {
+                        Ok(crate::orchestration::events::OrchestrationEvent::Updated(updated)) => {
+                            if let Some(outcome) =
+                                crate::orchestration::read_run_push_outcome(&state, &updated.run_id).await
+                            {
+                                let prev =
+                                    run_states.insert(outcome.run_id.clone(), outcome.state);
+                                if prev != Some(outcome.state) {
+                                    if outcome.state == "done"
+                                        && matches!(
+                                            prev,
+                                            None | Some(
+                                                "working"
+                                                    | "waiting_children"
+                                                    | "waiting_quota"
+                                                    | "paused"
+                                                    | "needs_you"
+                                            )
+                                        )
+                                    {
+                                        gates.record_external_completion(
+                                            &outcome.coder_asid,
+                                            Instant::now(),
+                                        );
+                                        let state = state.clone();
+                                        tokio::spawn(async move {
+                                            deliver_run_outcome_push(&state, outcome, true).await;
+                                        });
+                                    } else if matches!(outcome.state, "needs_you" | "failed")
+                                        && !matches!(prev, Some("needs_you" | "failed"))
+                                    {
+                                        gates.cancel_pending_completion(&outcome.coder_asid);
+                                        let state = state.clone();
+                                        tokio::spawn(async move {
+                                            deliver_run_outcome_push(&state, outcome, false).await;
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                    }
+                    continue;
+                }
                 _ = tick.tick() => {
                     for asid in gates.completions_ready(Instant::now()) {
                         // Naming the agent and checking the session is not a
@@ -1130,6 +1178,26 @@ impl AgentPushGates {
             _ => {
                 self.idle_since.remove(asid);
             }
+        }
+    }
+
+    /// Suppress any trailing turn-end push on `asid` after an orchestration
+    /// run already pushed its authoritative completion notice.
+    pub(crate) fn record_external_completion(&mut self, asid: &str, now: Instant) {
+        if asid.is_empty() {
+            return;
+        }
+        self.idle_since.remove(asid);
+        self.completed_at
+            .retain(|_, sent| now.saturating_duration_since(*sent) < COMPLETION_COOLDOWN);
+        self.completed_at.insert(asid.to_owned(), now);
+    }
+
+    /// Clear a pending grace-period turn-end timer on `asid` when its Shepherd
+    /// run entered `needs_you` or `failed` instead of finishing cleanly.
+    pub(crate) fn cancel_pending_completion(&mut self, asid: &str) {
+        if !asid.is_empty() {
+            self.idle_since.remove(asid);
         }
     }
 
@@ -1336,6 +1404,73 @@ async fn read_completion_snapshot(
     manager.sessions().preview_snapshot(&session_id).await
 }
 
+async fn deliver_run_outcome_push(
+    state: &AppState,
+    outcome: crate::orchestration::RunPushOutcome,
+    completed: bool,
+) {
+    let (resolved_agent, live_title) = if outcome.coder_asid.is_empty() {
+        (String::new(), None)
+    } else {
+        agent_and_push_title(state, &outcome.coder_asid).await
+    };
+    let agent_id = if !outcome.agent_id.is_empty() {
+        outcome.agent_id.as_str()
+    } else {
+        resolved_agent.as_str()
+    };
+    let title = live_title.or_else(|| {
+        crate::connectivity::push::push_session_title(&outcome.goal, &outcome.coder_asid, agent_id)
+    });
+    let server_label = current_server_label(&state.config.label);
+    let notice = if completed {
+        let summary = outcome
+            .coder_summary
+            .as_deref()
+            .and_then(crate::connectivity::push::summarize_completion_text)
+            .or_else(|| crate::connectivity::push::summarize_completion_text(&outcome.line));
+        let mut notice = completion_notification(
+            &state.config.server_id,
+            &server_label,
+            agent_id,
+            &outcome.coder_asid,
+            title,
+            summary,
+        );
+        notice
+            .data
+            .insert("orchestration_id".into(), json!(outcome.run_id));
+        notice
+    } else {
+        let mut data = serde_json::Map::new();
+        data.insert("type".into(), json!("orchestration.attention"));
+        data.insert("category".into(), json!("question"));
+        data.insert("server_id".into(), json!(state.config.server_id));
+        data.insert("orchestration_id".into(), json!(outcome.run_id));
+        if !agent_id.is_empty() {
+            data.insert("agent_id".into(), json!(agent_id));
+        }
+        if !outcome.coder_asid.is_empty() {
+            data.insert("asid".into(), json!(outcome.coder_asid));
+        }
+        AgentPushNotice {
+            notice: AgentNotice::AgentBlocked,
+            server_label: server_label.trim().to_owned(),
+            session_title: title,
+            agent_name: agents::runtime::agent_display_name(agent_id).map(str::to_owned),
+            data,
+            choices: Vec::new(),
+            detail: state
+                .config
+                .rich_agent_pushes
+                .then(|| PushDetail::from_question(&outcome.line))
+                .flatten(),
+            completion_summary: None,
+        }
+    };
+    deliver_agent_notification(state, notice).await;
+}
+
 /// Push a native session's confirmed turn end, unless the session is a child
 /// (a subagent, or a sub-task another task delegated): the turn its parent
 /// runs is what the user waits on, and the parent is told of the child's.
@@ -1343,7 +1478,9 @@ async fn deliver_agent_completion(state: &AppState, asid: &str) {
     let Some(manager) = state.agent_runtime.manager_for_session(asid).await else {
         return;
     };
-    if state.tasks.is_subtask_session(asid).await {
+    if state.tasks.is_subtask_session(asid).await
+        || crate::orchestration::suppresses_session_turn_completion(state, asid).await
+    {
         return;
     }
     let info = tokio::time::timeout(Duration::from_secs(3), manager.sessions().get_session(asid))
@@ -3364,6 +3501,78 @@ mod tests {
             gates.admit(&status(s), at(secs));
         }
         assert_eq!(gates.completions_ready(at(cooldown + 41 + grace)).len(), 1);
+
+        // Authoritative Shepherd run completion suppresses the trailing 30s turn-end push,
+        // and entering `needs_you` cancels any pending grace-period turn-end push.
+        let mut gates = super::AgentPushGates::default();
+        for (secs, s) in [(0, S::Busy), (1, S::Idle)] {
+            gates.admit(&status(s), at(secs));
+        }
+        gates.record_external_completion("ses_1", at(2));
+        assert!(gates.completions_ready(at(1 + grace)).is_empty());
+
+        let mut gates = super::AgentPushGates::default();
+        for (secs, s) in [(0, S::Busy), (1, S::Idle)] {
+            gates.admit(&status(s), at(secs));
+        }
+        gates.cancel_pending_completion("ses_1");
+        assert!(gates.completions_ready(at(1 + grace)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn shepherd_review_child_and_active_lead_suppress_raw_turn_completion_push() {
+        let state = test_state("admin", Vec::new());
+        state
+            .db
+            .call(|db| {
+                db.execute(
+                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, task_id, state_json) \
+                     VALUES ('o_push_1', 'dev', 'ref_1', ?1, 100, 't_lead_1', ?2)",
+                    rusqlite::params![
+                        r#"{"client_ref":"ref_1","goal":"Fix paging","cwd":"/tmp","asid":"asid_lead_1","coordinator":"claude"}"#,
+                        r#"{"coder_asid":"asid_lead_1","lead_task_id":"t_lead_1","mao_phase":"reviewing"}"#,
+                    ],
+                )?;
+                db.execute(
+                    "INSERT INTO tasks(id, seq, kind, state, origin, created_by, goal, binding, created_ms, updated_ms, run_id, client_ref) \
+                     VALUES ('t_rev_1', 1, 'agent', 'done', 'device', 'dev', 'Review work', ?1, 110, 120, 'o_push_1', 'action:o_push_1:review:1')",
+                    rusqlite::params![r#"{"kind":"agent_session","agent_id":"codex","asid":"asid_rev_1"}"#],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Reviewer session (parent_task_id = NULL, linked via run_id) must be suppressed!
+        assert!(
+            crate::orchestration::suppresses_session_turn_completion(&state, "asid_rev_1").await
+        );
+        // Active Shepherd Lead waiting on Review must also suppress premature raw turn-end!
+        assert!(
+            crate::orchestration::suppresses_session_turn_completion(&state, "asid_lead_1").await
+        );
+
+        // Once the run is Approved (`done`), future plain turns on `asid_lead_1` are NOT suppressed,
+        // while `asid_rev_1` remains a non-Lead child session.
+        state
+            .db
+            .call(|db| {
+                db.execute(
+                    "UPDATE orchestration_runs SET state_json = ?1 WHERE id = 'o_push_1'",
+                    rusqlite::params![
+                        r#"{"coder_asid":"asid_lead_1","lead_task_id":"t_lead_1","mao_phase":"approved"}"#
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            crate::orchestration::suppresses_session_turn_completion(&state, "asid_rev_1").await
+        );
+        assert!(
+            !crate::orchestration::suppresses_session_turn_completion(&state, "asid_lead_1").await
+        );
     }
 
     /// One menu, one push: a blocked or input push for a pane showing a

@@ -3427,6 +3427,7 @@ pub(super) fn merge_gateway_run(
         };
         let snapshot = existing.clone();
         remember_run_child_contexts(s, &snapshot);
+        notify_run_state_transition(s, &snapshot, false);
         return Some(if was_same_rev {
             None
         } else {
@@ -3434,7 +3435,164 @@ pub(super) fn merge_gateway_run(
         });
     }
 
+    let seed_only = view.is_none() && !s.orchestration.pending_start_runs.contains_key(id);
     remember_run_child_contexts(s, &gw_run);
+    let snapshot = gw_run.clone();
     s.orchestration.runs.push(gw_run);
+    notify_run_state_transition(s, &snapshot, seed_only);
     Some(rev_pair_if_local)
+}
+
+fn run_notice_keys(computer: &str, run: &MaoRun) -> (String, String) {
+    let norm = crate::config::normalize_active_computer(computer);
+    let run_key = format!("mao-run:{norm}:{}", run.id);
+    let primary = if !run.coder_asid.is_empty() && !run.coder_asid.starts_with("new-") {
+        crate::model::fleet_attention::notice_key(&norm, &run.coder_asid)
+    } else {
+        run_key.clone()
+    };
+    (primary, run_key)
+}
+
+fn notify_run_state_transition(s: &mut UiState, run: &MaoRun, seed_only: bool) {
+    let next = run.notification_state();
+    if seed_only {
+        s.orchestration
+            .notified_run_states
+            .entry(run.id.clone())
+            .or_insert(next);
+        return;
+    }
+    let prev = s
+        .orchestration
+        .notified_run_states
+        .insert(run.id.clone(), next);
+    if prev == Some(next) {
+        return;
+    }
+
+    let norm_comp = crate::config::normalize_active_computer(&run.computer);
+    let (primary_key, fallback_run_key) = run_notice_keys(&norm_comp, run);
+
+    // Withdraw any lingering `needs_you` desktop notice/toast once the run
+    // moves out of `needs_you` (e.g. Retry / Skip / Resume / Cancel / Approved).
+    if prev == Some("needs_you") && next != "needs_you" {
+        crate::platform::notify::withdraw(&primary_key);
+        crate::platform::notify::withdraw(&fallback_run_key);
+        s.toasts.retain(|t| {
+            t.target.as_deref() != Some(primary_key.as_str())
+                && t.target.as_deref() != Some(fallback_run_key.as_str())
+        });
+    }
+
+    let should_emit = match next {
+        "done" => matches!(prev, None | Some("active" | "needs_you")),
+        "needs_you" => true,
+        _ => false,
+    };
+    if !should_emit {
+        return;
+    }
+
+    if next == "done" && !run.coder_asid.is_empty() && !run.coder_asid.starts_with("new-") {
+        let now = std::time::Instant::now();
+        s.orchestration
+            .notified_session_completions
+            .retain(|_, at| {
+                now.saturating_duration_since(*at) < crate::model::notify::COMPLETION_COOLDOWN
+            });
+        s.orchestration
+            .notified_session_completions
+            .insert((norm_comp.clone(), run.coder_asid.clone()), now);
+    }
+
+    let on_screen = !run.coder_asid.is_empty()
+        && (s.current_computer() == norm_comp
+            || s.session_open_on_computer(&norm_comp, &run.coder_asid))
+        && crate::platform::notify::window_focused()
+        && s.mode == Mode::Session
+        && ((s.selected.as_deref() == Some(run.coder_asid.as_str())
+            && s.active_session_computer() == norm_comp)
+            || s.tile_of_on(&norm_comp, &run.coder_asid).is_some());
+    if !s.cfg.notifications.enabled || on_screen {
+        return;
+    }
+
+    let lang = s.cfg.general.language;
+    let locale = lang.locale();
+    let info = (!run.coder_asid.is_empty())
+        .then(|| s.session_on_computer(&norm_comp, &run.coder_asid))
+        .flatten();
+    let agent_id = if !run.coder.agent.is_empty() {
+        run.coder.agent.as_str()
+    } else {
+        info.map_or("", |i| i.agent_id.as_str())
+    };
+    let agent_name = if !agent_id.is_empty() {
+        s.agent_name(agent_id)
+    } else {
+        muqun_gateway::platform::i18n::t(locale, "Agent").to_owned()
+    };
+    let heading = if next == "done" {
+        "Agent done"
+    } else {
+        "Agent blocked"
+    };
+    let base_title = info
+        .and_then(|i| crate::model::notify::session_title(&i.title, &run.coder_asid, agent_id))
+        .or_else(|| crate::model::notify::session_title(&run.goal, &run.coder_asid, agent_id))
+        .unwrap_or_else(|| muqun_gateway::platform::i18n::t(locale, heading).to_owned());
+    let title = format!("{} · {base_title}", s.computer_name(&norm_comp));
+
+    let body = if next == "done" {
+        muqun_gateway::connectivity::push::summarize_completion_text(&run.coder_summary)
+            .or_else(|| {
+                run.attention.as_ref().and_then(|a| {
+                    muqun_gateway::connectivity::push::summarize_completion_text(&a.line)
+                })
+            })
+            .unwrap_or_else(|| {
+                muqun_gateway::platform::i18n::t_slots(
+                    locale,
+                    "{name} finished running.",
+                    &[("name", &agent_name)],
+                )
+            })
+    } else {
+        run.attention
+            .as_ref()
+            .map(|a| a.line.trim())
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .or_else(|| match &run.phase {
+                MaoPhase::Failed { error } if !error.trim().is_empty() => {
+                    Some(error.trim().to_owned())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                muqun_gateway::platform::i18n::t_slots(
+                    locale,
+                    "{name} needs your input.",
+                    &[("name", &agent_name)],
+                )
+            })
+    };
+
+    let waiting = next == "needs_you";
+    if waiting {
+        s.add_toast(
+            crate::ui::ToastLevel::Warning,
+            title.clone(),
+            Some(body.clone()),
+            Some(primary_key.clone()),
+        );
+    }
+    crate::platform::notify::show(crate::platform::notify::Notice {
+        key: primary_key,
+        title,
+        body,
+        waiting,
+        action: crate::ui::copy::tr(lang, "Open"),
+    });
 }

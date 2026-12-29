@@ -2959,6 +2959,9 @@ impl UiState {
     }
 
     pub fn open_session_on(&mut self, computer: &str, asid: &str) {
+        if asid.trim().is_empty() {
+            return;
+        }
         let computer = crate::config::normalize_active_computer(computer);
         if self.computer_needs_pairing(&computer) {
             self.open_pairing(computer);
@@ -3030,6 +3033,26 @@ impl UiState {
             self.open_settings(SettingsTab::Diagnostics);
             self.diagnostic_filter = Default::default();
             self.diagnostic_filter.selected = Some(id);
+            return;
+        }
+        if let Some(rest) = key.strip_prefix("mao-run:") {
+            if let Some((computer, run_id)) = rest.split_once(':') {
+                let comp = crate::config::normalize_active_computer(computer);
+                if self.current_computer() != comp {
+                    self.switch_computer(comp.clone());
+                }
+                if let Some(coder_asid) = self
+                    .orchestration
+                    .runs
+                    .iter()
+                    .find(|r| r.id == run_id)
+                    .map(|r| r.coder_asid.clone())
+                    .filter(|id| !id.is_empty() && !id.starts_with("new-"))
+                {
+                    self.open_session_on(&comp, &coder_asid);
+                }
+                orchestration::View::open_inspector_for_run(self, run_id);
+            }
             return;
         }
         if let Ok((computer, asid)) = serde_json::from_str::<(String, String)>(key) {
@@ -7230,7 +7253,15 @@ impl UiState {
             if !self.cfg.notifications.enabled || on_screen {
                 continue;
             }
-            let info = change.info.get(&attention.asid);
+            let info = change
+                .info
+                .get(&attention.asid)
+                .or_else(|| self.session_on_computer(&computer, &attention.asid));
+            if attention.kind == crate::model::notify::AttentionKind::Finished
+                && self.should_suppress_session_completion_notice(&computer, &attention.asid, info)
+            {
+                continue;
+            }
             let agent = info.map(|i| self.agent_name(&i.agent_id));
             if let Some(mut notice) = crate::model::notify::compose(
                 &attention,
@@ -7260,6 +7291,52 @@ impl UiState {
                 crate::platform::notify::show(notice);
             }
         }
+    }
+
+    fn should_suppress_session_completion_notice(
+        &self,
+        computer: &str,
+        asid: &str,
+        info: Option<&AgentSessionInfo>,
+    ) -> bool {
+        let norm_comp = crate::config::normalize_active_computer(computer);
+        if info.is_some_and(|i| self.is_subagent_session_on(&norm_comp, i))
+            || self
+                .cfg
+                .ui
+                .subagent_contexts
+                .iter()
+                .any(|c| c.computer == norm_comp && c.asid == asid)
+        {
+            return true;
+        }
+        let lineage = session_lineage::RunLineage::new(&self.orchestration.runs);
+        if lineage.internal.contains(asid) {
+            return true;
+        }
+        if self
+            .orchestration
+            .notified_session_completions
+            .get(&(norm_comp.clone(), asid.to_string()))
+            .is_some_and(|at| at.elapsed() < crate::model::notify::COMPLETION_COOLDOWN)
+        {
+            return true;
+        }
+        if let Some(latest_run) = self
+            .orchestration
+            .runs
+            .iter()
+            .filter(|r| {
+                crate::config::normalize_active_computer(&r.computer) == norm_comp
+                    && r.coder_asid == asid
+            })
+            .max_by_key(|r| (r.created_ms, r.rev))
+        {
+            if !matches!(latest_run.notification_state(), "done" | "cancelled") {
+                return true;
+            }
+        }
+        false
     }
 
     fn on_theme(&mut self, update: ThemeUpdate) {
@@ -9578,6 +9655,119 @@ mod tests {
         assert_eq!(s.waiting_count(), 0);
         s.switch_computer("local".into());
         assert_eq!(s.form_inputs["question/answer"].text, "local private draft");
+    }
+
+    #[test]
+    fn completion_suppression_filters_shepherd_children_mid_run_lead_and_empty_open() {
+        use crate::model::fleet_attention::Change;
+        use crate::model::notify::{Attention, AttentionKind};
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.current_computer = "local".into();
+        s.cfg.notifications.enabled = true;
+
+        // Opening an empty session id (e.g. a Shepherd run whose Lead failed before
+        // binding `coder_asid`) must be a no-op rather than selecting `""`.
+        s.open_session_on("local", "   ");
+        assert!(s.selected.is_none());
+
+        let mut lead = session_fixture("lead-1");
+        lead.title = "Verify pagination fixes".into();
+        let bot = session_fixture("bot-1");
+        let reviewer = session_fixture("rev-1");
+        s.sessions = vec![lead.clone(), bot.clone(), reviewer.clone()];
+        s.remember_subagent_context("bot-1", Some("lead-1"));
+
+        let mut run = orchestration::MaoRun {
+            id: "o_run_1".into(),
+            computer: "local".into(),
+            goal: "Verify pagination fixes".into(),
+            coder_asid: "lead-1".into(),
+            reviewer_asid: Some("rev-1".into()),
+            phase: orchestration::MaoPhase::Coding { round: 1 },
+            created_ms: 10,
+            rev: 1,
+            ..Default::default()
+        };
+        s.orchestration.runs.push(run.clone());
+
+        // Delegated Bot, Shepherd Review child, and mid-run Shepherd Lead must all suppress Finished.
+        assert!(s.should_suppress_session_completion_notice("local", "bot-1", Some(&bot)));
+        assert!(s.should_suppress_session_completion_notice("local", "rev-1", Some(&reviewer)));
+        assert!(s.should_suppress_session_completion_notice("local", "lead-1", Some(&lead)));
+
+        // Once the Shepherd run finishes (`Approved`) and its cooldown is not active,
+        // ordinary follow-up turns in `lead-1` are no longer suppressed.
+        run.phase = orchestration::MaoPhase::Approved {
+            round: 1,
+            summary: String::new(),
+        };
+        s.orchestration.runs[0] = run;
+        assert!(!s.should_suppress_session_completion_notice("local", "lead-1", Some(&lead)));
+
+        // When a Shepherd run enters `needs_you` live (not initial list seed), a warning toast is raised,
+        // and moving back to active (`Coding`) withdraws that toast.
+        let run_coding = serde_json::json!({
+            "run": {
+                "id": "o_live_2",
+                "rev": 1,
+                "created_ms": 20,
+                "request": { "goal": "Ship Grok effort fix", "cwd": "/project", "coordinator": "grok", "reviewer": { "agent": "codex" } },
+                "state": { "coder_asid": "", "coder_agent": "grok", "mao_phase": "coding" },
+                "attention": { "state": "working", "line": "Working", "actions": ["pause"], "code": "working", "params": {} }
+            }
+        });
+        orchestration::on_gateway_orchestration(&mut s, "local", 9001, Ok(run_coding));
+        assert!(s.toasts.is_empty());
+
+        let run_needs_you = serde_json::json!({
+            "run": {
+                "id": "o_live_2",
+                "rev": 2,
+                "created_ms": 20,
+                "request": { "goal": "Ship Grok effort fix", "cwd": "/project", "coordinator": "grok", "reviewer": { "agent": "codex" } },
+                "state": { "coder_asid": "", "coder_agent": "grok", "mao_phase": "failed" },
+                "attention": { "state": "needs_you", "line": "Verification failed: check exited 1", "actions": ["retry_item"], "code": "item_failed", "params": {} }
+            }
+        });
+        orchestration::on_gateway_orchestration(&mut s, "local", 9002, Ok(run_needs_you));
+        assert_eq!(s.toasts.len(), 1);
+        assert_eq!(
+            s.toasts[0].target.as_deref(),
+            Some("mao-run:local:o_live_2")
+        );
+
+        let run_resumed = serde_json::json!({
+            "run": {
+                "id": "o_live_2",
+                "rev": 3,
+                "created_ms": 20,
+                "request": { "goal": "Ship Grok effort fix", "cwd": "/project", "coordinator": "grok", "reviewer": { "agent": "codex" } },
+                "state": { "coder_asid": "", "coder_agent": "grok", "mao_phase": "coding" },
+                "attention": { "state": "working", "line": "Working", "actions": ["pause"], "code": "working", "params": {} }
+            }
+        });
+        orchestration::on_gateway_orchestration(&mut s, "local", 9003, Ok(run_resumed));
+        assert!(
+            s.toasts.is_empty(),
+            "leaving needs_you must withdraw its warning toast"
+        );
+
+        // Fallback lookup in `on_fleet_attention` finds session metadata in `s.sessions` even when `Change.info` is empty.
+        s.apply_updates(vec![Update::FleetAttention(Box::new(Change {
+            computer: "local".into(),
+            pending: vec![],
+            raised: vec![Attention {
+                asid: "lead-1".into(),
+                kind: AttentionKind::Question,
+                summary: None,
+            }],
+            info: HashMap::new(),
+        }))]);
+        assert!(
+            s.toasts.iter().any(|t| t.title.contains("Verify pagination fixes")),
+            "session title must fall back to UiState.sessions when Ledger.info lacks SessionUpdated"
+        );
     }
 
     #[test]

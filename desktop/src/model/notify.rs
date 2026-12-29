@@ -78,6 +78,7 @@ struct TurnSummaryState {
     texts: Vec<CompactTextItem>,
     tasks_complete: Option<String>,
     tasks_complete_id: Option<String>,
+    internal_envelope: bool,
     bytes: usize,
 }
 
@@ -97,6 +98,7 @@ impl TurnSummaryState {
         self.texts.clear();
         self.tasks_complete = None;
         self.tasks_complete_id = None;
+        self.internal_envelope = false;
         self.bytes = 0;
     }
 
@@ -266,6 +268,11 @@ impl Gate {
         for item in incoming {
             if item.role == TimelineRole::User {
                 held.clear();
+                if let AgentPart::Text { text } = &item.part {
+                    if muqun_gateway::is_agent_message_envelope(text) {
+                        held.internal_envelope = true;
+                    }
+                }
                 continue;
             }
             match &item.part {
@@ -324,6 +331,9 @@ impl Gate {
         for asid in ready {
             self.idle_since.remove(&asid);
             let turn = self.turn_summaries.remove(&asid);
+            if turn.as_ref().is_some_and(|t| t.internal_envelope) {
+                continue;
+            }
             if !self.completed_at.contains_key(&asid) {
                 self.completed_at.insert(asid.clone(), now);
                 let summary = turn.as_ref().and_then(TurnSummaryState::summarize);
@@ -598,5 +608,85 @@ mod tests {
             .summary
             .as_deref()
             .is_some_and(|s| s.starts_with("All checks passed")));
+    }
+
+    #[test]
+    fn cross_session_agent_message_turns_do_not_raise_user_finished_notice() {
+        let mut gate = Gate::default();
+        let t0 = Instant::now();
+        let envelope_user: TimelineItem = serde_json::from_value(serde_json::json!({
+            "id": "u-env",
+            "message_id": "m-env",
+            "role": "user",
+            "seq": 1,
+            "updated_ms": 1,
+            "part": {
+                "type": "text",
+                "text": "<muqun-agent-message msg_id=\"msg_1\" from_machine=\"osk\" from_agent=\"codex\">Ping</muqun-agent-message>"
+            }
+        }))
+        .unwrap();
+        let assistant_reply: TimelineItem = serde_json::from_value(serde_json::json!({
+            "id": "a-env",
+            "message_id": "m-env-a",
+            "role": "assistant",
+            "seq": 2,
+            "updated_ms": 2,
+            "part": {
+                "type": "text",
+                "text": "Internal coordination reply"
+            }
+        }))
+        .unwrap();
+        gate.admit(&status("s-env", AgentSessionStatus::Busy), t0);
+        gate.admit(
+            &AgentDomainEvent::TimelineUpsert {
+                asid: AgentSessionId("s-env".into()),
+                items: vec![envelope_user, assistant_reply],
+                groups: vec![],
+                seq: 2,
+            },
+            t0,
+        );
+        gate.admit(&status("s-env", AgentSessionStatus::Idle), t0);
+        assert!(
+            gate.finished_attentions(t0 + COMPLETION_GRACE).is_empty(),
+            "internal agent-to-agent turn must not notify the user"
+        );
+
+        // A subsequent real user turn in the same session notifies normally.
+        let t1 = t0 + COMPLETION_COOLDOWN + Duration::from_secs(10);
+        let real_user: TimelineItem = serde_json::from_value(serde_json::json!({
+            "id": "u-real",
+            "message_id": "m-real",
+            "role": "user",
+            "seq": 3,
+            "updated_ms": 3,
+            "part": { "type": "text", "text": "Deploy the update" }
+        }))
+        .unwrap();
+        let real_reply: TimelineItem = serde_json::from_value(serde_json::json!({
+            "id": "a-real",
+            "message_id": "m-real-a",
+            "role": "assistant",
+            "seq": 4,
+            "updated_ms": 4,
+            "part": { "type": "text", "text": "Deployment finished." }
+        }))
+        .unwrap();
+        gate.admit(&status("s-env", AgentSessionStatus::Busy), t1);
+        gate.admit(
+            &AgentDomainEvent::TimelineUpsert {
+                asid: AgentSessionId("s-env".into()),
+                items: vec![real_user, real_reply],
+                groups: vec![],
+                seq: 4,
+            },
+            t1,
+        );
+        gate.admit(&status("s-env", AgentSessionStatus::Idle), t1);
+        let raised = gate.finished_attentions(t1 + COMPLETION_GRACE);
+        assert_eq!(raised.len(), 1);
+        assert_eq!(raised[0].summary.as_deref(), Some("Deployment finished."));
     }
 }

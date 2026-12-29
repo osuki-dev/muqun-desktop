@@ -55,6 +55,7 @@ pub(crate) use platform::store::*;
 pub(crate) use platform::uploads::*;
 pub(crate) use platform::{discovery, git, i18n, parts, state_lock};
 pub use tasks::service::{home_relative, untitled_placeholder};
+pub use tasks::transcript::is_agent_message_envelope;
 pub(crate) use terminal::factory::*;
 pub(crate) use terminal::routes::*;
 pub(crate) use terminal::{

@@ -1064,6 +1064,88 @@ pub(crate) async fn run_led_by(
     })
 }
 
+/// Summary of an orchestration run's user-facing notification state.
+#[derive(Clone, Debug)]
+pub(crate) struct RunPushOutcome {
+    pub run_id: String,
+    pub state: &'static str,
+    pub line: String,
+    pub coder_asid: String,
+    pub agent_id: String,
+    pub goal: String,
+    pub coder_summary: Option<String>,
+}
+
+fn run_lead_asid(run: &Run) -> String {
+    run.state
+        .coder_asid
+        .as_deref()
+        .or(run.request.asid.as_deref())
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn run_lead_agent(run: &Run) -> String {
+    run.effective_coder().agent.trim().to_owned()
+}
+
+fn run_attention_snapshot(run: &Run) -> attention::Attention {
+    attention::of_state(&run.state, false, 0)
+}
+
+/// Seed existing orchestration run states at push-watcher startup so historical
+/// finished or blocked runs are not re-pushed on reboot.
+pub(crate) async fn seed_run_push_states(
+    state: &crate::AppState,
+) -> std::collections::HashMap<String, &'static str> {
+    let mut out = std::collections::HashMap::new();
+    if let Ok(runs) = store::list(&state.db).await {
+        for run in runs {
+            let att = run_attention_snapshot(&run);
+            out.insert(run.id, att.state);
+        }
+    }
+    out
+}
+
+/// Read the latest user-facing push state for orchestration `run_id`.
+pub(crate) async fn read_run_push_outcome(
+    state: &crate::AppState,
+    run_id: &str,
+) -> Option<RunPushOutcome> {
+    let run = store::read(&state.db, run_id.to_owned()).await.ok()??;
+    let att = run_attention_snapshot(&run);
+    Some(RunPushOutcome {
+        run_id: run.id.clone(),
+        state: att.state,
+        line: att.line,
+        coder_asid: run_lead_asid(&run),
+        agent_id: run_lead_agent(&run),
+        goal: run.request.goal.clone(),
+        coder_summary: run.state.coder_summary.clone(),
+    })
+}
+
+/// Whether a raw per-turn `"Agent done"` notification on `asid` must be
+/// suppressed because `asid` is either a non-Lead Shepherd child session
+/// (`Review` / `Verification` / `Advisor` / `Bot`) or a Shepherd Lead pausing
+/// mid-run while Shepherd is still working, waiting on Bots/quota, paused, or
+/// blocked in `needs_you` (where Shepherd's run watcher owns user notification).
+pub(crate) async fn suppresses_session_turn_completion(
+    state: &crate::AppState,
+    asid: &str,
+) -> bool {
+    if store::is_non_lead_run_session(&state.db, asid).await {
+        return true;
+    }
+    let Ok(Some(run)) = store::latest_for_caller(&state.db, Some(asid), None).await else {
+        return false;
+    };
+    let att = run_attention_snapshot(&run);
+    !matches!(att.state, "done" | "cancelled")
+}
+
 /// How long one reading of a workspace's version may take before it counts
 /// as unknown.
 pub(crate) const FINGERPRINT_BOUND: std::time::Duration = std::time::Duration::from_secs(30);

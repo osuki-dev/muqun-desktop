@@ -360,6 +360,24 @@ impl MaoRun {
         )
     }
 
+    pub fn notification_state(&self) -> &'static str {
+        if let Some(attention) = &self.attention {
+            match attention.state.as_str() {
+                "done" => "done",
+                "cancelled" => "cancelled",
+                "needs_you" | "failed" => "needs_you",
+                _ => "active",
+            }
+        } else {
+            match self.phase {
+                MaoPhase::Approved { .. } => "done",
+                MaoPhase::Cancelled => "cancelled",
+                MaoPhase::ChangesRequested { .. } | MaoPhase::Failed { .. } => "needs_you",
+                MaoPhase::Coding { .. } | MaoPhase::Reviewing { .. } => "active",
+            }
+        }
+    }
+
     pub fn session_group_key(&self) -> &str {
         if !self.coder_asid.is_empty() && !self.coder_asid.starts_with("new-") {
             self.coder_asid.as_str()
@@ -556,6 +574,8 @@ pub struct View {
     pub dismissed_quota_banners: HashSet<String>,
     pub pending_handover: Option<PendingHandover>,
     pub in_flight_handovers: HashMap<u64, live::InFlightHandover>,
+    pub notified_run_states: HashMap<String, &'static str>,
+    pub notified_session_completions: HashMap<(String, String), std::time::Instant>,
     pub bots: bots::Bots,
     /// Commands sent for run buttons, by ticket, until their answer.
     pub control_tickets: HashMap<u64, actions::ControlPress>,
@@ -644,6 +664,10 @@ impl Default for View {
             .filter(|r| !r.coder_asid.is_empty() && !r.coder_asid.starts_with("new-"))
             .map(|r| r.coder_asid.clone())
             .collect();
+        let notified_run_states = runs
+            .iter()
+            .map(|r| (r.id.clone(), r.notification_state()))
+            .collect();
         Self {
             runs,
             selected_run,
@@ -678,6 +702,8 @@ impl Default for View {
             dismissed_quota_banners: HashSet::new(),
             pending_handover: None,
             in_flight_handovers: HashMap::new(),
+            notified_run_states,
+            notified_session_completions: HashMap::new(),
             bots: Default::default(),
             control_tickets: HashMap::new(),
             intake: Intake::default(),
@@ -688,6 +714,10 @@ impl Default for View {
 impl View {
     pub fn is_session_enabled(&self, asid: &str) -> bool {
         self.enabled_sessions.contains(asid)
+    }
+
+    pub fn open_inspector_for_run(s: &mut UiState, run_id: &str) {
+        live::open_run_inspector(s, run_id);
     }
 
     pub fn tracked_asids(&self) -> Vec<AgentSessionId> {

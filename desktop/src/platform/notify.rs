@@ -233,7 +233,62 @@ mod backend {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod backend {
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::OnceLock;
+
+    use super::Notice;
+
+    pub enum Job {
+        Show(Notice),
+        Withdraw(String),
+    }
+
+    static JOBS: OnceLock<Option<Sender<Job>>> = OnceLock::new();
+
+    pub fn send(job: Job) {
+        if let Some(tx) = JOBS.get_or_init(start) {
+            let _ = tx.send(job);
+        }
+    }
+
+    fn start() -> Option<Sender<Job>> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("muqun-notify".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if let Job::Show(notice) = job {
+                        // Pass title and body strictly via positional `argv` so
+                        // arbitrary quotes/newlines never interpolate into script source.
+                        let _ = Command::new("/usr/bin/osascript")
+                            .arg("-e")
+                            .arg("on run argv")
+                            .arg("-e")
+                            .arg(
+                                "display notification (item 2 of argv) with title (item 1 of argv)",
+                            )
+                            .arg("-e")
+                            .arg("end run")
+                            .arg("--")
+                            .arg(&notice.title)
+                            .arg(&notice.body)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            })
+            .map_err(|err| tracing::warn!("could not start macOS notification thread: {err}"))
+            .ok()?;
+        Some(tx)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod backend {
     use super::Notice;
 
