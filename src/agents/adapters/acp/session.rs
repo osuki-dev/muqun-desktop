@@ -762,6 +762,7 @@ struct Session {
     state: Mutex<SessionState>,
     busy: AtomicBool,
     in_flight_prompts: std::sync::atomic::AtomicUsize,
+    interrupt_requested: AtomicBool,
     connected: AtomicBool,
     catalog_poisoned: AtomicBool,
     completions: mpsc::UnboundedSender<Result<Value, super::client::Rejected>>,
@@ -4108,6 +4109,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             state: Mutex::new(state),
             busy: AtomicBool::new(false),
             in_flight_prompts: std::sync::atomic::AtomicUsize::new(0),
+            interrupt_requested: AtomicBool::new(false),
             connected: AtomicBool::new(true),
             catalog_poisoned: AtomicBool::new(false),
             completions,
@@ -4821,19 +4823,29 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             AcpEvent::Disconnected { reason } => {
                 session.connected.store(false, Ordering::Release);
-                Self::status(
-                    session,
-                    mirror,
-                    tx,
-                    AgentSessionStatus::Unknown,
-                    Some(AgentErrorInfo {
-                        name: "AcpDisconnected".into(),
-                        message: format!("{reason}; prompt delivery will not be retried"),
-                        status: None,
-                        retry_after_ms: None,
-                    }),
-                )
-                .await;
+                let preserve_unexpected_cancel = session
+                    .state
+                    .lock()
+                    .await
+                    .info
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.name == "AcpUnexpectedCancel");
+                if !preserve_unexpected_cancel {
+                    Self::status(
+                        session,
+                        mirror,
+                        tx,
+                        AgentSessionStatus::Unknown,
+                        Some(AgentErrorInfo {
+                            name: "AcpDisconnected".into(),
+                            message: format!("{reason}; prompt delivery will not be retried"),
+                            status: None,
+                            retry_after_ms: None,
+                        }),
+                    )
+                    .await;
+                }
                 Self::clear_permissions(session, mirror, tx).await;
                 return false;
             }
@@ -5296,6 +5308,9 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         if prompt.command {
             session.client.protect_unverified_live_work();
+        }
+        if session.in_flight_prompts.load(Ordering::Acquire) == 0 {
+            session.interrupt_requested.store(false, Ordering::Release);
         }
         session.in_flight_prompts.fetch_add(1, Ordering::AcqRel);
         let request = session
@@ -6269,7 +6284,33 @@ impl<P: AcpProvider> AcpDriver<P> {
                         }
                         let (status, error) = match result {
                             Ok(value) => match value["stopReason"].as_str() {
-                                Some("cancelled") => (AgentSessionStatus::Interrupted, None),
+                                Some("cancelled") => {
+                                    if session.interrupt_requested.swap(false, Ordering::AcqRel) {
+                                        (AgentSessionStatus::Interrupted, None)
+                                    } else {
+                                        let asid =
+                                            session.state.lock().await.info.asid.0.clone();
+                                        tracing::warn!(
+                                            provider = P::KIND,
+                                            session = %asid,
+                                            pid = ?session.client.process_id(),
+                                            interrupt_source = "native_unrequested",
+                                            "ACP session returned stopReason=cancelled without a Gateway interrupt request"
+                                        );
+                                        (
+                                            AgentSessionStatus::Failed,
+                                            Some(AgentErrorInfo {
+                                                name: "AcpUnexpectedCancel".into(),
+                                                message: format!(
+                                                    "{} ended its turn with stopReason=cancelled without a stop request from Muqun (native process stopped serving or received an external signal); not retried automatically",
+                                                    P::LABEL
+                                                ),
+                                                status: None,
+                                                retry_after_ms: None,
+                                            }),
+                                        )
+                                    }
+                                }
                                 // A tool the Gateway refused unseen (or a steered prompt the
                                 // agent rejected mid-turn) is not a quiet turn.
                                 Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => match refused_permission.or(steered_error) {
@@ -6828,6 +6869,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 return Err(AgentError::NotAvailable("ACP connection ended".into()));
             }
             let acp_id = session.state.lock().await.acp_id().to_owned();
+            session.interrupt_requested.store(true, Ordering::Release);
             session
                 .client
                 .notify("session/cancel", json!({"sessionId": acp_id}))
@@ -6850,6 +6892,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 }
                 if session.busy.load(Ordering::Acquire) {
                     let acp_id = session.state.lock().await.acp_id().to_owned();
+                    session.interrupt_requested.store(true, Ordering::Release);
                     let _ = session
                         .client
                         .notify("session/cancel", json!({"sessionId": acp_id}))

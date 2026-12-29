@@ -59,6 +59,8 @@ impl AcpProvider for GrokProvider {
     ) -> Option<AgentFuture<'a, bool>> {
         Some(Box::pin(signed_in(binary)))
     }
+    const CATALOG_TTL: Duration = Duration::from_secs(300);
+    const CATALOG_SCOPED_TO_DIRECTORY: bool = false;
     fn global_catalog<'a>(
         binary: &'a str,
         directory: &'a str,
@@ -218,33 +220,74 @@ pub(crate) fn parse_login_status(output: &[u8]) -> Option<bool> {
     }
 }
 
+struct ProbeProcessGroup {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+    _recorded: crate::platform::helpers::Recorded,
+}
+
+impl ProbeProcessGroup {
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            #[cfg(unix)]
+            pgid: pid
+                .and_then(|id| i32::try_from(id).ok())
+                .filter(|id| *id > 1),
+            _recorded: crate::platform::helpers::Recorded::new(pid),
+        }
+    }
+
+    fn terminate(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            // SAFETY: `child` was spawned with `process_group(0)` and has not
+            // been reaped yet, so `pgid` names our probe group and its daemon.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for ProbeProcessGroup {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 /// Reads Grok Build's pre-session model and command catalog from a single
 /// `grok agent stdio` `initialize` handshake, without calling `session/new`
-/// (so no empty session folder is created on disk).
+/// (so no empty session folder is created on disk). Runs in an isolated
+/// temporary directory and process group so the probe neither boots workspace
+/// `.cursor/mcp.json` servers nor leaves an orphaned `agent-host` daemon.
 async fn read_global_catalog(
     binary: &str,
-    directory: &str,
+    _directory: &str,
     stop: &CancellationToken,
 ) -> Result<AgentCatalog, AgentError> {
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
-    let cwd = if std::path::Path::new(directory).is_dir() {
-        directory
+    let temp = std::env::temp_dir();
+    let cwd: &std::path::Path = if temp.is_dir() {
+        &temp
     } else {
-        "/"
+        std::path::Path::new("/")
     };
-    let mut child = tokio::process::Command::new(binary)
+    let mut command = tokio::process::Command::new(binary);
+    command
         .args(GrokProvider::ARGS)
         .current_dir(cwd)
         .env("NO_OPEN_BROWSER", "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            AgentError::NotAvailable(format!("Could not start `grok agent stdio`: {e}"))
-        })?;
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|e| {
+        AgentError::NotAvailable(format!("Could not start `grok agent stdio`: {e}"))
+    })?;
+    let mut probe_group = ProbeProcessGroup::new(child.id());
 
     let mut stdin = child
         .stdin
@@ -297,8 +340,10 @@ async fn read_global_catalog(
         res = tokio::time::timeout(CATALOG_TIMEOUT, exchange) => res.ok().flatten(),
     };
     drop(stdin);
+    probe_group.terminate();
     let _ = child.kill().await;
     let _ = child.wait().await;
+    drop(probe_group);
 
     let result = result.ok_or_else(|| {
         AgentError::Unsupported("Grok Build pre-session ACP initialize catalog unavailable".into())

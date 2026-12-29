@@ -393,6 +393,224 @@ async fn signed_out_starts_no_child_and_choices_reach_grok_with_muqun_tools() {
     driver.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unrequested_cancelled_stop_reason_fails_session_while_requested_interrupt_cancels() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch();
+    let binary = root.0.join("grok");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+here = os.path.dirname(os.path.abspath(__file__))
+def send(v): print(json.dumps(v), flush=True)
+if sys.argv[1:] == ['whoami']:
+    print('✓ Logged in as test@example.com')
+    sys.exit(0)
+models = [{'value': 'default', 'name': 'Auto'}]
+config = {
+    'modes': {'currentModeId': 'default', 'availableModes': [{'id': 'default', 'name': 'Agent'}]},
+    'models': {'currentModelId': 'default', 'availableModels': [{'modelId': 'default', 'name': 'Auto'}]},
+    'configOptions': [{'id': 'model', 'category': 'model', 'type': 'select', 'currentValue': 'default', 'options': models}],
+}
+pending = None
+lock = threading.Lock()
+for line in sys.stdin:
+    m = json.loads(line); method = m.get('method'); rid = m.get('id'); p = m.get('params', {})
+    if method == 'initialize':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}, '_meta': {'modelState': config['models']}}})
+    elif method == 'session/new':
+        sid = 'conv-' + str(os.getpid())
+        send({'jsonrpc': '2.0', 'id': rid, 'result': dict(config, sessionId=sid)})
+    elif method == 'session/prompt':
+        text = p['prompt'][0]['text']
+        if 'UNREQUESTED_CANCEL' in text:
+            # Simulate Grok agent-host stopping serving mid-turn without a Gateway
+            # session/cancel request, returning stopReason="cancelled" and exiting.
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'cancelled'}})
+            time.sleep(0.05)
+            sys.exit(0)
+        with lock:
+            pending = rid
+        with open(os.path.join(here, 'prompt-started'), 'w') as f:
+            f.write('1')
+    elif method == 'session/cancel':
+        with lock:
+            cur = pending
+            pending = None
+        if cur is not None:
+            send({'jsonrpc': '2.0', 'id': cur, 'result': {'stopReason': 'cancelled'}})
+"#;
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let driver = GrokDriver::new(
+        binary.to_string_lossy().into_owned(),
+        root.0.to_string_lossy().into_owned(),
+        Arc::new(MemoryMirror::for_agent("grok")),
+        tokio::sync::broadcast::channel(256).0,
+    );
+
+    // 1. Unrequested native `stopReason: "cancelled"` must become `Failed`
+    // (`AcpUnexpectedCancel`), and stay `Failed` after the child exits.
+    let s1 = driver
+        .create_session(None, None, None)
+        .await
+        .unwrap()
+        .asid
+        .0;
+    driver
+        .send_prompt(&s1, "trigger UNREQUESTED_CANCEL", &[], None)
+        .await
+        .unwrap();
+    let failed_info = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let info = driver.get_session(&s1).await.unwrap();
+            if info.status == AgentSessionStatus::Failed {
+                break info;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("unrequested cancelled turn surfaces as Failed");
+    let err = failed_info.error.expect("AcpUnexpectedCancel error");
+    assert_eq!(err.name, "AcpUnexpectedCancel");
+    assert!(
+        err.message.contains("without a stop request from Muqun"),
+        "{}",
+        err.message
+    );
+    // Give the child process time to exit (`stdout_closed`) and confirm
+    // `AcpDisconnected` does not clobber `Failed` / `AcpUnexpectedCancel`.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let after_exit = driver.get_session(&s1).await.unwrap();
+    assert_eq!(after_exit.status, AgentSessionStatus::Failed);
+    assert_eq!(
+        after_exit.error.as_ref().map(|e| e.name.as_str()),
+        Some("AcpUnexpectedCancel")
+    );
+
+    // 2. Explicit Muqun `interrupt` (`session/cancel`) still transitions to `Interrupted`.
+    let s2 = driver
+        .create_session(None, None, None)
+        .await
+        .unwrap()
+        .asid
+        .0;
+    driver
+        .send_prompt(&s2, "WAIT_FOR_EXPLICIT_INTERRUPT", &[], None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !root.0.join("prompt-started").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    driver.interrupt(&s2).await.unwrap();
+    let interrupted_info = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let info = driver.get_session(&s2).await.unwrap();
+            if info.status == AgentSessionStatus::Interrupted {
+                break info;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("requested interrupt surfaces as Interrupted");
+    assert!(interrupted_info.error.is_none(), "{interrupted_info:?}");
+    driver.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn global_catalog_reuses_cache_across_directories_and_reaps_probe_daemon_group() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch();
+    let dir_a = root.0.join("ws-a");
+    let dir_b = root.0.join("ws-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let binary = root.0.join("grok");
+    let script = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+if sys.argv[1:] == ['whoami']:
+    print('✓ Logged in as test@example.com')
+    sys.exit(0)
+with open(os.path.join(here, 'probe-count.txt'), 'a') as f:
+    f.write(os.getcwd() + '\n')
+# Spawn a detached child inside the same process group, mimicking agent-host's daemon.
+daemon = subprocess.Popen(['sleep', '60'])
+with open(os.path.join(here, 'daemon-pid.txt'), 'w') as f:
+    f.write(str(daemon.pid))
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get('method') == 'initialize':
+        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {
+            'protocolVersion': 1,
+            'agentCapabilities': {'loadSession': True},
+            '_meta': {'modelState': {'currentModelId': 'grok-4.7', 'availableModels': [{'modelId': 'grok-4.7', 'name': 'Grok 4.7'}]}},
+        }}), flush=True)
+"#;
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let driver = GrokDriver::new(
+        binary.to_string_lossy().into_owned(),
+        dir_a.to_string_lossy().into_owned(),
+        Arc::new(MemoryMirror::for_agent("grok")),
+        tokio::sync::broadcast::channel(256).0,
+    );
+
+    let cat_a = driver
+        .available_catalog(Some(dir_a.to_str().unwrap()))
+        .await
+        .unwrap();
+    let cat_b = driver
+        .available_catalog(Some(dir_b.to_str().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(cat_a.models.len(), 1);
+    assert_eq!(cat_b.models.len(), 1);
+
+    let probes: Vec<String> = std::fs::read_to_string(root.0.join("probe-count.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        probes.len(),
+        1,
+        "global catalog reused across directories: {probes:?}"
+    );
+    assert_ne!(
+        probes[0],
+        dir_a.to_string_lossy(),
+        "probe must not run inside project workspace"
+    );
+
+    let daemon_pid: i32 = std::fs::read_to_string(root.0.join("daemon-pid.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let alive = unsafe { libc::kill(daemon_pid, 0) == 0 };
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("probe process group reaped daemon child");
+    driver.shutdown().await;
+}
+
 /// Real turns through `grok agent stdio` on Grok Build's Auto model.
 #[tokio::test]
 #[ignore = "runs real Grok Build turns (Auto model)"]
