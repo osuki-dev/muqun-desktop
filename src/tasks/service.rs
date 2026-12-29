@@ -4616,11 +4616,36 @@ impl TaskService {
                     } else {
                         clean.to_owned()
                     };
-                    if let Err(err) = manager
+                    let mut send_result = manager
                         .prompts()
                         .send_prompt_with_display(&session_id, &wire_prompt, clean, &[], None)
-                        .await
+                        .await;
+                    if was_terminal
+                        && matches!(
+                            send_result,
+                            Err(crate::agents::ports::agent::AgentError::OpenRequired(_))
+                        )
                     {
+                        // Reopening an already-settled task explicitly starts a new
+                        // turn after the failure was recorded; prepare the dormant
+                        // session once before delivering the follow-up prompt.
+                        send_result = match manager.agent().prepare_selected_session(asid).await {
+                            Ok(()) => {
+                                manager
+                                    .prompts()
+                                    .send_prompt_with_display(
+                                        &session_id,
+                                        &wire_prompt,
+                                        clean,
+                                        &[],
+                                        None,
+                                    )
+                                    .await
+                            }
+                            Err(prepare_err) => Err(prepare_err),
+                        };
+                    }
+                    if let Err(err) = send_result {
                         if let Some((next_n, _, _)) = resumed_attempt {
                             self.abort_inplace_resume_attempt(
                                 state,

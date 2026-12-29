@@ -2217,6 +2217,41 @@ async fn a_message_to_a_failed_run_task_resumes_same_session_in_next_attempt() {
 }
 
 #[tokio::test]
+async fn a_message_to_a_failed_run_task_prepares_an_unexpectedly_ended_session_before_resuming() {
+    let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+    let prepared = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open_required = agent.open_required_sessions.clone();
+    agent.preparation_log = Some(prepared.clone());
+    let prompts = agent.prompts.clone();
+    let (state, id) = bound(agent).await;
+    file_under_run(&state, &id).await;
+    let failed = status(ASID, AgentSessionStatus::Failed, None);
+    state.tasks.follow(&state, &failed).await;
+    assert_eq!(state_of(&state, &id).await, TaskState::Failed);
+    open_required.lock().unwrap().insert(ASID.into());
+    let sent = prompts.lock().unwrap().len();
+
+    let (updated, delivery_state) = state
+        .tasks
+        .send_to_task_with_delivery(&state, &assistant(), false, &id, "continue work", None)
+        .await
+        .expect("reopening a failed task prepares the unexpectedly ended session once");
+
+    assert_eq!(delivery_state, "started_new_turn");
+    assert_eq!(updated.state, TaskState::Working);
+    assert_eq!(
+        *prepared.lock().unwrap(),
+        vec![(true, ASID.to_owned())],
+        "prepare_selected_session must run once before re-sending"
+    );
+    assert_eq!(prompts.lock().unwrap().len(), sent + 1);
+    let attempts = state.tasks.attempts(&id).await.unwrap();
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert_eq!(attempts[1].n, 2);
+    assert_eq!(attempts[1].ended_ms, None);
+}
+
+#[tokio::test]
 async fn a_message_to_a_failed_run_task_without_matching_session_is_refused() {
     let (state, id, calls) = delegated(true).await;
     let failed = status(ASID, AgentSessionStatus::Failed, None);

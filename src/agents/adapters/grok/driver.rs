@@ -44,6 +44,13 @@ impl AcpProvider for GrokProvider {
     // workspace MCP servers while reconciling `~/.grok/agent-host`; avoid 90s
     // background standby churn when multiple Grok sessions run concurrently.
     const PREWARM: bool = false;
+    // When `grok-pager` 2.0.31 drops its `remote_settings` watch stream, its
+    // `serve ACP stdio` loop exits, cancels the live turn (`stopReason =
+    // "cancelled"`), stops reading `stdin`, and holds 1.5s for `SessionEnd`
+    // SQLite hooks before exiting. Drain and park immediately so a resumed
+    // turn loads into a fresh child instead of writing to the dying process
+    // or tripping `OpenRequired`.
+    const RECYCLE_ON_UNEXPECTED_CANCEL: bool = true;
     // Skills are listed among the slash commands; the files on disk tell
     // which they are.
     const SKILL_LAYOUT: Option<&'static crate::agents::adapters::acp::skills::SkillLayout> =

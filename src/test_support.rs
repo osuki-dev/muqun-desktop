@@ -1341,6 +1341,9 @@ pub(crate) struct FakeAgent {
     pub supports_live_steering: bool,
     /// Per-session queued prompts returned by `get_inbox`.
     pub inboxes: Arc<Mutex<HashMap<String, Vec<serde_json::Value>>>>,
+    /// Sessions whose next `send_prompt` returns `AgentError::OpenRequired`
+    /// until `prepare_selected_session` clears them.
+    pub open_required_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// How a [`FakeAgent`] refuses a prompt.
@@ -1471,6 +1474,7 @@ impl FakeAgent {
             session_mcp_asids: Vec::new(),
             supports_live_steering: false,
             inboxes: Arc::default(),
+            open_required_sessions: Arc::default(),
         }
     }
 
@@ -1841,6 +1845,7 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         id: &'a str,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
         Box::pin(async move {
+            self.open_required_sessions.lock().unwrap().remove(id);
             if let Some(log) = &self.preparation_log {
                 log.lock().unwrap().push((true, id.into()));
             }
@@ -1875,11 +1880,23 @@ impl agents::ports::agent::AgentPort for FakeAgent {
 
     fn send_prompt<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
         text: &'a str,
         attachments: &'a [String],
         delivery: Option<&'a str>,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
+        if self
+            .open_required_sessions
+            .lock()
+            .unwrap()
+            .contains(session_id)
+        {
+            return Box::pin(async {
+                Err(agents::ports::agent::AgentError::OpenRequired(
+                    "The conversation's agent process ended unexpectedly; open the conversation again before sending; delivery was not retried".into(),
+                ))
+            });
+        }
         self.record("send_prompt");
         self.deliveries
             .lock()

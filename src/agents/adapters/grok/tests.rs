@@ -421,14 +421,28 @@ for line in sys.stdin:
     elif method == 'session/new':
         sid = 'conv-' + str(os.getpid())
         send({'jsonrpc': '2.0', 'id': rid, 'result': dict(config, sessionId=sid)})
+    elif method == 'session/load':
+        with open(os.path.join(here, 'loaded-pids.txt'), 'a') as f:
+            f.write(f"{p['sessionId']}:{os.getpid()}\n")
+        send({'jsonrpc': '2.0', 'id': rid, 'result': dict(config, sessionId=p['sessionId'])})
     elif method == 'session/prompt':
         text = p['prompt'][0]['text']
         if 'UNREQUESTED_CANCEL' in text:
             # Simulate Grok agent-host stopping serving mid-turn without a Gateway
-            # session/cancel request, returning stopReason="cancelled" and exiting.
+            # session/cancel request: stop reading stdin, return stopReason="cancelled",
+            # hold briefly for SessionEnd flush, then exit(1).
+            with open(os.path.join(here, 'cancelled-pids.txt'), 'a') as f:
+                f.write(f"{p['sessionId']}:{os.getpid()}\n")
             send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'cancelled'}})
-            time.sleep(0.05)
-            sys.exit(0)
+            time.sleep(0.2)
+            with open(os.path.join(here, 'flushed-pids.txt'), 'a') as f:
+                f.write(f"{p['sessionId']}:{os.getpid()}\n")
+            sys.exit(1)
+        if 'RESUME_AFTER_CANCEL' in text:
+            with open(os.path.join(here, 'resumed-pids.txt'), 'a') as f:
+                f.write(f"{p['sessionId']}:{os.getpid()}\n")
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+            continue
         with lock:
             pending = rid
         with open(os.path.join(here, 'prompt-started'), 'w') as f:
@@ -480,14 +494,74 @@ for line in sys.stdin:
         "{}",
         err.message
     );
-    // Give the child process time to exit (`stdout_closed`) and confirm
-    // `AcpDisconnected` does not clobber `Failed` / `AcpUnexpectedCancel`.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Give the child process time to finish its 0.2s SessionEnd flush and
+    // confirm recycling neither SIGKILLs it early nor clobbers `Failed` /
+    // `AcpUnexpectedCancel`.
+    tokio::time::sleep(Duration::from_millis(320)).await;
     let after_exit = driver.get_session(&s1).await.unwrap();
     assert_eq!(after_exit.status, AgentSessionStatus::Failed);
     assert_eq!(
         after_exit.error.as_ref().map(|e| e.name.as_str()),
         Some("AcpUnexpectedCancel")
+    );
+    let flushed = std::fs::read_to_string(root.0.join("flushed-pids.txt")).unwrap();
+    assert!(
+        flushed.contains(&format!("{s1}:")),
+        "SessionEnd flush must complete before teardown: {flushed}"
+    );
+
+    // Resuming immediately while the cancelled child is still inside its 0.2s
+    // SessionEnd hold must wait for the dying process to park, reload the same
+    // session in a fresh child without hitting OpenRequired, and finish cleanly.
+    let s_resume = driver
+        .create_session(None, None, None)
+        .await
+        .unwrap()
+        .asid
+        .0;
+    driver
+        .send_prompt(&s_resume, "trigger UNREQUESTED_CANCEL", &[], None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if driver.get_session(&s_resume).await.unwrap().status == AgentSessionStatus::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("s_resume reaches Failed");
+    driver
+        .send_prompt(&s_resume, "RESUME_AFTER_CANCEL", &[], None)
+        .await
+        .expect("immediate follow-up prompt reloads into a fresh child without OpenRequired");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if driver.get_session(&s_resume).await.unwrap().status == AgentSessionStatus::Idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("resumed session finishes turn cleanly");
+    let cancelled_pid = std::fs::read_to_string(root.0.join("cancelled-pids.txt"))
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{s_resume}:")))
+        .expect("cancelled pid recorded")
+        .to_owned();
+    let resumed_pid = std::fs::read_to_string(root.0.join("resumed-pids.txt"))
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{s_resume}:")))
+        .expect("resumed pid recorded")
+        .to_owned();
+    assert_ne!(
+        cancelled_pid, resumed_pid,
+        "resumed prompt must run on a newly loaded child process"
     );
 
     // 2. Explicit Muqun `interrupt` (`session/cancel`) still transitions to `Interrupted`.

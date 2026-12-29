@@ -98,6 +98,11 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// of user submission. Providers whose child boots a heavyweight daemon
     /// or contends on shared home locks disable prewarming.
     const PREWARM: bool = true;
+    /// Whether an unrequested `stopReason = "cancelled"` means the native
+    /// ACP process stopped serving `stdin` (for example Grok Build's
+    /// remote-settings stream abort + 1.5s `SessionEnd` SQLite flush) and must
+    /// be drained and parked before accepting another prompt on the session.
+    const RECYCLE_ON_UNEXPECTED_CANCEL: bool = false;
     /// How long a child stays warm after its last turn or explicit open
     /// before idle retirement is considered, unless the agent's
     /// `idle_timeout_secs` says otherwise. Longer where starting a child is
@@ -6286,12 +6291,14 @@ impl<P: AcpProvider> AcpDriver<P> {
                                 active_model.as_deref(),
                             );
                         }
+                        let mut unexpected_cancel = false;
                         let (status, error) = match result {
                             Ok(value) => match value["stopReason"].as_str() {
                                 Some("cancelled") => {
                                     if session.interrupt_requested.swap(false, Ordering::AcqRel) {
                                         (AgentSessionStatus::Interrupted, None)
                                     } else {
+                                        unexpected_cancel = true;
                                         let asid =
                                             session.state.lock().await.info.asid.0.clone();
                                         tracing::warn!(
@@ -6345,6 +6352,9 @@ impl<P: AcpProvider> AcpDriver<P> {
                                 (AgentSessionStatus::Failed, Some(prompt_failed::<P>(&rejected)))
                             }
                         };
+                        if unexpected_cancel && P::RECYCLE_ON_UNEXPECTED_CANCEL {
+                            session.connected.store(false, Ordering::Release);
+                        }
                         Self::clear_permissions(&session, &mirror, &tx).await;
                         if session.connected.load(Ordering::Acquire) {
                             let deferred = session
@@ -6397,6 +6407,18 @@ impl<P: AcpProvider> AcpDriver<P> {
                             .flatten();
                         let Some(item) = next else {
                             session.busy.store(false, Ordering::Release);
+                            if unexpected_cancel && P::RECYCLE_ON_UNEXPECTED_CANCEL {
+                                drop(gate);
+                                let _ = session
+                                    .client
+                                    .wait_for_exit(Duration::from_millis(2200))
+                                    .await;
+                                (dormant_kind, ended) = (
+                                    DormantKind::Parked,
+                                    "ACP session process recycled after unrequested native cancel",
+                                );
+                                break;
+                            }
                             if can_recycle_poisoned && session.queue().next(&id).is_none() {
                                 (dormant_kind, ended) = (
                                     DormantKind::Parked,
@@ -6482,7 +6504,19 @@ impl<P: AcpProvider> AcpDriver<P> {
                 );
             }
             match dormant_kind {
-                DormantKind::Parked => tracing::info!(session = %id, "{ended}"),
+                DormantKind::Parked => {
+                    if let Some(exit_detail) = session.client.exit_detail() {
+                        tracing::info!(
+                            provider = P::KIND,
+                            session = %id,
+                            pid = ?session.client.process_id(),
+                            %exit_detail,
+                            "{ended}"
+                        );
+                    } else {
+                        tracing::info!(session = %id, "{ended}");
+                    }
+                }
                 DormantKind::Unexpected => tracing::warn!(
                     provider = P::KIND,
                     session = %id,
