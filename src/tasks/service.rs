@@ -2273,15 +2273,6 @@ impl TaskService {
         state: &AppState,
         task_id: &TaskId,
     ) {
-        let Some((_, first_queued_ms)) = self
-            .live
-            .lock()
-            .ok()
-            .and_then(|live| live.queued_sends.get(task_id).copied())
-            .filter(|(n, _)| *n > 0)
-        else {
-            return;
-        };
         let Ok(Some(task)) = self.store.get(task_id).await else {
             return;
         };
@@ -2291,12 +2282,24 @@ impl TaskService {
         let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
             return;
         };
-        if manager
+        let inbox_non_empty = manager
             .agent()
             .get_inbox(asid)
             .await
-            .is_ok_and(|items| !items.is_empty())
-        {
+            .is_ok_and(|items| !items.is_empty());
+        let recorded = self
+            .live
+            .lock()
+            .ok()
+            .and_then(|live| live.queued_sends.get(task_id).copied())
+            .filter(|(n, _)| *n > 0);
+        let Some((_, first_queued_ms)) = recorded else {
+            if inbox_non_empty {
+                self.note_queued_send(task_id);
+            }
+            return;
+        };
+        if inbox_non_empty {
             return;
         }
         let items = manager
@@ -4329,6 +4332,17 @@ impl TaskService {
                             append_resume_notice = true;
                         }
                     }
+                    let prior_session_busy =
+                        manager
+                            .sessions()
+                            .get_session(asid)
+                            .await
+                            .is_ok_and(|info| {
+                                matches!(
+                                    info.status,
+                                    AgentSessionStatus::Busy | AgentSessionStatus::Retry
+                                )
+                            });
                     let wire_prompt = if append_resume_notice {
                         format!(
                             "{clean}\n\n[Muqun task resumed: call tasks.complete (outcome \"done\" or \"blocked\") with an updated summary when this round is finished.]"
@@ -4349,6 +4363,25 @@ impl TaskService {
                         .map_err(TaskError::from)?;
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
                     self.on_turn_sent(&task.id).await;
+                    let effective_delivery_state = if task.state == TaskState::Waiting {
+                        "started_new_turn"
+                    } else {
+                        let inbox_non_empty = manager
+                            .agent()
+                            .get_inbox(asid)
+                            .await
+                            .is_ok_and(|items| !items.is_empty());
+                        let (_, supports_steering) =
+                            state.agent_runtime.delivery_features(agent_id).await;
+                        if delivery_mode == "queue"
+                            || inbox_non_empty
+                            || (prior_session_busy && !supports_steering)
+                        {
+                            "queued_after_turn"
+                        } else {
+                            delivery_state
+                        }
+                    };
                     let updated = if task.state == TaskState::Waiting {
                         let mut fresh = change(TaskState::Working);
                         fresh.clear_round = true;
@@ -4374,29 +4407,40 @@ impl TaskService {
                     self.note_progress(
                         state,
                         &updated.id,
-                        &format!("Message accepted for delivery ({delivery_mode})"),
+                        &format!(
+                            "Message accepted for delivery ({delivery_mode} -> {effective_delivery_state})"
+                        ),
                     )
                     .await;
-                    if delivery_state == "queued_after_turn" {
+                    if effective_delivery_state == "queued_after_turn" {
                         self.note_queued_send(&updated.id);
-                    } else if delivery_state == "steered_active_turn" {
+                    } else if effective_delivery_state == "steered_active_turn" {
                         self.note_steered_send(&updated.id);
-                    } else if delivery_state == "started_new_turn" {
+                    } else if effective_delivery_state == "started_new_turn" {
                         self.take_queued_sends(&updated.id);
                         self.take_steered_send(&updated.id);
                     }
-                    Ok((self.present(&updated).await, delivery_state))
+                    Ok((self.present(&updated).await, effective_delivery_state))
                 } else {
                     // The session keeps the permission it was started with.
+                    // When resuming a Failed run task whose prior attempt was
+                    // permanently settled, open attempt `n + 1` in-place on
+                    // the same session and mint a fresh run credential.
+                    let resumed_attempt = if task.state == TaskState::Failed && attempt.is_none() {
+                        self.begin_inplace_resume_attempt(&task, agent_id, asid)
+                            .await?
+                    } else {
+                        None
+                    };
                     let was_terminal = task.state.is_terminal();
                     let sent_at_ms = now_ms();
-                    let reopened = if was_terminal {
+                    let reopened_res = if was_terminal {
                         self.reopen_clearing_round(
                             &task,
                             Some("resumed via tasks.send".into()),
                             Some(sent_at_ms),
                         )
-                        .await?
+                        .await
                     } else {
                         let mut fresh = change(TaskState::Working);
                         fresh.clear_round = true;
@@ -4407,9 +4451,100 @@ impl TaskService {
                             live.result_read_by_parent.remove(&task.id);
                             live.peer_hydrated_seq.remove(&task.id);
                         }
-                        self.store().transition(&task.id, fresh).await?
+                        self.store()
+                            .transition(&task.id, fresh)
+                            .await
+                            .map_err(TaskError::Store)
                     };
-                    self.reactivate_session_attempt(&reopened.id, asid).await;
+                    let reopened = match reopened_res {
+                        Ok(reopened) => reopened,
+                        Err(err) => {
+                            if let Some((next_n, _, _)) = resumed_attempt {
+                                self.abort_inplace_resume_attempt(
+                                    state,
+                                    &task.id,
+                                    next_n,
+                                    "reopen_failed",
+                                )
+                                .await;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if let Some((next_n, role, liveness)) = resumed_attempt {
+                        if liveness == crate::mcp::run_tokens::Liveness::Live {
+                            if manager.agent().scoped_session_credentials() {
+                                match super::attempts::mint_run_credential(
+                                    state,
+                                    &reopened.id,
+                                    next_n,
+                                    role,
+                                    manager.agent().kind(),
+                                )
+                                .await
+                                {
+                                    Ok(minted) => {
+                                        if let Err(err) = minted.record(state, asid).await {
+                                            self.abort_inplace_resume_attempt(
+                                                state,
+                                                &reopened.id,
+                                                next_n,
+                                                "credential_record_failed",
+                                            )
+                                            .await;
+                                            let _ = self
+                                                .move_to(
+                                                    &reopened.id,
+                                                    TaskChange {
+                                                        to: TaskState::Failed,
+                                                        source: "tasks_send".into(),
+                                                        note: Some(err.to_string()),
+                                                        ..Default::default()
+                                                    },
+                                                )
+                                                .await;
+                                            return Err(err);
+                                        }
+                                        let _ =
+                                            manager.agent().refresh_session_credentials(asid).await;
+                                    }
+                                    Err(err) => {
+                                        self.abort_inplace_resume_attempt(
+                                            state,
+                                            &reopened.id,
+                                            next_n,
+                                            "credential_mint_failed",
+                                        )
+                                        .await;
+                                        let _ = self
+                                            .move_to(
+                                                &reopened.id,
+                                                TaskChange {
+                                                    to: TaskState::Failed,
+                                                    source: "tasks_send".into(),
+                                                    note: Some(err.to_string()),
+                                                    ..Default::default()
+                                                },
+                                            )
+                                            .await;
+                                        return Err(err);
+                                    }
+                                }
+                            } else if manager.agent().adds_mcp_servers()
+                                && crate::mcp::inject::enabled(&state.config)
+                            {
+                                let _ = crate::mcp::inject::prepare_session_agent(
+                                    &state.config,
+                                    state.mcp_tokens.as_ref(),
+                                    manager.agent().as_ref(),
+                                    reopened.cwd.as_deref(),
+                                )
+                                .await;
+                            }
+                        }
+                    } else {
+                        self.reactivate_session_attempt(&reopened.id, asid).await;
+                    }
                     self.bind_session(asid, &reopened.id);
                     // Re-install the `muqun-task` session instruction that
                     // `drop_task_instruction` removed when the task first settled,
@@ -4475,14 +4610,37 @@ impl TaskService {
                     } else {
                         clean.to_owned()
                     };
-                    manager
+                    if let Err(err) = manager
                         .prompts()
                         .send_prompt_with_display(&session_id, &wire_prompt, clean, &[], None)
                         .await
-                        .map_err(TaskError::from)?;
+                    {
+                        if let Some((next_n, _, _)) = resumed_attempt {
+                            self.abort_inplace_resume_attempt(
+                                state,
+                                &reopened.id,
+                                next_n,
+                                "prompt_send_failed",
+                            )
+                            .await;
+                            let _ = self
+                                .move_to(
+                                    &reopened.id,
+                                    TaskChange {
+                                        to: TaskState::Failed,
+                                        source: "tasks_send".into(),
+                                        note: Some(err.to_string()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                        }
+                        return Err(TaskError::from(err));
+                    }
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
                     self.on_turn_sent(&task.id).await;
                     self.take_queued_sends(&reopened.id);
+                    self.take_steered_send(&reopened.id);
                     Ok((
                         self.present(&self.settle_if_finished(state, reopened).await)
                             .await,

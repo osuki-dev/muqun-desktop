@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 // Each pipe, queue and map is independently bounded; providers may impose smaller limits.
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PENDING: usize = 32;
-const EVENT_CAPACITY: usize = 16;
+const EVENT_CAPACITY: usize = 256;
 const WRITE_CAPACITY: usize = 8;
 const MAX_SERVER_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -84,7 +84,9 @@ struct State {
     live_execution_seen: AtomicBool,
     /// Bumped with every execution evidence; see `settle_live_work`.
     live_executions: AtomicU64,
+    stop_reason: Mutex<Option<&'static str>>,
     exit_success: Mutex<Option<bool>>,
+    exit_detail: Mutex<Option<String>>,
     stdout_drained: CancellationToken,
     stderr_drained: CancellationToken,
     events: broadcast::Sender<AcpEvent>,
@@ -113,12 +115,48 @@ impl State {
 /// The `Disconnected` reason of a process the Gateway itself stopped.
 pub(crate) const LOCAL_SHUTDOWN: &str = "local_shutdown";
 
+fn format_exit_status(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(signal) = status.signal() {
+            return format!("signal={signal}");
+        }
+    }
+    match status.code() {
+        Some(code) => format!("code={code}"),
+        None => status.to_string(),
+    }
+}
+
 impl State {
     fn stop(&self, reason: &'static str) {
         // Cancellation and draining are serialized with request admission.
         let mut pending = locked(&self.pending);
         if self.cancel.is_cancelled() {
             return;
+        }
+        *locked(&self.stop_reason) = Some(reason);
+        if matches!(
+            reason,
+            "event_consumer_stalled"
+                | "event_consumer_closed"
+                | "request_timeout"
+                | "request_abandoned"
+                | "stdin_write_failed"
+                | "write_acknowledgement_failed"
+                | "invalid_json"
+                | "invalid_jsonrpc_envelope"
+                | "invalid_jsonrpc_method"
+                | "invalid_or_oversized_stdout"
+                | "stdout_dispatch_failed"
+        ) {
+            tracing::warn!(
+                provider = self.provider,
+                pid = ?self.process_id,
+                reason,
+                "ACP client transport stopped by Gateway"
+            );
         }
         self.cancel.cancel();
         for (_, reply) in pending.drain() {
@@ -338,7 +376,9 @@ impl AcpClient {
             work_guard_armed: AtomicBool::new(false),
             live_execution_seen: AtomicBool::new(false),
             live_executions: AtomicU64::new(0),
+            stop_reason: Mutex::new(None),
             exit_success: Mutex::new(None),
+            exit_detail: Mutex::new(None),
             stdout_drained: CancellationToken::new(),
             stderr_drained: CancellationToken::new(),
             events,
@@ -481,11 +521,17 @@ impl AcpClient {
                         descendants_cleaned = exited_group_has_no_other_members(group);
                     }
                 }
-                *locked(&lifecycle.exit_success) = child
-                    .wait()
-                    .await
-                    .ok()
-                    .map(|status| status.success() && exit_observed && descendants_cleaned);
+                let waited = child.wait().await.ok();
+                if let Some(status) = waited {
+                    let detail = if exit_observed {
+                        format_exit_status(status)
+                    } else {
+                        format!("gateway_killed({})", format_exit_status(status))
+                    };
+                    *locked(&lifecycle.exit_detail) = Some(detail);
+                }
+                *locked(&lifecycle.exit_success) =
+                    waited.map(|status| status.success() && exit_observed && descendants_cleaned);
                 lifecycle.exited.cancel();
                 return;
             }
@@ -493,10 +539,16 @@ impl AcpClient {
                 biased;
                 _ = lifecycle.cancel.cancelled() => {
                     let _ = child.start_kill();
-                    let _ = child.wait().await;
+                    if let Ok(status) = child.wait().await {
+                        *locked(&lifecycle.exit_detail) =
+                            Some(format!("gateway_killed({})", format_exit_status(status)));
+                    }
                 }
                 status = child.wait() => {
-                    *locked(&lifecycle.exit_success) = status.ok().map(|status| status.success());
+                    if let Ok(status) = status {
+                        *locked(&lifecycle.exit_detail) = Some(format_exit_status(status));
+                        *locked(&lifecycle.exit_success) = Some(status.success());
+                    }
                     if !lifecycle.retiring.load(Ordering::Acquire) {
                         lifecycle.stop("process_exited");
                     }
@@ -510,6 +562,20 @@ impl AcpClient {
     /// The child this client started (the adapter or runner it spawned).
     pub(crate) fn process_id(&self) -> Option<u32> {
         self.state.process_id
+    }
+
+    pub(crate) fn stop_reason(&self) -> Option<&'static str> {
+        *locked(&self.state.stop_reason)
+    }
+
+    pub(crate) fn exit_detail(&self) -> Option<String> {
+        locked(&self.state.exit_detail).clone()
+    }
+
+    pub(crate) async fn wait_for_exit(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.state.exited.cancelled())
+            .await
+            .is_ok()
     }
 
     pub fn is_running(&self) -> bool {

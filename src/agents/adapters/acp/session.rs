@@ -94,6 +94,10 @@ pub trait AcpProvider: Send + Sync + 'static {
     const PROMPT_SUGGESTIONS: bool = false;
     const TRANSCRIPT_USAGE: bool = false;
     const IDLE_RETIREMENT: bool = false;
+    /// Whether `prewarm_session` may launch a background standby child ahead
+    /// of user submission. Providers whose child boots a heavyweight daemon
+    /// or contends on shared home locks disable prewarming.
+    const PREWARM: bool = true;
     /// How long a child stays warm after its last turn or explicit open
     /// before idle retirement is considered, unless the agent's
     /// `idle_timeout_secs` says otherwise. Longer where starting a child is
@@ -6294,6 +6298,8 @@ impl<P: AcpProvider> AcpDriver<P> {
                                             provider = P::KIND,
                                             session = %asid,
                                             pid = ?session.client.process_id(),
+                                            client_stop_reason = ?session.client.stop_reason(),
+                                            exit_detail = ?session.client.exit_detail(),
                                             interrupt_source = "native_unrequested",
                                             "ACP session returned stopReason=cancelled without a Gateway interrupt request"
                                         );
@@ -6478,7 +6484,11 @@ impl<P: AcpProvider> AcpDriver<P> {
             match dormant_kind {
                 DormantKind::Parked => tracing::info!(session = %id, "{ended}"),
                 DormantKind::Unexpected => tracing::warn!(
+                    provider = P::KIND,
                     session = %id,
+                    pid = ?session.client.process_id(),
+                    client_stop_reason = ?session.client.stop_reason(),
+                    exit_detail = ?session.client.exit_detail(),
                     reason = state.info.error.as_ref().map(|error| error.message.as_str()).unwrap_or("-"),
                     "ACP session process ended"
                 ),
@@ -6692,6 +6702,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
         auto_approve: bool,
     ) -> AgentFuture<'a, ()> {
         Box::pin(async move {
+            if !P::PREWARM {
+                return Ok(());
+            }
             let dir = directory.unwrap_or(&self.default_directory);
             if !std::path::Path::new(dir).is_dir() {
                 return Ok(());
@@ -6914,10 +6927,22 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             let Some(session) = self.retained(id) else {
                 return Ok(());
             };
+            // When a session already failed (for example after an external
+            // signal triggered Grok's 1.5s SessionEnd flush), wait briefly for
+            // natural exit so its native SQLite write settles and its real
+            // exit status/signal is recorded before SIGKILL.
+            let already_failed =
+                session.state.lock().await.info.status == AgentSessionStatus::Failed;
             {
                 let _retirement = session.retirement.lock().await;
                 if !session.connected.load(Ordering::Acquire) {
                     return Ok(());
+                }
+                if already_failed && !session.busy.load(Ordering::Acquire) {
+                    let _ = session
+                        .client
+                        .wait_for_exit(Duration::from_millis(2200))
+                        .await;
                 }
                 if session.busy.load(Ordering::Acquire) {
                     let acp_id = session.state.lock().await.acp_id().to_owned();

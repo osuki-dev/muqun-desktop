@@ -203,6 +203,16 @@ async fn is_disposable_subtask_session(state: &AppState, task: &Task) -> Option<
             return None;
         }
     }
+    if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
+        if manager
+            .agent()
+            .get_inbox(asid)
+            .await
+            .is_ok_and(|items| !items.is_empty())
+        {
+            return None;
+        }
+    }
     Some((agent_id.clone(), asid.clone()))
 }
 
@@ -1584,6 +1594,7 @@ mod tests {
         let state = test_state("admin", Vec::new());
         let agent = FakeAgent::new("opencode");
         let calls = agent.calls.clone();
+        let inboxes = agent.inboxes.clone();
         state.agent_runtime.attach_for_test(agent.manager()).await;
 
         let parent_id = working(&state, delegation("ses_lead")).await;
@@ -1701,9 +1712,24 @@ mod tests {
             .await
             .unwrap();
         let mut shared_new = delegation("ses_bot_shared");
-        shared_new.parent = Some(parent_id);
+        shared_new.parent = Some(parent_id.clone());
         let _shared_new_id = working(&state, shared_new).await;
         assert!(!release_completed_subtask_session(&state, &shared_old_id).await);
+
+        // 8. Delegated sub-task session with a pending queued prompt in its inbox -> MUST NOT release.
+        inboxes
+            .lock()
+            .unwrap()
+            .insert("ses_bot_queued".into(), vec![json!({"id": "q1"})]);
+        let mut queued_sub = delegation("ses_bot_queued");
+        queued_sub.parent = Some(parent_id);
+        let queued_sub_id = working(&state, queued_sub).await;
+        state
+            .tasks
+            .move_to(&queued_sub_id, change(TaskState::Done))
+            .await
+            .unwrap();
+        assert!(!release_completed_subtask_session(&state, &queued_sub_id).await);
 
         let recorded = calls.lock().unwrap().clone();
         assert_eq!(

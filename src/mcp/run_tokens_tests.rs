@@ -335,10 +335,25 @@ async fn a_bot_credential_cannot_delegate() {
 
         let (status, names) = tools(&state, &token).await;
         assert_eq!(status, StatusCode::OK, "{role:?}");
-        for hidden in ["tasks.delegate", "tasks.send", "tasks.wait", "tasks.cancel"] {
+        for hidden in [
+            "tasks.delegate",
+            "tasks.send",
+            "tasks.wait",
+            "tasks.cancel",
+            "sessions.move",
+        ] {
             assert!(!names.iter().any(|n| n == hidden), "{role:?} sees {hidden}");
         }
-        for shown in ["exec.run", "tasks.read", "tasks.complete"] {
+        for shown in [
+            "exec.run",
+            "fleet.list",
+            "fleet.describe",
+            "files.present",
+            "files.transfer",
+            "git.sync",
+            "tasks.read",
+            "tasks.complete",
+        ] {
             assert!(names.iter().any(|n| n == shown), "{role:?} misses {shown}");
         }
 
@@ -2230,4 +2245,112 @@ async fn same_lead_asid_cross_run_reads_sends_waits_cancels_and_surfaces_prior_r
         other_run_json.get("prior_run_tasks").is_none(),
         "other Lead session must never see Lead A's prior tasks: {other_run_json}"
     );
+}
+
+#[tokio::test]
+async fn a_failed_run_bot_task_resumes_same_session_with_fresh_attempt_credential() {
+    crate::mcp::run_tokens::after_restart(&crate::test_state("admin", Vec::new())).await;
+    let state = crate::test_state("admin", Vec::new());
+    crate::mcp::run_tokens::after_restart(&state).await;
+    let mut agent = crate::test_support::FakeAgent::new(AGENT)
+        .with_sessions(&[("lead-asid", 1), ("bot-asid", 2)]);
+    agent.scoped = Some(std::sync::Arc::default());
+    let calls = agent.calls.clone();
+    state.agent_runtime.attach_for_test(agent.manager()).await;
+
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
+    let lead_id = lead.0.clone();
+    let req = json!({
+        "client_ref": "c-resume",
+        "goal": "resume failed bot",
+        "cwd": "/work",
+        "coordinator": AGENT,
+        "asid": "lead-asid",
+    })
+    .to_string();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE orchestration_runs SET task_id = ?1, request = ?3, \
+                 state_json = json_set(COALESCE(state_json, '{}'), '$.coder_asid', 'lead-asid') \
+                 WHERE id = ?2",
+                rusqlite::params![lead_id, RUN, req],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (lead_token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+
+    let mut bot_record = state.tasks.get_for_test(&lead).await;
+    bot_record.id = TaskId::new();
+    bot_record.parent = Some(lead.clone());
+    bot_record.binding = TaskBinding::AgentSession {
+        agent_id: AGENT.into(),
+        asid: "bot-asid".into(),
+    };
+    let bot = state.tasks.insert_for_test(&bot_record).await;
+    state.tasks.assign_run(&bot, RUN).await.unwrap();
+    let (attempt_one_token, _) = handed(&state, &bot, 1, Role::Bot, "bot-asid").await;
+
+    // Attempt 1 fails and is settled/revoked.
+    let bot_key = bot.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE task_attempts SET ended_ms = 2 WHERE task_id = ?1 AND n = 1",
+                [bot_key],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    move_task(&state, &bot, TaskState::Failed).await;
+    revoke_attempt(&state, &bot.0, 1).await.unwrap();
+
+    // Lead sends a follow-up to the Failed Bot task; it reopens in-place as
+    // attempt 2 on `bot-asid` with a fresh credential.
+    let (_, send_err, send_body) = call(
+        &state,
+        &lead_token,
+        "tasks.send",
+        json!({ "task_id": bot.0, "message": "resume from where you stopped" }),
+    )
+    .await;
+    assert_eq!(send_err, None, "{send_body}");
+    let send_json = answer(&send_body);
+    assert_eq!(
+        send_json["delivery_state"], "started_new_turn",
+        "{send_json}"
+    );
+    assert_eq!(
+        state.tasks.get_for_test(&bot).await.state,
+        TaskState::Working
+    );
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "refresh_credentials bot-asid"),
+        "scoped session must refresh its run credential on attempt 2"
+    );
+
+    let servers = servers_for_session(&state.db, AGENT, "bot-asid")
+        .await
+        .expect("resumed bot session has a fresh attempt-2 run credential");
+    let attempt_two_token = token_of(&servers);
+    assert_ne!(attempt_two_token, attempt_one_token);
+
+    let (_, complete_err, complete_body) = call(
+        &state,
+        &attempt_two_token,
+        "tasks.complete",
+        json!({ "task_id": bot.0, "summary": "finished in resumed session" }),
+    )
+    .await;
+    assert_eq!(complete_err, None, "{complete_body}");
+    assert_eq!(state.tasks.get_for_test(&bot).await.state, TaskState::Done);
 }

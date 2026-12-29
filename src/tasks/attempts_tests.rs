@@ -2191,11 +2191,45 @@ async fn a_second_quota_failure_after_a_turn_in_an_ended_session_keeps_the_task_
 }
 
 #[tokio::test]
-async fn a_message_to_a_failed_run_task_is_refused() {
+async fn a_message_to_a_failed_run_task_resumes_same_session_in_next_attempt() {
     let (state, id, calls) = delegated(true).await;
     let failed = status(ASID, AgentSessionStatus::Failed, None);
     state.tasks.follow(&state, &failed).await;
     assert_eq!(state_of(&state, &id).await, TaskState::Failed);
+    assert!(state.tasks.attempt_ended(&id, 1).await.unwrap());
+    let sent = calls.prompts.lock().unwrap().len();
+
+    let (updated, delivery_state) = state
+        .tasks
+        .send_to_task_with_delivery(&state, &assistant(), false, &id, "try again", None)
+        .await
+        .expect("resuming a failed run task in the same session succeeds");
+
+    assert_eq!(delivery_state, "started_new_turn");
+    assert_eq!(updated.state, TaskState::Working);
+    assert_eq!(state_of(&state, &id).await, TaskState::Working);
+    assert_eq!(calls.prompts.lock().unwrap().len(), sent + 1);
+    let attempts = state.tasks.attempts(&id).await.unwrap();
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert_eq!(attempts[1].n, 2);
+    assert_eq!(attempts[1].asid.as_deref(), Some(ASID));
+    assert_eq!(attempts[1].ended_ms, None);
+}
+
+#[tokio::test]
+async fn a_message_to_a_failed_run_task_without_matching_session_is_refused() {
+    let (state, id, calls) = delegated(true).await;
+    let failed = status(ASID, AgentSessionStatus::Failed, None);
+    state.tasks.follow(&state, &failed).await;
+    assert_eq!(state_of(&state, &id).await, TaskState::Failed);
+    // A newer attempt replaced the task's original session and also ended.
+    sql(
+        &state,
+        "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms) \
+         VALUES(?1, 2, 'codex', 'ses_other', 2, 3)",
+        vec![Some(id.0.clone())],
+    )
+    .await;
     let sent = calls.prompts.lock().unwrap().len();
 
     let refused = state

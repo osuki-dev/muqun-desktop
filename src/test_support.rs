@@ -1339,6 +1339,8 @@ pub(crate) struct FakeAgent {
     pub session_mcp_asids: Vec<String>,
     /// Whether `try_steer_active_turn` accepts live mid-turn notice steering.
     pub supports_live_steering: bool,
+    /// Per-session queued prompts returned by `get_inbox`.
+    pub inboxes: Arc<Mutex<HashMap<String, Vec<serde_json::Value>>>>,
 }
 
 /// How a [`FakeAgent`] refuses a prompt.
@@ -1468,6 +1470,7 @@ impl FakeAgent {
             no_session_instructions: false,
             session_mcp_asids: Vec::new(),
             supports_live_steering: false,
+            inboxes: Arc::default(),
         }
     }
 
@@ -2051,6 +2054,20 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         _session_id: &'a str,
     ) -> agents::ports::agent::AgentFuture<'a, Vec<agents::domain::FormRequest>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    fn get_inbox<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, Vec<serde_json::Value>> {
+        let items = self.inboxes.lock().unwrap().get(session_id).cloned();
+        Box::pin(async move {
+            match items {
+                Some(items) => Ok(items),
+                None => Err(agents::ports::agent::AgentError::Unsupported(
+                    "get_inbox".into(),
+                )),
+            }
+        })
     }
     fn get_timeline<'a>(
         &'a self,

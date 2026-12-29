@@ -4229,6 +4229,15 @@ impl MuqunMcp {
         let mut body = json!(view);
         compact_mcp_goal(&mut body);
         body["delivery_state"] = json!(delivery_state);
+        let requested_steer = !matches!(
+            args.delivery.as_deref().map(str::trim),
+            Some(mode) if mode.eq_ignore_ascii_case("queue")
+        );
+        if requested_steer && delivery_state == "queued_after_turn" {
+            body["delivery_note"] = json!(
+                "Target agent does not support mid-turn steering (or is awaiting approval); message was queued and will run automatically as soon as the current turn ends."
+            );
+        }
         if let Some(group) = barrier_group {
             body["barrier_group"] = json!(group);
         }
@@ -11571,6 +11580,102 @@ for line in sys.stdin:
         // Notice ticker must NOT wake `lead-asid-1` with its own `tasks.cancel(name: ...)`!
         assert_eq!(crate::tasks::notices::deliver(&state).await, 0);
         assert!(prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tasks_send_steer_on_busy_non_steering_grok_reports_queued_and_blocks_premature_complete(
+    ) {
+        use crate::tasks::domain::{Task, TaskKind, TaskOrigin, TaskState};
+
+        let state = test_state("admin", Vec::new());
+        let mut grok = FakeAgent::new("grok").with_sessions(&[("ses_grok_busy", 1)]);
+        grok.sessions[0].status = crate::agents::domain::AgentSessionStatus::Busy;
+        let inboxes = grok.inboxes.clone();
+        inboxes
+            .lock()
+            .unwrap()
+            .insert("ses_grok_busy".into(), vec![json!({"id": "queued-1"})]);
+        state.agent_runtime.attach_for_test(grok.manager()).await;
+
+        let mcp = MuqunMcp::new(state.clone(), session("%7"));
+        let bot_task = Task {
+            id: TaskId("t_grok_busy".into()),
+            kind: TaskKind::Delegation,
+            goal: "audit iOS merchant screens".into(),
+            cwd: Some("/work".into()),
+            binding: TaskBinding::AgentSession {
+                agent_id: "grok".into(),
+                asid: "ses_grok_busy".into(),
+            },
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: mcp.session.principal(),
+            created_ms: 1_000,
+            updated_ms: 1_000,
+            seq: 1,
+            parent: None,
+            origin: TaskOrigin::Mcp,
+            label: None,
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        let task_id = state.tasks.insert_for_test(&bot_task).await;
+
+        // Default `steer` on busy `grok` (no promptSteering, queued in inbox)
+        // must honestly report `queued_after_turn` with `delivery_note`.
+        let (is_err, _, sent) = answer(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: task_id.0.clone(),
+                message: "skip the export page and focus on receipts".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!is_err, "{sent}");
+        assert_eq!(sent["delivery_state"], "queued_after_turn", "{sent}");
+        assert!(
+            sent["delivery_note"].as_str().is_some(),
+            "expected delivery_note explaining queued delivery: {sent}"
+        );
+
+        // Premature `tasks.complete` before the queued follow-up turn executes
+        // must be refused with `queued_messages_pending`.
+        let bot_mcp = MuqunMcp::new(
+            state.clone(),
+            AssistantSession {
+                token_id: "tok-grok-bot".into(),
+                binding: TokenBinding::Task {
+                    task_id: task_id.0.clone(),
+                },
+                label: "grok".into(),
+                expires_ms: None,
+            },
+        );
+        let (complete_err, _, complete_refused) = answer(
+            bot_mcp
+                .tasks_complete(Parameters(CompleteArgs {
+                    task_id: Some(task_id.0.clone()),
+                    summary: "finished initial turn".into(),
+                    outcome: Outcome::Done,
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(complete_err, "{complete_refused}");
+        assert_eq!(
+            complete_refused["error"], "queued_messages_pending",
+            "{complete_refused}"
+        );
+        assert_eq!(
+            state.tasks.get_for_test(&task_id).await.state,
+            TaskState::Working
+        );
     }
 }
 

@@ -40,6 +40,10 @@ impl AcpProvider for GrokProvider {
     const REQUIRE_MESSAGE_ID: bool = false;
     const MODEL_SELECTION: bool = true;
     const IDLE_RETIREMENT: bool = true;
+    // Each Grok ACP child boots a private `xai-grok-agent-host.cjs` daemon and
+    // workspace MCP servers while reconciling `~/.grok/agent-host`; avoid 90s
+    // background standby churn when multiple Grok sessions run concurrently.
+    const PREWARM: bool = false;
     // Skills are listed among the slash commands; the files on disk tell
     // which they are.
     const SKILL_LAYOUT: Option<&'static crate::agents::adapters::acp::skills::SkillLayout> =

@@ -2500,17 +2500,211 @@ impl TaskService {
 
     /// Whether a message for `task`, whose attempt running a session was
     /// read first as `attempt`, is refused ([`TaskError::BetweenAttempts`]):
-    /// a run task with no such attempt (a failed one included: the run's
-    /// Lead starts the next), or one that waits for its next attempt
-    /// ([`Self::awaits_next_attempt`]).
+    /// an open run task with no live attempt (or one awaiting failover/freeze),
+    /// or a failed run task that has no bound session or was already replaced
+    /// by another session. A failed run task still bound to its latest session
+    /// may be resumed in-place via `tasks.send` as the next numbered attempt.
     pub(crate) async fn refuses_sends(&self, task: &Task, attempt: Option<&AttemptRow>) -> bool {
         if !matches!(task.binding, TaskBinding::Peer { .. })
             && attempt.is_none()
             && matches!(self.run_of(&task.id).await, Ok(Some(_)))
         {
-            return true;
+            return !self.can_resume_failed_run_session(task).await;
         }
         self.awaits_next_attempt(&task.id).await
+    }
+
+    /// Whether a `TaskState::Failed` run task still owns its latest bound
+    /// session and can start attempt `n + 1` in-place on that same session.
+    pub(crate) async fn can_resume_failed_run_session(&self, task: &Task) -> bool {
+        if task.state != TaskState::Failed {
+            return false;
+        }
+        let TaskBinding::AgentSession { asid, .. } = &task.binding else {
+            return false;
+        };
+        if asid.trim().is_empty() || self.awaits_next_attempt(&task.id).await {
+            return false;
+        }
+        let Ok(Some(run_id)) = self.run_of(&task.id).await else {
+            return false;
+        };
+        let Ok(db) = self.sql() else {
+            return false;
+        };
+        let task_id_for_liveness = task.id.0.clone();
+        let allowed_liveness = db
+            .call(move |c| {
+                let liveness = crate::mcp::run_tokens::run_liveness(c, &run_id);
+                if liveness != crate::mcp::run_tokens::Liveness::Unknown {
+                    return Ok(true);
+                }
+                let has_creds: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM run_session_credentials \
+                     WHERE run_id = ?1 AND task_id = ?2)",
+                    params![run_id, task_id_for_liveness],
+                    |row| row.get(0),
+                )?;
+                Ok(!has_creds)
+            })
+            .await
+            .unwrap_or(false);
+        if !allowed_liveness {
+            return false;
+        }
+        let Ok(rows) = self.all_attempts(&task.id).await else {
+            return false;
+        };
+        if rows.iter().any(|row| {
+            row.ended_ms.is_none() || matches!(Mark::of(row), Mark::Starting | Mark::End(_))
+        }) {
+            return false;
+        }
+        match rows.iter().rev().find_map(|row| row.asid.as_deref()) {
+            Some(latest_asid) => latest_asid == asid,
+            None => rows.is_empty(),
+        }
+    }
+
+    /// Claim attempt `n + 1` in-place on `(agent_id, asid)` when `tasks.send`
+    /// resumes a `TaskState::Failed` run task whose prior attempt ended.
+    /// Returns `Ok(None)` when the task is outside any run or already has a
+    /// live attempt.
+    pub(crate) async fn begin_inplace_resume_attempt(
+        &self,
+        task: &Task,
+        agent_id: &str,
+        asid: &str,
+    ) -> Result<Option<(u32, Role, crate::mcp::run_tokens::Liveness)>, TaskError> {
+        let Some(run_id) = self.run_of(&task.id).await? else {
+            return Ok(None);
+        };
+        if self.live_attempt(&task.id).await?.is_some() {
+            return Ok(None);
+        }
+        if task.state != TaskState::Failed {
+            return Err(TaskError::BetweenAttempts);
+        }
+        let db = self.sql()?;
+        let task_id = task.id.0.clone();
+        let task_cwd = task.cwd.clone();
+        let agent = agent_id.to_owned();
+        let session_asid = asid.to_owned();
+        let started = now_ms() as i64;
+        db.call(move |c| {
+            let tx = c.transaction()?;
+            let liveness = crate::mcp::run_tokens::run_liveness(&tx, &run_id);
+            if liveness == crate::mcp::run_tokens::Liveness::Unknown {
+                let has_creds: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM run_session_credentials \
+                     WHERE run_id = ?1 AND task_id = ?2)",
+                    params![run_id, task_id],
+                    |row| row.get(0),
+                )?;
+                if has_creds {
+                    return Ok(Err(TaskError::BetweenAttempts));
+                }
+            }
+            let rows: Vec<AttemptRow> = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {ATTEMPT_COLUMNS} FROM task_attempts \
+                     WHERE task_id = ?1 ORDER BY n ASC"
+                ))?;
+                let mapped = stmt
+                    .query_map([&task_id], attempt_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                mapped
+            };
+            if rows.iter().any(|row| {
+                row.ended_ms.is_none() || matches!(Mark::of(row), Mark::Starting | Mark::End(_))
+            }) {
+                return Ok(Err(TaskError::BetweenAttempts));
+            }
+            if let Some(latest_asid) = rows.iter().rev().find_map(|row| row.asid.as_deref()) {
+                if latest_asid != session_asid {
+                    return Ok(Err(TaskError::BetweenAttempts));
+                }
+            }
+            let next_n = rows.iter().map(|row| row.n).max().unwrap_or(0) + 1;
+            let prev = rows
+                .iter()
+                .rev()
+                .find(|row| row.asid.as_deref() == Some(session_asid.as_str()));
+            let model = prev.and_then(|row| row.model.clone());
+            let variant = prev.and_then(|row| row.variant.clone());
+            let machine = prev.and_then(|row| row.machine.clone());
+            let cwd = prev.and_then(|row| row.cwd.clone()).or(task_cwd);
+
+            let recorded_role: Option<String> = tx
+                .query_row(
+                    "SELECT role FROM run_session_credentials \
+                     WHERE run_id = ?1 AND task_id = ?2 AND role != '' \
+                     ORDER BY attempt DESC LIMIT 1",
+                    params![run_id, task_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let role = match recorded_role
+                .as_deref()
+                .and_then(crate::mcp::run_tokens::role_of)
+            {
+                Some(role) => role,
+                None => {
+                    if super::store_sqlite::lead_task_of_run(&tx, &run_id)?
+                        .is_some_and(|lead| lead.0 == task_id)
+                    {
+                        Role::Lead
+                    } else {
+                        Role::Bot
+                    }
+                }
+            };
+
+            tx.execute(
+                &format!(
+                    "INSERT INTO task_attempts({ATTEMPT_COLUMNS}) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, NULL)"
+                ),
+                params![
+                    task_id,
+                    next_n,
+                    agent,
+                    model,
+                    variant,
+                    machine,
+                    session_asid,
+                    cwd,
+                    started,
+                ],
+            )?;
+            tx.commit()?;
+            Ok(Ok(Some((next_n, role, liveness))))
+        })
+        .await?
+    }
+
+    /// Roll back an in-place resume attempt whose prompt submission or
+    /// credential refresh could not complete, revoking any minted credential.
+    pub(crate) async fn abort_inplace_resume_attempt(
+        &self,
+        state: &AppState,
+        task_id: &TaskId,
+        n: u32,
+        reason: &str,
+    ) {
+        self.write_quietly(
+            "UPDATE task_attempts SET ended_ms = ?3, end_reason = ?4, end_requested = ?5 \
+             WHERE task_id = ?1 AND n = ?2 AND ended_ms IS NULL",
+            vec![
+                task_id.0.clone(),
+                n.to_string(),
+                now_ms().to_string(),
+                reason.to_owned(),
+                REVOKE.to_owned(),
+            ],
+        )
+        .await;
+        self.pay_revocations(state).await;
     }
 
     /// The attempt at `task` running a session now, as a message is sent.

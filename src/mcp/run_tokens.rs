@@ -98,12 +98,19 @@ INSERT OR IGNORE INTO run_token_sessions(token_id, agent_id, asid, created_ms)
 /// a task-session token's, so no label-keyed path takes one for the other.
 const LABEL_SUFFIX: &str = " (run session)";
 
-/// What a Bot, reviewer or verifier may call: its own work plus cross-session
+/// What a Bot, reviewer or verifier may call: its own work, fleet discovery,
+/// cross-computer file presentation/transfer and Git sync, plus cross-session
 /// discovery and silent agent-to-agent messaging (`sessions.list`,
 /// `sessions.read`, `sessions.send`), never delegating or managing tasks
-/// (`tasks.delegate`, `tasks.send`, `tasks.wait`, `tasks.cancel`).
+/// (`tasks.delegate`, `tasks.send`, `tasks.wait`, `tasks.cancel`,
+/// `sessions.move`).
 pub(crate) const BOT_TOOLS: &[&str] = &[
     "exec.run",
+    "fleet.list",
+    "fleet.describe",
+    "files.present",
+    "files.transfer",
+    "git.sync",
     "tasks.read",
     "tasks.complete",
     "skills.read",
