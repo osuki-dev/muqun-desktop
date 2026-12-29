@@ -4653,10 +4653,16 @@ impl MuqunMcp {
                 if let Some(failover) = state.tasks.task_failover_json(&id).await {
                     out["failover"] = failover;
                 }
+                if let Some((source, reason)) = state.tasks.cancellation_provenance(&observed).await
+                {
+                    out["cancel_source"] = json!(source);
+                    out["cancel_reason"] = json!(reason);
+                }
                 if let Some(act) = crate::tasks::service::session_activity_json(
                     state,
                     &observed.binding,
                     observed.state,
+                    observed.cwd.as_deref(),
                     start_ms,
                 )
                 .await
@@ -4823,6 +4829,27 @@ impl MuqunMcp {
                 if let Some(failover) = state.tasks.task_failover_json(&id).await {
                     out["failover"] = failover;
                 }
+                if let Some((source, reason)) = state.tasks.cancellation_provenance(&observed).await
+                {
+                    out["cancel_source"] = json!(source);
+                    out["cancel_reason"] = json!(reason);
+                }
+                if matches!(
+                    observed.state,
+                    crate::tasks::domain::TaskState::Cancelled
+                        | crate::tasks::domain::TaskState::IdleUnconfirmed
+                        | crate::tasks::domain::TaskState::Failed
+                ) {
+                    if let Some(ws) = crate::tasks::service::workspace_progress_json(
+                        observed.cwd.as_deref(),
+                        start_ms,
+                        false,
+                    )
+                    .await
+                    {
+                        out["workspace_changes"] = ws;
+                    }
+                }
                 redact_json_strings(&mut out);
                 let mut out = with_reminder(state, out, &id).await;
                 if is_run_lead(&self.session) {
@@ -4986,28 +5013,102 @@ impl MuqunMcp {
             None => args.task_id.clone(),
         };
         let id = TaskId(task_id.clone());
-        let call = lineage::Call {
-            tool: "tasks.cancel",
-            args: vec![("task_id", &task_id)],
+        let call = match args.name.as_deref() {
+            Some(name) => lineage::Call {
+                tool: "tasks.cancel",
+                args: vec![("name", name)],
+            },
+            None => lineage::Call {
+                tool: "tasks.cancel",
+                args: vec![("task_id", &task_id)],
+            },
         };
         // Judged before the cancel ends the call: the session making it.
-        let caller = lineage::caller_session(&self.state, &self.session, &call).await;
+        // Fast-path: if this task already has a `NoticeTarget::Session` under
+        // the calling token's agent, check its live timeline directly first so
+        // direct (non-delegated) sessions whose `list_sessions` status has not
+        // flipped to `Busy` yet still match in 0ms without a 500ms settle wait.
+        let notice_target = self.state.tasks.notice_of(&id).await;
+        let mut caller = match (&self.session.binding, notice_target.as_ref()) {
+            (
+                super::tokens::TokenBinding::Agent { agent_id }
+                | super::tokens::TokenBinding::Runtime { agent_id },
+                Some(crate::tasks::domain::NoticeTarget::Session {
+                    agent_id: target_agent,
+                    asid: target_asid,
+                }),
+            ) if agent_id.eq_ignore_ascii_case(target_agent)
+                && lineage::session_is_running_call(
+                    &self.state,
+                    target_agent,
+                    target_asid,
+                    &call,
+                )
+                .await =>
+            {
+                notice_target.clone()
+            }
+            _ => None,
+        };
+        if caller.is_none() {
+            caller = lineage::caller_session(&self.state, &self.session, &call).await;
+        }
+        if caller.is_none() {
+            if let (
+                super::tokens::TokenBinding::Agent { agent_id }
+                | super::tokens::TokenBinding::Runtime { agent_id },
+                Some(asid),
+            ) = (
+                &self.session.binding,
+                lineage::caller_asid(&self.state, &self.session, &call).await,
+            ) {
+                caller = Some(crate::tasks::domain::NoticeTarget::Session {
+                    agent_id: agent_id.clone(),
+                    asid,
+                });
+            }
+        }
         let cancelled = match self.authorized_task_for_caller(&id, &call).await {
             Ok(task) => {
-                self.state
+                let cwd = task.cwd.clone();
+                let start_ms = task.reopened_ms.unwrap_or(task.created_ms);
+                let res = self
+                    .state
                     .tasks
-                    .cancel_authorized(&self.state, &self.by(), task)
-                    .await
+                    .cancel_authorized_with_caller(&self.state, &self.by(), task, caller.as_ref())
+                    .await;
+                match res {
+                    Ok(view) => {
+                        if let Some(ref c) = caller {
+                            if self.state.tasks.notice_of(&id).await.as_ref() == Some(c) {
+                                self.state.tasks.told_view(&view).await;
+                            }
+                        }
+                        let mut payload = json!(view);
+                        if let Ok(Some(fresh)) = self.state.tasks.task(&id).await {
+                            if let Some((source, reason)) =
+                                self.state.tasks.cancellation_provenance(&fresh).await
+                            {
+                                payload["cancel_source"] = json!(source);
+                                payload["cancel_reason"] = json!(reason);
+                            }
+                        }
+                        if let Some(ws) = crate::tasks::service::workspace_progress_json(
+                            cwd.as_deref(),
+                            start_ms,
+                            true,
+                        )
+                        .await
+                        {
+                            payload["workspace_changes"] = ws;
+                        }
+                        Ok(payload)
+                    }
+                    Err(err) => Err(err),
+                }
             }
             Err(error) => Err(error),
         };
-        // The session that would be told cancelled it itself: not told back.
-        // Another session under the same token is not that parent.
-        if let (Ok(view), Some(caller)) = (&cancelled, caller) {
-            if self.state.tasks.notice_of(&id).await.as_ref() == Some(&caller) {
-                self.state.tasks.told_view(view).await;
-            }
-        }
         reply(cancelled)
     }
 
@@ -11136,6 +11237,166 @@ for line in sys.stdin:
             "unrelated Lead session must not read another Lead's child task: {other_body}"
         );
         assert_eq!(other_body["error"], "task_not_found", "{other_body}");
+    }
+
+    #[tokio::test]
+    async fn tasks_cancel_by_name_suppresses_self_notice_and_reports_workspace_changes() {
+        use crate::agents::domain::TimelineItem;
+        use crate::tasks::domain::{
+            NoticeTarget, Task, TaskBinding, TaskId, TaskKind, TaskOrigin, TaskState,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("lib.rs"), "pub fn v1() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "feat: add v1"]);
+        std::fs::write(dir.path().join("dirty.rs"), "pub fn wip() {}\n").unwrap();
+
+        let state = test_state("admin", vec![crate::test_device("d1", "token")]);
+        let now = crate::tasks::domain::now_ms();
+        let issued = state
+            .mcp_tokens
+            .issue(
+                TokenBinding::Agent {
+                    agent_id: "claude".into(),
+                },
+                "claude".into(),
+                crate::mcp::tokens::NO_EXPIRY,
+            )
+            .await
+            .unwrap();
+        let running_cancel_item: TimelineItem = serde_json::from_value(json!({
+            "id": "tc-1",
+            "message_id": "m-1",
+            "role": "assistant",
+            "part": {
+                "type": "tool",
+                "id": "c-1",
+                "name": "muqun_tasks_cancel",
+                "state": "running",
+                "status": "running",
+                "input": { "name": "classic-preview-scanner-fixture" }
+            },
+            "updated_ms": now,
+            "seq": 1
+        }))
+        .unwrap();
+        let agent = FakeAgent::new("claude")
+            .with_sessions(&[("lead-asid-1", now)])
+            .with_timeline(vec![running_cancel_item]);
+        let prompts = agent.prompts.clone();
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let lead_task = Task {
+            id: TaskId("t_lead_1".into()),
+            kind: TaskKind::Delegation,
+            goal: "Lead session".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            binding: TaskBinding::AgentSession {
+                agent_id: "claude".into(),
+                asid: "lead-asid-1".into(),
+            },
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: issued.session.principal(),
+            created_ms: now.saturating_sub(5000),
+            updated_ms: now,
+            seq: 1,
+            parent: None,
+            origin: TaskOrigin::Agent,
+            label: None,
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        state.tasks.insert_for_test(&lead_task).await;
+
+        let cmd_task = Task {
+            id: TaskId("t_cmd_named".into()),
+            kind: TaskKind::Command,
+            goal: "echo fixture".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            binding: serde_json::from_value(json!({
+                "kind": "pane",
+                "session_id": "s1",
+                "pane_id": "%99"
+            }))
+            .unwrap(),
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: issued.session.principal(),
+            created_ms: now.saturating_sub(5000),
+            updated_ms: now,
+            seq: 1,
+            parent: Some(lead_task.id.clone()),
+            origin: TaskOrigin::Agent,
+            label: Some("classic-preview-scanner-fixture".into()),
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        let cmd_id = state.tasks.insert_for_test(&cmd_task).await;
+        state
+            .tasks
+            .notify(
+                &cmd_id,
+                &NoticeTarget::Session {
+                    agent_id: "claude".into(),
+                    asid: "lead-asid-1".into(),
+                },
+            )
+            .await;
+
+        let mcp = MuqunMcp::new(state.clone(), issued.session);
+        let (is_err, _, cancel_body) = answer(
+            mcp.tasks_cancel(Parameters(CancelArgs {
+                task_id: String::new(),
+                name: Some("classic-preview-scanner-fixture".into()),
+            }))
+            .await,
+        );
+        assert!(!is_err, "{cancel_body}");
+        assert_eq!(
+            cancel_body["cancel_source"], "assistant_cancel",
+            "{cancel_body}"
+        );
+        assert!(
+            cancel_body["workspace_changes"]["commits_count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "{cancel_body}"
+        );
+        assert_eq!(
+            cancel_body["workspace_changes"]["uncommitted_files_count"], 1,
+            "{cancel_body}"
+        );
+
+        // Notice ticker must NOT wake `lead-asid-1` with its own `tasks.cancel(name: ...)`!
+        assert_eq!(crate::tasks::notices::deliver(&state).await, 0);
+        assert!(prompts.lock().unwrap().is_empty());
     }
 }
 

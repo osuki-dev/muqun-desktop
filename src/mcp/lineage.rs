@@ -315,6 +315,24 @@ pub(crate) async fn caller_asid(
     }
 }
 
+/// Check directly whether `(agent_id, asid)` currently has `call` in
+/// `ToolCallStatus::Running` in its live timeline, even if `list_sessions()`
+/// has not yet transitioned `status` from `Idle` to `Busy`.
+pub(crate) async fn session_is_running_call(
+    state: &AppState,
+    agent_id: &str,
+    asid: &str,
+    call: &Call<'_>,
+) -> bool {
+    let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
+        return false;
+    };
+    session_items(&manager, asid)
+        .await
+        .iter()
+        .any(|item| runs(item, call))
+}
+
 /// Whether `item` is `call` running right now.
 fn runs(item: &TimelineItem, call: &Call<'_>) -> bool {
     let AgentPart::Tool(part) = &item.part else {

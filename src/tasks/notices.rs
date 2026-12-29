@@ -777,7 +777,10 @@ pub(crate) async fn task_report_body(state: &AppState, child: &Task) -> Option<S
     let event_note = completion.map(|(_, note)| note);
     let timeline_answer = match &child.binding {
         TaskBinding::AgentSession { .. }
-            if matches!(child.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
+            if matches!(
+                child.state,
+                TaskState::Done | TaskState::IdleUnconfirmed | TaskState::Cancelled
+            ) =>
         {
             super::service::task_timeline_answer(state, child, completion_at_ms).await
         }
@@ -786,6 +789,17 @@ pub(crate) async fn task_report_body(state: &AppState, child: &Task) -> Option<S
     let mut raw = prefer_fuller_report(timeline_answer, event_note)
         .or_else(|| child.summary.clone())
         .unwrap_or_default();
+    if child.state == TaskState::Cancelled {
+        if let Some(cancel_note) = state.tasks.cancellation_note(child).await {
+            if !raw.contains(&cancel_note) {
+                if raw.is_empty() {
+                    raw = cancel_note;
+                } else {
+                    raw = format!("[Cancelled: {cancel_note}]\n\n{raw}");
+                }
+            }
+        }
+    }
     if let Ok(Some(work_result)) = state.tasks.result_of(&child.id).await {
         let is_review_task = state
             .tasks
@@ -954,6 +968,18 @@ async fn partition_observed_files<'a>(
 pub(crate) async fn message(state: &AppState, child: &Task) -> String {
     let who = match &child.binding {
         TaskBinding::Peer { peer_name, .. } => one_plain_line(peer_name, 80),
+        _ if child.kind == super::domain::TaskKind::Command => format!(
+            "The command \"{}\" ({})",
+            one_plain_line(
+                &super::marker::title(
+                    child.label.as_deref(),
+                    child.session_title.as_deref(),
+                    &child.goal
+                ),
+                120
+            ),
+            child.id.0
+        ),
         _ => format!(
             "The task \"{}\"",
             one_plain_line(
@@ -1024,6 +1050,41 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
                     .map(|e| e.source == super::service::RESTART_INTERRUPTED)
             })
             .unwrap_or(false);
+    if child.kind == super::domain::TaskKind::Command && child.state == TaskState::Cancelled {
+        if let Some(label) = child.label.as_deref().filter(|l| !l.is_empty()) {
+            if let Ok(found) = state
+                .tasks
+                .named_commands(&child.created_by, Some(label))
+                .await
+            {
+                if let Some(active) = found
+                    .iter()
+                    .find(|other| other.id != child.id && !other.state.is_terminal())
+                {
+                    raw.push_str(&format!(
+                        "\n\n[Note: a newer command with the same name (\"{label}\", {}) is still running.]",
+                        active.id.0
+                    ));
+                }
+            }
+        }
+    }
+    if child.state == TaskState::IdleUnconfirmed {
+        let bg = super::service::active_cwd_background_processes(
+            child.cwd.as_deref(),
+            child.reopened_ms.unwrap_or(child.created_ms),
+        );
+        if !bg.is_empty() {
+            let sample = bg[0]
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("background command");
+            raw.push_str(&format!(
+                "\n\n[Note: {} background process(es) started during this task are still running in its working directory (e.g. `{sample}`); launch background work with exec.run or wait for it to finish before calling tasks.complete.]",
+                bg.len()
+            ));
+        }
+    }
     let cancel_note = if child.state == TaskState::Cancelled && raw.is_empty() {
         state.tasks.cancellation_note(child).await
     } else {
@@ -1071,7 +1132,7 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
             "it left no message.",
         ),
         TaskState::Cancelled => (
-            "could not finish",
+            "was cancelled",
             cancel_note.as_deref().unwrap_or("it was cancelled."),
         ),
         _ => ("could not finish", "it failed."),
@@ -2228,6 +2289,125 @@ mod tests {
         assert!(
             sent[0].contains("Finished implementation in prose 90s before restart"),
             "{sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_command_notice_includes_task_id_and_notes_newer_same_name_instance() {
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let now = now_ms();
+        let by = TaskPrincipal {
+            kind: PrincipalKind::Assistant,
+            id: "tok_lead".into(),
+        };
+        let old_cmd = Task {
+            id: TaskId("t_old_cmd".into()),
+            kind: TaskKind::Command,
+            goal: "bun run preview-fixture".into(),
+            cwd: None,
+            binding: serde_json::from_value(serde_json::json!({
+                "kind": "pane",
+                "session_id": "s1",
+                "pane_id": "%1"
+            }))
+            .unwrap(),
+            state: TaskState::Cancelled,
+            summary: None,
+            exit_code: None,
+            created_by: by.clone(),
+            created_ms: now.saturating_sub(5000),
+            updated_ms: now.saturating_sub(1000),
+            seq: 2,
+            parent: None,
+            origin: TaskOrigin::Agent,
+            label: Some("classic-preview-scanner-fixture".into()),
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        let new_cmd = Task {
+            id: TaskId("t_new_cmd".into()),
+            state: TaskState::Working,
+            created_ms: now,
+            updated_ms: now,
+            seq: 1,
+            ..old_cmd.clone()
+        };
+        app.tasks.insert_for_test(&old_cmd).await;
+        app.tasks.insert_for_test(&new_cmd).await;
+
+        let msg = message(&app, &old_cmd).await;
+        assert!(
+            msg.contains(
+                "The command \"classic-preview-scanner-fixture\" (t_old_cmd) was cancelled"
+            ),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("t_new_cmd") && msg.contains("still running"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_bot_task_preserves_timeline_answer_and_run_closed_provenance() {
+        use crate::agents::domain::TimelineItem;
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let now = now_ms();
+        let ans_item: TimelineItem = serde_json::from_value(serde_json::json!({
+            "id": "m1",
+            "message_id": "msg1",
+            "role": "assistant",
+            "part": {
+                "type": "text",
+                "text": "Implemented region normalizer and passed unit tests."
+            },
+            "updated_ms": now + 50,
+            "seq": 1
+        }))
+        .unwrap();
+        let agent = FakeAgent::new("opencode")
+            .with_sessions(&[("ses_bot_cancel", now)])
+            .with_timeline(vec![ans_item]);
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let by = TaskPrincipal {
+            kind: PrincipalKind::Device,
+            id: "d1".into(),
+        };
+        let mut bot = child(TaskState::Working, None);
+        bot.created_by = by.clone();
+        bot.created_ms = now;
+        bot.binding = TaskBinding::AgentSession {
+            agent_id: "opencode".into(),
+            asid: "ses_bot_cancel".into(),
+        };
+        let bot_id = app.tasks.insert_for_test(&bot).await;
+        let _ = app
+            .tasks
+            .cancel_stopping_with_reason(
+                &app,
+                &by,
+                &bot_id,
+                Some((
+                    "run_closed",
+                    "it was stopped automatically when its parent orchestration run ended.",
+                )),
+            )
+            .await
+            .unwrap();
+        let stored = app.tasks.task(&bot_id).await.unwrap().unwrap();
+        let prov = app.tasks.cancellation_provenance(&stored).await.unwrap();
+        assert_eq!(prov.0, "run_closed");
+        let report = task_report_body(&app, &stored).await.unwrap();
+        assert!(
+            report.contains("stopped automatically when its parent orchestration run ended")
+                && report.contains("Implemented region normalizer and passed unit tests."),
+            "{report}"
         );
     }
 }

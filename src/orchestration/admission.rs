@@ -1086,9 +1086,14 @@ pub(crate) async fn run_overview_json(
         if let Some(u) = usage {
             entry["usage"] = u;
         }
-        if let Some(act) =
-            crate::tasks::service::session_activity_json(state, &view.binding, view.state, start_ms)
-                .await
+        if let Some(act) = crate::tasks::service::session_activity_json(
+            state,
+            &view.binding,
+            view.state,
+            None,
+            start_ms,
+        )
+        .await
         {
             if let Some(tool_ms) = act.get("last_tool_call_ms").filter(|v| !v.is_null()) {
                 entry["last_tool_call_ms"] = tool_ms.clone();
@@ -1935,6 +1940,8 @@ pub(crate) mod test_runs {
             cwd: "/work".into(),
             coordinator: "opencode".into(),
             preferred_coordinator: None,
+            strict_preferred_coordinator: false,
+            bot_id: None,
             model: None,
             variant: None,
             asid: None,
@@ -1990,6 +1997,8 @@ mod worker_pool_defaults_tests {
             cwd: "/work".into(),
             coordinator: "codex".into(),
             preferred_coordinator: None,
+            strict_preferred_coordinator: false,
+            bot_id: None,
             model: Some("openai/gpt-6.2-sol".into()),
             variant: Some("xhigh".into()),
             asid: None,

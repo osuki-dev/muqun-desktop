@@ -718,11 +718,18 @@ pub(crate) async fn close_run(
         .map(|task| TaskId(task.task_id.clone()))
         .collect();
     let by = owner(run);
+    let reason = (!everything).then_some((
+        "run_closed",
+        "it was stopped automatically when its parent orchestration run ended.",
+    ));
     let answers: Vec<(TaskId, Result<_, TaskError>)> = stream::iter(open)
         .map(|id| {
             let by = &by;
             async move {
-                let answer = state.tasks.cancel_stopping(state, by, &id).await;
+                let answer = state
+                    .tasks
+                    .cancel_stopping_with_reason(state, by, &id, reason)
+                    .await;
                 (id, answer)
             }
         })

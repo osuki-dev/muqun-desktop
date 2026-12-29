@@ -3390,6 +3390,7 @@ impl TaskService {
                 state,
                 &task.binding,
                 task.state,
+                task.cwd.as_deref(),
                 task.reopened_ms.unwrap_or(task.created_ms),
             )
             .await;
@@ -3413,6 +3414,24 @@ impl TaskService {
             }
             if let Some(failover) = self.task_failover_json(&task.id).await {
                 view["failover"] = failover;
+            }
+            if let Some((source, reason)) = self.cancellation_provenance(&task).await {
+                view["cancel_source"] = json!(source);
+                view["cancel_reason"] = json!(reason);
+            }
+            if matches!(
+                task.state,
+                TaskState::Cancelled | TaskState::IdleUnconfirmed | TaskState::Failed
+            ) {
+                if let Some(ws) = workspace_progress_json(
+                    task.cwd.as_deref(),
+                    task.reopened_ms.unwrap_or(task.created_ms),
+                    false,
+                )
+                .await
+                {
+                    view["workspace_changes"] = ws;
+                }
             }
             if REPORTED_STATES.contains(&task.state) {
                 let is_review_task = self
@@ -3575,18 +3594,50 @@ impl TaskService {
         by: &TaskPrincipal,
         id: &TaskId,
     ) -> Result<(TaskView, Result<(), String>), TaskError> {
+        self.cancel_stopping_with_reason(state, by, id, None).await
+    }
+
+    pub(crate) async fn cancel_stopping_with_reason(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        id: &TaskId,
+        override_reason: Option<(&str, &str)>,
+    ) -> Result<(TaskView, Result<(), String>), TaskError> {
         let task = self.owned(by, id).await?;
-        self.cancel_authorized_stopping(state, by, task).await
+        self.cancel_authorized_stopping(state, by, task, override_reason, None)
+            .await
     }
 
     /// Cancel a task whose caller authorization has already been verified.
+    #[allow(dead_code)]
     pub(crate) async fn cancel_authorized(
         &self,
         state: &AppState,
         by: &TaskPrincipal,
         task: Task,
     ) -> Result<TaskView, TaskError> {
-        Ok(self.cancel_authorized_stopping(state, by, task).await?.0)
+        Ok(self
+            .cancel_authorized_stopping(state, by, task, None, None)
+            .await?
+            .0)
+    }
+
+    /// Cancel a verified task and suppress self-cancellation notices for
+    /// `suppress_notice_for` immediately upon state transition (before
+    /// `stop_work` runs) so the background notice ticker never wakes the
+    /// session that issued `tasks.cancel` itself.
+    pub(crate) async fn cancel_authorized_with_caller(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        task: Task,
+        suppress_notice_for: Option<&NoticeTarget>,
+    ) -> Result<TaskView, TaskError> {
+        Ok(self
+            .cancel_authorized_stopping(state, by, task, None, suppress_notice_for)
+            .await?
+            .0)
     }
 
     async fn cancel_authorized_stopping(
@@ -3594,6 +3645,8 @@ impl TaskService {
         state: &AppState,
         by: &TaskPrincipal,
         task: Task,
+        override_reason: Option<(&str, &str)>,
+        suppress_notice_for: Option<&NoticeTarget>,
     ) -> Result<(TaskView, Result<(), String>), TaskError> {
         if task.kind == TaskKind::Command {
             if let Some(ref name) = task.label {
@@ -3603,9 +3656,13 @@ impl TaskService {
         if task.state.is_terminal() {
             return Ok((self.ended_as_seen(state, by, &task).await, Ok(())));
         }
+        let suppress_self_notice = match suppress_notice_for {
+            Some(caller) => self.notice_of(&task.id).await.as_ref() == Some(caller),
+            None => false,
+        };
         // The stored state is the truth: marked first, so an agent that
         // never answers the interrupt cannot keep the task open.
-        let (cancel_source, cancel_note) = match by.kind {
+        let (cancel_source, cancel_note) = override_reason.unwrap_or(match by.kind {
             PrincipalKind::Assistant => (
                 "assistant_cancel",
                 "it was cancelled by the parent assistant (tasks.cancel).",
@@ -3615,7 +3672,7 @@ impl TaskService {
                 "it was cancelled by the requesting computer.",
             ),
             PrincipalKind::Device => ("user_cancel", "it was cancelled by the user."),
-        };
+        });
         let cancel_change = TaskChange {
             note: Some(cancel_note.to_owned()),
             source: cancel_source.to_owned(),
@@ -3623,6 +3680,9 @@ impl TaskService {
         };
         let cancelled = match self.store().transition(&task.id, cancel_change).await {
             Ok(cancelled) => {
+                if suppress_self_notice {
+                    self.told_task(&cancelled).await;
+                }
                 self.pay_revocations(state).await;
                 cancelled
             }
@@ -5813,9 +5873,10 @@ impl TaskService {
         })
     }
 
-    /// Recorded provenance note on the task's latest cancellation transition,
-    /// so parent notices and readers can tell who cancelled a task and why.
-    pub(crate) async fn cancellation_note(&self, task: &Task) -> Option<String> {
+    /// Recorded provenance `(source, note)` on the task's latest cancellation
+    /// transition so parent notices and readers can tell who cancelled a task
+    /// and why (`user_cancel` vs `assistant_cancel` vs `run_closed`, etc.).
+    pub(crate) async fn cancellation_provenance(&self, task: &Task) -> Option<(String, String)> {
         if task.state != TaskState::Cancelled {
             return None;
         }
@@ -5825,25 +5886,37 @@ impl TaskService {
             if event.at_ms < since || event.to != TaskState::Cancelled {
                 return None;
             }
-            let note = event.note.as_deref().map(str::trim).unwrap_or_default();
-            if !note.is_empty() {
-                return Some(note.to_owned());
-            }
-            match event.source.as_str() {
-                "assistant_cancel" => {
-                    Some("it was cancelled by the parent assistant (tasks.cancel).".into())
+            let raw_note = event.note.as_deref().map(str::trim).unwrap_or_default();
+            let note = if !raw_note.is_empty() {
+                raw_note.to_owned()
+            } else {
+                match event.source.as_str() {
+                    "assistant_cancel" => {
+                        "it was cancelled by the parent assistant (tasks.cancel).".into()
+                    }
+                    "peer_cancel" => "it was cancelled by the requesting computer.".into(),
+                    "user_cancel" => "it was cancelled by the user.".into(),
+                    "run_closed" => {
+                        "it was stopped automatically when its parent orchestration run ended."
+                            .into()
+                    }
+                    "superseded" => {
+                        "it was cancelled because a newer task took over its session.".into()
+                    }
+                    FOLLOWER => {
+                        "it was cancelled because its agent session was interrupted.".into()
+                    }
+                    _ => "it was cancelled.".into(),
                 }
-                "peer_cancel" => Some("it was cancelled by the requesting computer.".into()),
-                "user_cancel" => Some("it was cancelled by the user.".into()),
-                "superseded" => {
-                    Some("it was cancelled because a newer task took over its session.".into())
-                }
-                FOLLOWER => {
-                    Some("it was cancelled because its agent session was interrupted.".into())
-                }
-                _ => None,
-            }
+            };
+            Some((event.source, note))
         })
+    }
+
+    pub(crate) async fn cancellation_note(&self, task: &Task) -> Option<String> {
+        self.cancellation_provenance(task)
+            .await
+            .map(|(_, note)| note)
     }
 
     /// Full un-squashed `summary` or blocked reason (with event timestamp)
@@ -7190,6 +7263,7 @@ pub(crate) async fn session_activity_json(
     state: &AppState,
     binding: &TaskBinding,
     task_state: TaskState,
+    cwd: Option<&str>,
     fallback_ms: u64,
 ) -> Option<Value> {
     use crate::agents::ports::mirror::SessionMirrorPort as _;
@@ -7221,7 +7295,8 @@ pub(crate) async fn session_activity_json(
         }
         None => (None, None),
     };
-    if !OPEN_STATES.contains(&task_state) && last_tool_call_ms.is_none() {
+    let bg = active_cwd_background_processes(cwd, fallback_ms);
+    if !OPEN_STATES.contains(&task_state) && last_tool_call_ms.is_none() && bg.is_empty() {
         return None;
     }
     let anchor_ms = last_item_ms.unwrap_or(fallback_ms).max(fallback_ms);
@@ -7232,6 +7307,9 @@ pub(crate) async fn session_activity_json(
         "last_activity_ms": anchor_ms,
         "inactive_ms": inactive_ms,
     });
+    if !bg.is_empty() {
+        out["background_processes"] = json!(bg);
+    }
     if task_state == TaskState::Working && inactive_ms >= STALLED_WORKING_MS {
         out["stalled"] = json!(true);
         out["stalled_hint"] = json!(
@@ -7240,6 +7318,207 @@ pub(crate) async fn session_activity_json(
         );
     }
     Some(out)
+}
+
+/// Bounded Git inspection of `cwd` so Leads reading or cancelling a task can
+/// immediately see commits created since `since_ms` and uncommitted edits in
+/// the worktree (`always_include_zero == true` returns counts even when 0).
+pub(crate) async fn workspace_progress_json(
+    cwd: Option<&str>,
+    since_ms: u64,
+    always_include_zero: bool,
+) -> Option<Value> {
+    let dir = cwd.map(str::trim).filter(|s| !s.is_empty())?;
+    let path = std::path::Path::new(dir);
+    if !path.is_dir() {
+        return None;
+    }
+    let since_sec = since_ms / 1000;
+    let since_arg = format!("--since=@{since_sec}");
+    let run_git = |args: Vec<String>| {
+        let dir = dir.to_owned();
+        async move {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                tokio::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .output(),
+            )
+            .await
+            .ok()?
+            .ok()
+            .filter(|out| out.status.success())
+        }
+    };
+    let (log_out, status_out) = tokio::join!(
+        run_git(vec![
+            "log".into(),
+            since_arg,
+            "--format=%h%x09%s".into(),
+            "-n".into(),
+            "10".into(),
+        ]),
+        run_git(vec!["status".into(), "--porcelain".into(), "-uall".into(),])
+    );
+    let status_out = status_out?;
+    let commits: Vec<Value> = log_out
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let (hash, subject) = line.trim().split_once('\t')?;
+                    Some(json!({ "hash": hash, "subject": subject }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let dirty_lines: Vec<String> = String::from_utf8_lossy(&status_out.stdout)
+        .lines()
+        .filter(|line| line.len() >= 4)
+        .map(|line| line[3..].trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let dirty_count = dirty_lines.len();
+    if !always_include_zero && commits.is_empty() && dirty_count == 0 {
+        return None;
+    }
+    let sample: Vec<String> = dirty_lines.into_iter().take(20).collect();
+    Some(json!({
+        "commits_count": commits.len(),
+        "commits_since_start": commits,
+        "uncommitted_files_count": dirty_count,
+        "uncommitted_files": sample,
+    }))
+}
+
+/// Read-only scan of live same-UID background processes started at or after
+/// `since_ms` whose working directory lies inside `cwd` (never reads
+/// `/proc/<pid>/environ`). Helps diagnose `idle_unconfirmed` tasks whose turn
+/// ended while detached `&` child test/build commands were still running.
+pub(crate) fn active_cwd_background_processes(cwd: Option<&str>, since_ms: u64) -> Vec<Value> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cwd, since_ms);
+        Vec::new()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(raw_cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        let Ok(canon_cwd) = std::fs::canonicalize(raw_cwd) else {
+            return Vec::new();
+        };
+        let Ok(self_meta) = std::fs::metadata("/proc/self") else {
+            return Vec::new();
+        };
+        let my_uid = self_meta.uid();
+        let my_pid = std::process::id();
+        // Convert process start ticks via `/proc/uptime` + `CLK_TCK` (100 Hz on Linux).
+        let now = now_ms();
+        let uptime_ms = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .map(|secs| (secs * 1000.0) as u64);
+        let Some(uptime_ms) = uptime_ms else {
+            return Vec::new();
+        };
+        let boot_ms = now.saturating_sub(uptime_ms);
+        let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        const AGENT_BINS: &[&str] = &[
+            "muqun-gateway",
+            "muqun-desktop",
+            "herdr-core",
+            "opencode",
+            "claude",
+            "codex",
+            "pi",
+        ];
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            if out.len() >= 6 {
+                break;
+            }
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == my_pid {
+                continue;
+            }
+            let proc_dir = entry.path();
+            let Ok(meta) = std::fs::metadata(&proc_dir) else {
+                continue;
+            };
+            if meta.uid() != my_uid {
+                continue;
+            }
+            let Ok(proc_cwd) = std::fs::read_link(proc_dir.join("cwd")) else {
+                continue;
+            };
+            if !proc_cwd.starts_with(&canon_cwd) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) else {
+                continue;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+            // field 0 is state ('Z' = zombie), field 19 is starttime in clock ticks.
+            if fields.first().is_none_or(|st| *st == "Z" || *st == "X") {
+                continue;
+            }
+            let Some(start_ticks) = fields.get(19).and_then(|v| v.parse::<u64>().ok()) else {
+                continue;
+            };
+            let proc_start_ms = boot_ms.saturating_add(start_ticks.saturating_mul(1000) / clk_tck);
+            // Allow 2s clock jitter below `since_ms`.
+            if proc_start_ms.saturating_add(2000) < since_ms {
+                continue;
+            }
+            let Ok(cmdline_raw) = std::fs::read(proc_dir.join("cmdline")) else {
+                continue;
+            };
+            if cmdline_raw.is_empty() {
+                continue;
+            }
+            let argv: Vec<String> = cmdline_raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            let Some(argv0) = argv.first() else {
+                continue;
+            };
+            let bin_name = std::path::Path::new(argv0)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(argv0.as_str());
+            if AGENT_BINS.iter().any(|b| bin_name.eq_ignore_ascii_case(b)) {
+                continue;
+            }
+            let joined = argv.join(" ");
+            let (redacted, _) = crate::mcp::reducer::redact_secrets(&joined);
+            let clipped: String = redacted.chars().take(140).collect();
+            out.push(json!({
+                "pid": pid,
+                "command": clipped,
+            }));
+        }
+        out
+    }
 }
 
 /// The text of the last assistant message: its text parts, in order.
