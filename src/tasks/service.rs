@@ -394,6 +394,8 @@ pub(crate) struct TaskView {
     pub requested_by: Option<RequestedBy>,
     /// The direct children, counted by state when the view is made.
     pub children: ChildCounts,
+    /// Direct delegated Bot children (`kind = 'delegation'`), excluding `exec.run` commands.
+    pub bot_children: ChildCounts,
     /// What an open task is doing now, one line: the agent's current tool
     /// call or the start of its latest message (a session), or the pane's
     /// last prose line (a terminal agent). Absent when nothing is known yet,
@@ -812,6 +814,13 @@ impl TaskStore for Publishing<'_> {
         ids: Vec<TaskId>,
     ) -> TaskFuture<'a, HashMap<TaskId, ChildCounts>> {
         self.0.store.child_counts(ids)
+    }
+
+    fn delegation_child_counts<'a>(
+        &'a self,
+        ids: Vec<TaskId>,
+    ) -> TaskFuture<'a, HashMap<TaskId, ChildCounts>> {
+        self.0.store.delegation_child_counts(ids)
     }
 
     fn purge_ended<'a>(&'a self, before_ms: u64) -> TaskFuture<'a, usize> {
@@ -5368,7 +5377,15 @@ impl TaskService {
                 ChildCounts::default()
             }
         };
+        let bot_counts = self
+            .store
+            .delegation_child_counts(vec![task.id.clone()])
+            .await
+            .ok()
+            .and_then(|mut map| map.remove(&task.id))
+            .unwrap_or_default();
         let mut view = self.presented(task, counts);
+        view.bot_children = bot_counts;
         if let Some(NoticeTarget::Session { asid, .. }) = self.notice_of(&task.id).await {
             view.source_asid = Some(asid);
         }
@@ -5481,12 +5498,18 @@ impl TaskService {
         }
         let ids: Vec<TaskId> = tasks.iter().map(|task| task.id.clone()).collect();
         let counts = self.store.child_counts(ids.clone()).await?;
+        let bot_counts = self
+            .store
+            .delegation_child_counts(ids.clone())
+            .await
+            .unwrap_or_default();
         let notices = self.store.notices_of(ids).await.unwrap_or_default();
         Ok(tasks
             .iter()
             .map(|task| {
                 let mut view =
                     self.presented(task, counts.get(&task.id).copied().unwrap_or_default());
+                view.bot_children = bot_counts.get(&task.id).copied().unwrap_or_default();
                 if let Some(NoticeTarget::Session { asid, .. }) = notices.get(&task.id) {
                     view.source_asid = Some(asid.clone());
                 }
@@ -5546,6 +5569,7 @@ impl TaskService {
             title: marker::title(label, None, &task.goal),
             requested_by,
             children,
+            bot_children: ChildCounts::default(),
             progress: None,
             progress_updated_ms: None,
             peer_reachable: None,

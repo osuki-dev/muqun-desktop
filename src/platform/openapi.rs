@@ -1073,6 +1073,17 @@ fn task_view_schema() -> Value {
                     "waiting": { "type": "integer" },
                     "failed": { "type": "integer" }
                 }
+            },
+            "bot_children": {
+                "type": "object",
+                "description": "Direct delegated Bot children (`kind = 'delegation'`), excluding `exec.run` command tasks",
+                "required": ["total", "active", "waiting", "failed"],
+                "properties": {
+                    "total": { "type": "integer" },
+                    "active": { "type": "integer" },
+                    "waiting": { "type": "integer" },
+                    "failed": { "type": "integer" }
+                }
             }
         }
     })

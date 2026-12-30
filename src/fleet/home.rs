@@ -71,6 +71,7 @@ pub(crate) struct Summary {
     pub source_asid: Option<String>,
     pub reopen_count: u64,
     pub children: Value,
+    pub bot_children: Value,
     pub origin: crate::tasks::domain::TaskOrigin,
     pub requested_by: Value,
     pub reopened_ms: Option<u64>,
@@ -107,6 +108,7 @@ impl From<TaskView> for Summary {
             source_asid: task.source_asid,
             reopen_count: task.reopen_count,
             children: serde_json::to_value(task.children).unwrap_or(Value::Null),
+            bot_children: serde_json::to_value(task.bot_children).unwrap_or(Value::Null),
         }
     }
 }

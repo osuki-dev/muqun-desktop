@@ -626,10 +626,12 @@ fn resolve_attempt_topology(db: &rusqlite::Connection) -> rusqlite::Result<Attem
         if let Some(ext_parent) = external_parent {
             for (idx, row) in attempts.iter().enumerate() {
                 if idx != canonical_idx
+                    && row.asid != canonical_asid
                     && row.ended_ms.is_some()
                     && row.end_reason.as_deref() != Some("completed")
                     && !parents_with_children.contains(&row.asid)
                 {
+                    out.parents.remove(&row.asid);
                     out.superseded_dead.insert(
                         (row.agent.to_ascii_lowercase(), row.asid.clone()),
                         canonical_asid.clone(),
@@ -654,6 +656,7 @@ fn resolve_attempt_topology(db: &rusqlite::Connection) -> rusqlite::Result<Attem
                 && row.end_reason.as_deref() != Some("completed")
                 && !parents_with_children.contains(&row.asid);
             if dead_empty {
+                out.parents.remove(&row.asid);
                 out.superseded_dead.insert(
                     (row.agent.to_ascii_lowercase(), row.asid.clone()),
                     canonical_asid.clone(),
@@ -725,6 +728,7 @@ fn resolve_attempt_topology(db: &rusqlite::Connection) -> rusqlite::Result<Attem
                         && matches!(state.as_str(), "done" | "cancelled")
                         && !parents_with_children.contains(&asid) =>
                 {
+                    out.parents.remove(&asid);
                     out.superseded_dead.insert(
                         (agent.to_ascii_lowercase(), asid),
                         canonical_gate_asid.clone(),
@@ -913,12 +917,50 @@ mod tests {
         assert!(!parents.contains_key("d242d764"));
 
         // Child Bot failover: `bot_a2` inherits `parent_asid = d242d764` (never leaks to root!),
-        // and dead `bot_a1` is marked superseded.
+        // and dead `bot_a1` is marked superseded and excluded from `all_session_parents`.
         assert_eq!(parents.get("bot_a2").map(String::as_str), Some("d242d764"));
+        assert!(!parents.contains_key("bot_a1"));
         assert_eq!(
             dead.get(&("claude".into(), "bot_a1".into()))
                 .map(String::as_str),
             Some("bot_a2")
+        );
+
+        // Same-session resumed child Bot (`bot_resume` cancelled in attempt 1, then resumed live
+        // in attempt 2 on the exact same `asid`) stays visible under `d242d764` and is never
+        // marked superseded by itself.
+        super::record_session_parent(
+            &state.db,
+            "bot_resume".into(),
+            "d242d764".into(),
+            Some("t_bot_resume".into()),
+            18,
+        )
+        .await
+        .unwrap();
+        state
+            .db
+            .call(|c| {
+                c.execute(
+                    "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, end_reason) \
+                     VALUES('t_bot_resume', 1, 'grok', 'bot_resume', 18, 25, 'cancelled')",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, end_reason) \
+                     VALUES('t_bot_resume', 2, 'grok', 'bot_resume', 26, NULL, NULL)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let resumed_dead = super::superseded_attempt_sessions(&state.db).await.unwrap();
+        let resumed_parents = super::all_session_parents(&state.db).await.unwrap();
+        assert!(!resumed_dead.contains_key(&("grok".into(), "bot_resume".into())));
+        assert_eq!(
+            resumed_parents.get("bot_resume").map(String::as_str),
+            Some("d242d764")
         );
 
         // Now `attempt 5` (`codex_live`) takes over `t_lead` live:

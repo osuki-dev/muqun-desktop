@@ -431,6 +431,37 @@ impl TaskStore for SqliteTaskStore {
         }))
     }
 
+    fn delegation_child_counts<'a>(
+        &'a self,
+        ids: Vec<TaskId>,
+    ) -> TaskFuture<'a, HashMap<TaskId, ChildCounts>> {
+        Box::pin(self.db.call(move |c| {
+            let mut out: HashMap<TaskId, ChildCounts> = HashMap::new();
+            if ids.is_empty() {
+                return Ok(out);
+            }
+            let marks: Vec<String> = (1..=ids.len()).map(|i| format!("?{i}")).collect();
+            let mut stmt = c.prepare(&format!(
+                "SELECT parent_task_id, state, COUNT(*) FROM tasks WHERE parent_task_id IN ({}) AND kind = 'delegation' GROUP BY parent_task_id, state",
+                marks.join(", ")
+            ))?;
+            let rows = stmt.query_map(params_from_iter(ids.iter().map(|id| &id.0)), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (parent, state, count) = row?;
+                out.entry(TaskId(parent))
+                    .or_default()
+                    .add(parse_enum(&state)?, count as u32);
+            }
+            Ok(out)
+        }))
+    }
+
     fn purge_ended<'a>(&'a self, before_ms: u64) -> TaskFuture<'a, usize> {
         Box::pin(self.db.call(move |c| {
             let tx = c.transaction()?;
@@ -2014,5 +2045,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(queued.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delegation_child_counts_excludes_command_children() {
+        let store = SqliteTaskStore::new(temp_store("delegation-counts"));
+        let root = store.insert(&task("pane:a/lead")).await.unwrap();
+
+        let mut bot = task("pane:a/bot-1");
+        bot.parent = Some(root.id.clone());
+        bot.kind = TaskKind::Delegation;
+        let bot = store.insert(&bot).await.unwrap();
+        store
+            .transition(&bot.id, change(TaskState::Dispatching))
+            .await
+            .unwrap();
+        store
+            .transition(&bot.id, change(TaskState::Working))
+            .await
+            .unwrap();
+
+        let mut cmd = task("pane:a/cmd-1");
+        cmd.parent = Some(root.id.clone());
+        cmd.kind = TaskKind::Command;
+        let cmd = store.insert(&cmd).await.unwrap();
+        for step in [TaskState::Dispatching, TaskState::Working, TaskState::Done] {
+            store.transition(&cmd.id, change(step)).await.unwrap();
+        }
+
+        let all = store.child_counts(vec![root.id.clone()]).await.unwrap();
+        let bots = store
+            .delegation_child_counts(vec![root.id.clone()])
+            .await
+            .unwrap();
+
+        assert_eq!(all[&root.id].total, 2);
+        assert_eq!(all[&root.id].active, 1);
+        assert_eq!(all[&root.id].failed, 0);
+
+        assert_eq!(bots[&root.id].total, 1);
+        assert_eq!(bots[&root.id].active, 1);
+        assert_eq!(bots[&root.id].failed, 0);
     }
 }

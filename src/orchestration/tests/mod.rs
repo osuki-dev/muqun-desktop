@@ -1520,6 +1520,7 @@ fn task_view(
         title: id.into(),
         requested_by: None,
         children: Default::default(),
+        bot_children: Default::default(),
         progress: None,
         progress_updated_ms: None,
         peer_reachable: None,

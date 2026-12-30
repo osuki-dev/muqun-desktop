@@ -40,6 +40,13 @@ pub(crate) trait TaskStore: Send + Sync {
     /// absent from the map.
     fn child_counts<'a>(&'a self, ids: Vec<TaskId>)
         -> TaskFuture<'a, HashMap<TaskId, ChildCounts>>;
+    /// Direct delegated Bot children (`kind = 'delegation'`), excluding shell commands.
+    fn delegation_child_counts<'a>(
+        &'a self,
+        _ids: Vec<TaskId>,
+    ) -> TaskFuture<'a, HashMap<TaskId, ChildCounts>> {
+        Box::pin(async { Ok(HashMap::new()) })
+    }
     /// Delete the tasks that ended before `before_ms` (none of whose
     /// children is still open), with their events. How many went.
     fn purge_ended<'a>(&'a self, before_ms: u64) -> TaskFuture<'a, usize>;

@@ -622,6 +622,7 @@ fn task_update(seq: u64) -> TaskDomainEvent {
             title: "t".into(),
             requested_by: None,
             children: Default::default(),
+            bot_children: Default::default(),
             progress: None,
             progress_updated_ms: None,
             peer_reachable: None,
@@ -718,7 +719,7 @@ async fn a_subscribe_all_socket_gets_task_updates_and_a_session_socket_does_not(
     tasks.send(task_update(3)).unwrap();
     assert_eq!(
         next_text(&mut all).await.unwrap(),
-        r#"{"t":"event","asid":null,"seq":3,"event":"task.updated","data":{"task_id":"task-1","state":"working","kind":"command","goal":"make test","summary":null,"exit_code":null,"binding":{"kind":"none"},"created_ms":5,"updated_ms":5,"reopened_ms":null,"reopen_count":0,"parent_task_id":null,"origin":"mcp","label":null,"title":"t","requested_by":null,"children":{"total":0,"active":0,"waiting":0,"failed":0}}}"#
+        r#"{"t":"event","asid":null,"seq":3,"event":"task.updated","data":{"task_id":"task-1","state":"working","kind":"command","goal":"make test","summary":null,"exit_code":null,"binding":{"kind":"none"},"created_ms":5,"updated_ms":5,"reopened_ms":null,"reopen_count":0,"parent_task_id":null,"origin":"mcp","label":null,"title":"t","requested_by":null,"children":{"total":0,"active":0,"waiting":0,"failed":0},"bot_children":{"total":0,"active":0,"waiting":0,"failed":0}}}"#
     );
 
     // The session socket's next frame is the agent event, not the task one.
