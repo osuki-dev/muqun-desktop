@@ -2169,7 +2169,8 @@ mod tests {
             .await;
 
         let mini_url = serve_peer(mini.clone()).await;
-        box_gw.peers
+        box_gw
+            .peers
             .store_for_test(Peer {
                 peer_id: "peer-mini".into(),
                 server_id: mini.config.server_id.clone(),

@@ -1154,7 +1154,8 @@ mod tests {
 
     #[test]
     fn collapses_streaming_unclosed_skill_tail_and_standalone_blocks() {
-        let streaming = "<skill name=\"release-checklist\" location=\"/a/SKILL.md\">\n# Partial streamed SKILL.md";
+        let streaming =
+            "<skill name=\"release-checklist\" location=\"/a/SKILL.md\">\n# Partial streamed SKILL.md";
         assert_eq!(
             collapse_skill_blocks_to_markdown(streaming, None),
             "[$release-checklist](file:///a/SKILL.md)"

@@ -4080,9 +4080,7 @@ mod tests {
     #[test]
     fn a_reachable_listener_is_not_warned_about() {
         assert!(unreachable_listen_warning("0.0.0.0:23847", "http://y.ts.net:23847").is_none());
-        assert!(
-            unreachable_listen_warning("100.64.0.54:23847", "http://y.ts.net:23847").is_none()
-        );
+        assert!(unreachable_listen_warning("100.64.0.54:23847", "http://y.ts.net:23847").is_none());
     }
 
     /// Loopback is correct under a local URL, and correct under Tailscale

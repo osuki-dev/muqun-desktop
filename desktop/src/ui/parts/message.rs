@@ -2555,7 +2555,9 @@ mod tests {
                         description: "Checklist helper".into(),
                         slash: false,
                         autoinvoke: false,
-                        location: Some("/home/dev/.agents/skills/release-checklist/SKILL.md".into()),
+                        location: Some(
+                            "/home/dev/.agents/skills/release-checklist/SKILL.md".into(),
+                        ),
                     },
                     SkillInfo {
                         id: "x".into(),
@@ -2636,7 +2638,9 @@ mod tests {
                         skill: "release-checklist".into(),
                         name: "release-checklist".into(),
                         text: "SECRET RAW SKILL PROSE THAT MUST NEVER RENDER INLINE".into(),
-                        location: Some("/home/dev/.agents/skills/release-checklist/SKILL.md".into()),
+                        location: Some(
+                            "/home/dev/.agents/skills/release-checklist/SKILL.md".into(),
+                        ),
                     },
                     seq: 1,
                     updated_ms: 1,

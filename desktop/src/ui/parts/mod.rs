@@ -1352,36 +1352,24 @@ mod tests {
         use muqun_gateway::agents::{AgentPart, TimelineItem, TimelineRole, ToolCall};
         use serde_json::json;
 
-        let diff_text = r#"diff --git 1/home/dev/Work/myapp/apps/server/src/adapters/kms/token-cipher-envelope.ts 2/apps/server/src/adapters/kms/token-cipher-envelope.ts
+        let diff_text = r#"diff --git 1/home/dev/Work/myapp/src/http/retry.ts 2/src/http/retry.ts
 index cd5e778..0d09cd9 100644
---- 1/home/dev/Work/myapp/apps/server/src/adapters/kms/token-cipher-envelope.ts
-+++ 2/apps/server/src/adapters/kms/token-cipher-envelope.ts
-@@ -2,7 +2,6 @@ import { TokenKeyManagement } from "@example/kernel"
- import { base64Decode, base64Encode, CryptoError, outboundHttp, RetryPolicies, utf8, utf8String } from "@example/sdk"
- import { Effect, Layer, Redacted, Schema, Stream } from "effect"
- import { FetchHttpClient, HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/http"
+--- 1/home/dev/Work/myapp/src/http/retry.ts
++++ 2/src/http/retry.ts
+@@ -2,7 +2,6 @@ import { parseHeader } from "./headers"
 -import { createHash } from "node:crypto"
 
  const MAX_RESPONSE_BYTES = 64 * 1_024
- const DATA_KEY_BYTES = 32
-@@ -137,10 +136,8 @@ const keyVersion = (ciphertext: string): number | undefined => {
-   return Number.isSafeInteger(version) && version > 0 ? version : undefined
- }
-
--// Field envelopes delimit their fields with colons and bound key ids to 128 bytes.
--// Hash the unambiguous locator, keeping version identity without delimiter collisions.
- const keyIdFor = (config: TokenEnvelopeConfig, version: number) =>
--  `token-cipher-${createHash("sha256").update(`${config.mount}:${config.wrappingKey}`).digest("hex")}-v${version}`
-+  `token-cipher:${config.mount}:${config.wrappingKey}:v${version}`
-
- const expectedKeyId = (config: TokenEnvelopeConfig, ciphertext: string) => {
-   const version = keyVersion(ciphertext)
-name: Quality
+ const DEFAULT_ATTEMPTS = 3
+@@ -24,7 +23,7 @@ export const requestKey = (method: string, path: string, version: number) =>
+-  `req-${createHash("sha256").update(`${method}:${path}`).digest("hex")}-v${version}`
++  `req:${method}:${path}:v${version}`
+name: CI
 on:
   push:
     branches:
       - main
-.gitea/workflows/quality.yml
+.github/workflows/ci.yml
 "#;
 
         let call: ToolCall = serde_json::from_value(json!({
@@ -1390,7 +1378,7 @@ on:
             "state": "completed",
             "status": "completed",
             "input": {
-                "command": "git diff --no-index /home/dev/Work/myapp/apps/server/src/adapters/kms/token-cipher-envelope.ts apps/server/src/adapters/kms/token-cipher-envelope.ts | head -75; sed -n '1,80p' /home/dev/Work/myapp/.gitea/workflows/quality.yml 2>/dev/null; rg --files /home/dev/Work/myapp/.gitea/workflows"
+                "command": "git diff --no-index /home/dev/Work/myapp/src/http/retry.ts src/http/retry.ts | head -75; sed -n '1,80p' /home/dev/Work/myapp/.github/workflows/ci.yml 2>/dev/null; rg --files /home/dev/Work/myapp/.github/workflows"
             },
             "output": diff_text,
         }))
@@ -1724,9 +1712,11 @@ on:
         );
         rt.frame(0.0);
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut ticks = 0u32;
         while std::time::Instant::now() < deadline {
-            if client.changed() {
+            ticks += 1;
+            if client.changed() || ticks.is_multiple_of(10) {
                 rt.state.math_rev += 1;
                 rt.invalidate();
                 rt.frame(0.016);

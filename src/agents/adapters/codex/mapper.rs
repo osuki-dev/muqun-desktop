@@ -869,9 +869,8 @@ mod tests {
         assert_eq!(
             rows[0].part,
             crate::agents::domain::AgentPart::Text {
-                text:
-                    "[$release-checklist](file:///home/dev/.agents/skills/release-checklist/SKILL.md)"
-                        .into()
+                text: "[$release-checklist](file:///home/dev/.agents/skills/release-checklist/SKILL.md)"
+                    .into()
             }
         );
     }
