@@ -193,9 +193,13 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
         presence,
     ));
     let live_label = Arc::new(std::sync::RwLock::new(config.label.clone()));
+    let live_max_present_file_mb = Arc::new(std::sync::atomic::AtomicU64::new(
+        config.mcp.max_present_file_mb,
+    ));
     AppState {
         config,
         live_label,
+        live_max_present_file_mb,
         system_op_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         pending_pairing: Arc::new(Mutex::new(None)),
         pairing_requests: Arc::new(Mutex::new(VecDeque::new())),

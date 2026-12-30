@@ -655,6 +655,7 @@ fn an_answer_from_another_computer_never_fills_the_viewer() {
         mime: Some("text/plain".into()),
         size: None,
         bytes: text.as_bytes().to_vec(),
+        cached_path: None,
     };
     ui.apply_updates(vec![
         crate::model::inbox::Update::ComputerFileLoaded {

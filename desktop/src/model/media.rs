@@ -275,8 +275,8 @@ pub fn tool_image_refs(call: &ToolCall) -> Vec<String> {
     refs
 }
 
-/// The most a picture from another computer may weigh to be drawn inline:
-/// what its gateway hands over at all (`files.present`, 25 MiB).
+/// The most a picture from another computer may weigh to be drawn inline in a
+/// timeline row (larger files open via chunked Range streaming in the viewer).
 pub const COMPUTER_PICTURE_MAX: u64 = 25 * 1024 * 1024;
 
 /// A picture a timeline row names by path that is not on this computer:

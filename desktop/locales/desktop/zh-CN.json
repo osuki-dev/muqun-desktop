@@ -1472,7 +1472,7 @@
   "This file is on more than one computer.": "不止一台电脑上有这个文件。",
   "Found on {computers}.": "在 {computers} 上找到。",
   "Not found on {computers}.": "{computers} 上没有找到。",
-  "On {computers}, but too large to open (over 25 MB).": "在 {computers} 上，但文件太大无法打开（超过 25 MB）。",
+  "On {computers}, but too large to open.": "在 {computers} 上，但文件太大无法打开。",
   "{computers} was busy. Try again.": "{computers} 正忙，请重试。",
   "{computers} could not be reached.": "无法连接 {computers}。",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} 还不能为其他电脑打开文件，请更新它的 Muqun Gateway。",

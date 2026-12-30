@@ -1460,7 +1460,7 @@
   "This file is on more than one computer.": "Tệp này có trên nhiều máy tính.",
   "Found on {computers}.": "Đã tìm thấy trên {computers}.",
   "Not found on {computers}.": "Không có trên {computers}.",
-  "On {computers}, but too large to open (over 25 MB).": "Có trên {computers} nhưng quá lớn để mở (trên 25 MB).",
+  "On {computers}, but too large to open.": "Có trên {computers} nhưng quá lớn để mở.",
   "{computers} was busy. Try again.": "{computers} đang bận. Hãy thử lại.",
   "{computers} could not be reached.": "Không kết nối được với {computers}.",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} chưa thể mở tệp cho máy tính khác. Hãy cập nhật Muqun Gateway của máy đó.",

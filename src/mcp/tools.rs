@@ -654,7 +654,7 @@ pub(crate) struct DescribeArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct PresentFileArgs {
-    /// Exact regular file inside the computer's home (absolute or ~/), including symlinks under $HOME pointing to mounted user volumes (/Volumes, /mnt, /media). Hidden dot-paths are refused. Maximum 25 MiB.
+    /// Exact regular file inside the computer's home (absolute or ~/), including symlinks under $HOME pointing to mounted user volumes (/Volumes, /mnt, /media). Hidden dot-paths are refused. Default limit 512 MiB (configurable via mcp.max_present_file_mb; streamed via HTTP Range without reading the whole file into memory).
     pub path: String,
     /// This computer (self), or a linked computer name or ID.
     pub machine: Option<String>,
@@ -2717,7 +2717,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "files.present",
-        description = "Present a file on this computer or a linked machine for preview/download in Muqun Desktop/App. Raster images (PNG/JPEG/WebP/GIF up to 3 MiB) also attach an inline MCP image block so the calling agent can inspect screenshots directly without transferring them.",
+        description = "Present a file on this computer or a linked machine (PDFs, videos, archives, documents, logs, images; default up to 512 MiB, configurable via mcp.max_present_file_mb and streamed in Range chunks without loading the whole file into memory) for preview/download in Muqun Desktop/App. Raster images (PNG/JPEG/WebP/GIF up to 3 MiB) also attach an inline MCP image block so the calling agent can inspect screenshots directly without transferring them.",
         annotations(title = "Present file", read_only_hint = true, open_world_hint = false)
     )]
     async fn present_file(
@@ -2766,10 +2766,26 @@ impl MuqunMcp {
                     }
                     res
                 }
-                Err(_) => fail(
-                    "file_unavailable",
-                    "File unavailable; check this computer’s file permissions and the path",
-                ),
+                Err((status, axum::Json(err_body))) => {
+                    let code = err_body["error"]["code"].as_str().unwrap_or("");
+                    let msg = err_body["error"]["message"].as_str().unwrap_or("");
+                    if matches!(
+                        status,
+                        axum::http::StatusCode::PAYLOAD_TOO_LARGE
+                            | axum::http::StatusCode::FORBIDDEN
+                            | axum::http::StatusCode::SERVICE_UNAVAILABLE
+                            | axum::http::StatusCode::GATEWAY_TIMEOUT
+                    ) && !code.is_empty()
+                        && !msg.is_empty()
+                    {
+                        fail(code, msg)
+                    } else {
+                        fail(
+                            "file_unavailable",
+                            "File unavailable; check this computer’s file permissions and the path",
+                        )
+                    }
+                }
             });
         }
         let machine = args.machine.as_deref().unwrap_or_default();
@@ -2819,7 +2835,7 @@ impl MuqunMcp {
         };
         Ok(
             match client
-                .json(
+                .json_detailed(
                     reqwest::Method::POST,
                     "/api/mcp/files/present",
                     Some(&json!({"path": args.path})),
@@ -2834,7 +2850,8 @@ impl MuqunMcp {
                         let id = file
                             .get("id")
                             .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty() && !id.contains('/'))?
+                            .filter(|id| !id.contains('/'))
+                            .filter(|id| !id.is_empty())?
                             .to_owned();
                         (size > 0 && size <= MAX_INLINE_AGENT_IMAGE_BYTES as u64)
                             .then_some((id, mime))
@@ -2856,10 +2873,33 @@ impl MuqunMcp {
                     res
                 }
                 Ok(_) => fail("identity_mismatch", "Computer identity did not match"),
-                Err(_) => fail(
-                    "unavailable",
-                    "File unavailable; check the computer connection, permissions and Gateway version",
-                ),
+                Err(call_err) => {
+                    use crate::fleet::peer_client::PeerError;
+                    match call_err.error {
+                        PeerError::Refused {
+                            status: 413 | 403 | 503 | 504,
+                            code,
+                        } if !code.is_empty() => fail(
+                            &code,
+                            call_err.detail.as_deref().unwrap_or(
+                                "Peer refused the file handoff; check size limits or permissions",
+                            ),
+                        ),
+                        PeerError::Unauthorized => fail(
+                            "unauthorized",
+                            &format!(
+                                "{} no longer accepts this computer; link again from your phone.",
+                                peer.name
+                            ),
+                        ),
+                        _ => fail(
+                            "unavailable",
+                            call_err.detail.as_deref().unwrap_or(
+                                "File unavailable; check the computer connection, permissions and Gateway version",
+                            ),
+                        ),
+                    }
+                }
             },
         )
     }

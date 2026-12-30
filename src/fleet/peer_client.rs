@@ -35,6 +35,14 @@ const WS_OPEN_TIMEOUT: Duration = Duration::from_secs(25);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAIM_AAD: &[u8] = b"POST /api/pair/claim";
 
+/// Raw binary response (including status and lowercase headers) from a peer GET.
+#[derive(Debug, Clone)]
+pub(crate) struct PeerBytesResponse {
+    pub status: u16,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub bytes: Vec<u8>,
+}
+
 /// Why a call to a peer did not answer what was asked, paired with a bounded
 /// human-readable refusal explanation when the peer sent one (`error.message`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -607,6 +615,24 @@ impl PeerClient {
         path: &str,
         max_bytes: usize,
     ) -> Result<(Vec<u8>, Option<String>), PeerError> {
+        let resp = self
+            .get_bytes_with_headers(path, &[], max_bytes)
+            .await
+            .map_err(|err| err.error)?;
+        let content_type = resp.headers.get("content-type").cloned();
+        Ok((resp.bytes, content_type))
+    }
+
+    /// `GET path` forwarding bounded request headers (such as `Range`,
+    /// `If-Match`, `If-None-Match`, `If-Range`, `x-muqun-file-version`) and
+    /// returning raw bytes alongside status (`200`, `206`, `304`) and lowercase
+    /// response headers.
+    pub(crate) async fn get_bytes_with_headers(
+        &self,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<PeerBytesResponse, PeerCallError> {
         require_protected_transport(&self.base, self.material.is_some())?;
         if let Some(material) = &self.material {
             let aad = format!("GET {path}");
@@ -623,8 +649,8 @@ impl PeerClient {
                 &serde_json::to_vec(&payload).expect("payload serializes"),
                 now_unix_ms(),
             )
-            .map_err(|_| PeerError::Unreachable("seal".into()))?;
-            let response = self
+            .map_err(|_| PeerCallError::from(PeerError::Unreachable("seal".into())))?;
+            let mut request = self
                 .http
                 .request(Method::GET, format!("{}{path}", self.base))
                 .header(TRANSPORT_HEADER, "1")
@@ -632,12 +658,16 @@ impl PeerClient {
                 .header(
                     TRANSPORT_ENVELOPE_HEADER,
                     URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope).expect("envelope")),
-                )
+                );
+            for &(name, value) in extra_headers {
+                request = request.header(name, value);
+            }
+            let response = request
                 .send()
                 .await
-                .map_err(unreachable)?;
+                .map_err(|err| PeerCallError::from(unreachable(err)))?;
             let outer_status = response.status().as_u16();
-            let unknown = |error| unread(outer_status, error);
+            let unknown = |error| PeerCallError::from(unread(outer_status, error));
             // Sealed binary payloads expand by ~2.5x inside base64 + outer base64 envelope.
             let outer_limit = max_bytes.saturating_mul(3).saturating_add(64 * 1024);
             if response
@@ -647,16 +677,22 @@ impl PeerClient {
                 return Err(PeerError::Refused {
                     status: 413,
                     code: "file_too_large".into(),
-                });
+                }
+                .into());
             }
             let mut raw_outer = Vec::new();
             let mut resp = response;
-            while let Some(chunk) = resp.chunk().await.map_err(unreachable)? {
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| PeerCallError::from(unreachable(err)))?
+            {
                 if raw_outer.len() + chunk.len() > outer_limit {
                     return Err(PeerError::Refused {
                         status: 413,
                         code: "file_too_large".into(),
-                    });
+                    }
+                    .into());
                 }
                 raw_outer.extend_from_slice(&chunk);
             }
@@ -664,9 +700,9 @@ impl PeerClient {
                 .map_err(|_| unknown(PeerError::Unreachable("not a gateway".into())))?;
             let Ok(sealed) = serde_json::from_value::<transport::Envelope>(outer.clone()) else {
                 if (200..300).contains(&outer_status) {
-                    return Err(PeerError::NoAnswer("unsealed answer".into()));
+                    return Err(PeerError::NoAnswer("unsealed answer".into()).into());
                 }
-                return Err(refused(outer_status, &outer));
+                return Err(refused_detailed(outer_status, &outer));
             };
             if sealed.version != envelope.version {
                 return Err(unknown(PeerError::Unreachable(
@@ -687,38 +723,60 @@ impl PeerClient {
             let bytes = URL_SAFE_NO_PAD
                 .decode(answer["body"].as_str().unwrap_or_default())
                 .unwrap_or_default();
-            if !(200..300).contains(&status) {
+            if !((200..300).contains(&status) || status == 304) {
                 let err_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                return Err(refused(status, &err_body));
+                return Err(refused_detailed(status, &err_body));
             }
             if bytes.len() > max_bytes {
                 return Err(PeerError::Refused {
                     status: 413,
                     code: "file_too_large".into(),
-                });
+                }
+                .into());
             }
-            let content_type = answer["content_type"].as_str().map(str::to_owned);
-            return Ok((bytes, content_type));
+            let mut headers = std::collections::BTreeMap::new();
+            if let Some(obj) = answer["headers"].as_object() {
+                for (k, v) in obj {
+                    if let Some(val) = v.as_str() {
+                        headers.insert(k.to_ascii_lowercase(), val.to_owned());
+                    }
+                }
+            }
+            if !headers.contains_key("content-type") {
+                if let Some(ct) = answer["content_type"].as_str() {
+                    headers.insert("content-type".into(), ct.to_owned());
+                }
+            }
+            return Ok(PeerBytesResponse {
+                status,
+                headers,
+                bytes,
+            });
         }
 
-        let mut response = self
+        let mut req = self
             .http
             .request(Method::GET, format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
+            .bearer_auth(&self.token);
+        for &(name, value) in extra_headers {
+            req = req.header(name, value);
+        }
+        let mut response = req
             .send()
             .await
-            .map_err(unreachable)?;
+            .map_err(|err| PeerCallError::from(unreachable(err)))?;
         let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        if !(200..300).contains(&status) {
+        let mut headers = std::collections::BTreeMap::new();
+        for (k, v) in response.headers() {
+            if let Ok(val) = v.to_str() {
+                headers.insert(k.as_str().to_ascii_lowercase(), val.to_owned());
+            }
+        }
+        if !((200..300).contains(&status) || status == 304) {
             let body = body_of(response)
                 .await
-                .map_err(|error| unread(status, error))?;
-            return Err(refused(status, &body));
+                .map_err(|error| PeerCallError::from(unread(status, error)))?;
+            return Err(refused_detailed(status, &body));
         }
         if response
             .content_length()
@@ -727,19 +785,29 @@ impl PeerClient {
             return Err(PeerError::Refused {
                 status: 413,
                 code: "file_too_large".into(),
-            });
+            }
+            .into());
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| PeerCallError::from(unreachable(err)))?
+        {
             if bytes.len() + chunk.len() > max_bytes {
                 return Err(PeerError::Refused {
                     status: 413,
                     code: "file_too_large".into(),
-                });
+                }
+                .into());
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok((bytes, content_type))
+        Ok(PeerBytesResponse {
+            status,
+            headers,
+            bytes,
+        })
     }
 
     /// An authenticated `GET /api/fleet/ping` (falling back to

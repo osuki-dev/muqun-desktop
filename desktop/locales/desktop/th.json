@@ -1460,7 +1460,7 @@
   "This file is on more than one computer.": "ไฟล์นี้อยู่บนคอมพิวเตอร์มากกว่าหนึ่งเครื่อง",
   "Found on {computers}.": "พบบน {computers}",
   "Not found on {computers}.": "ไม่พบบน {computers}",
-  "On {computers}, but too large to open (over 25 MB).": "อยู่บน {computers} แต่ใหญ่เกินกว่าจะเปิดได้ (เกิน 25 MB)",
+  "On {computers}, but too large to open.": "อยู่บน {computers} แต่ใหญ่เกินกว่าจะเปิดได้",
   "{computers} was busy. Try again.": "{computers} ไม่ว่าง ลองอีกครั้ง",
   "{computers} could not be reached.": "ติดต่อ {computers} ไม่ได้",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} ยังเปิดไฟล์ให้คอมพิวเตอร์เครื่องอื่นไม่ได้ อัปเดต Muqun Gateway ของเครื่องนั้น",

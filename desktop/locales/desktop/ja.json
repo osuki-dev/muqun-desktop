@@ -1460,7 +1460,7 @@
   "This file is on more than one computer.": "このファイルは複数のコンピュータにあります。",
   "Found on {computers}.": "{computers} で見つかりました。",
   "Not found on {computers}.": "{computers} にはありません。",
-  "On {computers}, but too large to open (over 25 MB).": "{computers} にありますが、大きすぎて開けません（25 MB 超）。",
+  "On {computers}, but too large to open.": "{computers} にありますが、大きすぎて開けません。",
   "{computers} was busy. Try again.": "{computers} は処理中でした。もう一度お試しください。",
   "{computers} could not be reached.": "{computers} に接続できませんでした。",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} は他のコンピュータ向けにファイルを開けません。Muqun Gateway を更新してください。",

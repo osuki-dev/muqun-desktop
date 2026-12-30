@@ -76,6 +76,9 @@ pub(crate) struct AppState {
     pub(crate) config: Config,
     /// Updated live when `PATCH /api/meta` renames this gateway before a restart.
     pub(crate) live_label: Arc<std::sync::RwLock<String>>,
+    /// Updated live when `PUT /api/mcp/files/settings` adjusts `mcp.max_present_file_mb`
+    /// (`0` = no fixed ceiling; default 512 MiB).
+    pub(crate) live_max_present_file_mb: Arc<std::sync::atomic::AtomicU64>,
     /// Guard preventing concurrent detached `POST /api/system/{update,restart}` spawns.
     pub(crate) system_op_in_flight: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) pending_pairing: Arc<Mutex<Option<PendingPairing>>>,
@@ -153,6 +156,27 @@ impl AppState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn max_present_file_mb(&self) -> u64 {
+        self.live_max_present_file_mb
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn max_present_file_bytes(&self) -> Option<u64> {
+        let mb = self.max_present_file_mb();
+        (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
+    }
+
+    pub(crate) fn set_max_present_file_mb(&self, mb: u64) -> anyhow::Result<()> {
+        if let Some(path) = self.peers.config_path() {
+            crate::platform::store::edit_config(path, |config| {
+                config.mcp.max_present_file_mb = mb;
+            })?;
+        }
+        self.live_max_present_file_mb
+            .store(mb, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 }
 

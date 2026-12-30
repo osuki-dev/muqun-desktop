@@ -1631,19 +1631,7 @@ impl Core {
                 let result = match self.remote_gateway_for(&computer) {
                     Ok(hub) => hub.read_presented_file(&computer, &path).await,
                     Err(_) => match self.hub.present_peer_file(&computer, &path).await {
-                        Ok(asset) => match self
-                            .hub
-                            .peer_asset_bytes_within(&computer, &asset.id, None)
-                            .await
-                        {
-                            Ok(bytes) => Ok(crate::hub::RemoteFile {
-                                name: asset.name,
-                                mime: asset.mime,
-                                size: asset.size,
-                                bytes,
-                            }),
-                            Err(err) => Err(err),
-                        },
+                        Ok(asset) => self.hub.read_peer_asset_file(&computer, &asset).await,
                         Err(err) => Err(err),
                     },
                 };

@@ -613,6 +613,10 @@ pub(crate) async fn build_discovery(state: &AppState, _sealed: bool, authenticat
             },
         },
         "fileRanges": { "maxBytes": crate::platform::file_ranges::MAX_FILE_RANGE_BYTES, "validator": "x-muqun-file-version" },
+        "filePresent": {
+            "maxBytes": state.max_present_file_bytes(),
+            "maxMb": state.max_present_file_mb(),
+        },
         "terminalInput": { "maxTextBytes": crate::MAX_SEND_TEXT_BYTES, "maxKeys": crate::MAX_SEND_KEYS },
         "planes": planes,
         // Not redacted for anyone: a path and a protocol number say nothing

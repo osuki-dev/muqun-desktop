@@ -1017,6 +1017,21 @@ impl SessionHub for DynamicHub {
         })
     }
 
+    fn read_peer_asset_file<'a>(
+        &'a self,
+        peer_id: &'a str,
+        asset: &'a super::PresentedAsset,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<super::RemoteFile, super::FileProbe>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let active = self.active();
+        Box::pin(async move { active.read_peer_asset_file(peer_id, asset).await })
+    }
+
     fn list_mcp_upstreams(&self) -> HubFuture<'_, super::McpHubSnapshot> {
         let active = self.active();
         Box::pin(async move { active.list_mcp_upstreams().await })

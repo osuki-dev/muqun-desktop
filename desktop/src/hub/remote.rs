@@ -120,7 +120,6 @@ struct EncryptedRequestPayload {
 struct EncryptedResponsePayload {
     status: u16,
     #[serde(default)]
-    #[allow(dead_code)]
     headers: HashMap<String, String>,
     body: String,
     #[serde(default)]
@@ -420,6 +419,23 @@ impl RemoteHub {
         body: Option<Vec<u8>>,
         limit: Option<u64>,
     ) -> Result<(u16, Vec<u8>), HubError> {
+        let (status, _headers, bytes) = self
+            .call_bytes_with_headers(method, segments, query, &[], content_type, body, limit)
+            .await?;
+        Ok((status, bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_bytes_with_headers(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+        content_type: Option<&str>,
+        body: Option<Vec<u8>>,
+        limit: Option<u64>,
+    ) -> Result<(u16, HashMap<String, String>, Vec<u8>), HubError> {
         // A sealed answer carries the body base64-encoded inside JSON.
         let sealed_limit = limit.map(|l| l.saturating_mul(4) / 3 + 64 * 1024);
         let url = self.url(segments, query);
@@ -455,6 +471,9 @@ impl RemoteHub {
                 .header("x-muqun-transport", "1")
                 .header("x-muqun-device", device_id)
                 .header("x-muqun-envelope-accept", "gzip");
+            for &(name, value) in extra_headers {
+                request = request.header(name, value);
+            }
 
             if method == Method::GET {
                 let envelope_json = serde_json::to_vec(&envelope).map_err(|e| {
@@ -476,6 +495,12 @@ impl RemoteHub {
                 )))
             })?;
             let outer_status = answer.status().as_u16();
+            let mut outer_headers = HashMap::new();
+            for (k, v) in answer.headers() {
+                if let Ok(val) = v.to_str() {
+                    outer_headers.insert(k.as_str().to_ascii_lowercase(), val.to_owned());
+                }
+            }
             let outer_bytes = read_within(answer, sealed_limit).await?;
 
             if let Ok(sealed) = serde_json::from_slice::<
@@ -515,9 +540,14 @@ impl RemoteHub {
                 if limit.is_some_and(|l| inner_body.len() as u64 > l) {
                     return Err(too_large());
                 }
-                Ok((resp_payload.status, inner_body))
+                let lower_headers = resp_payload
+                    .headers
+                    .into_iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                    .collect();
+                Ok((resp_payload.status, lower_headers, inner_body))
             } else {
-                Ok((outer_status, outer_bytes))
+                Ok((outer_status, outer_headers, outer_bytes))
             }
         } else {
             let mut refreshed = false;
@@ -526,6 +556,9 @@ impl RemoteHub {
                     .http
                     .request(method.clone(), url.clone())
                     .bearer_auth(self.token());
+                for &(name, value) in extra_headers {
+                    request = request.header(name, value);
+                }
                 if let Some(ct) = content_type {
                     request = request.header("content-type", ct);
                 }
@@ -543,8 +576,14 @@ impl RemoteHub {
                     refreshed = true;
                     continue;
                 }
+                let mut headers = HashMap::new();
+                for (k, v) in answer.headers() {
+                    if let Ok(val) = v.to_str() {
+                        headers.insert(k.as_str().to_ascii_lowercase(), val.to_owned());
+                    }
+                }
                 let bytes = read_within(answer, limit).await?;
-                return Ok((status, bytes));
+                return Ok((status, headers, bytes));
             }
         }
     }
@@ -3308,26 +3347,24 @@ impl SessionHub for RemoteHub {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let size = asset.get("size").and_then(Value::as_u64);
-            let (status, bytes) = self
-                .call_bytes(
-                    Method::GET,
+            match self
+                .stream_asset_to_remote_file(
                     &["api", "assets", id, "content"],
-                    &[],
-                    None,
-                    None,
+                    &["api", "assets", id, "download"],
+                    name,
+                    mime,
+                    size,
                 )
-                .await?;
-            if !(200..300).contains(&status) {
-                let raw = String::from_utf8_lossy(&bytes);
-                let body_json: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                return Err(map_error(status, &body_json, &asid.0, &raw));
+                .await
+            {
+                Ok(file) => Ok(file),
+                Err(StreamAssetFailure::Http { status, body }) => {
+                    let raw = String::from_utf8_lossy(&body);
+                    let body_json: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    Err(map_error(status, &body_json, &asid.0, &raw))
+                }
+                Err(StreamAssetFailure::Hub(err)) => Err(err),
             }
-            Ok(super::RemoteFile {
-                name,
-                mime,
-                size,
-                bytes,
-            })
         })
     }
 
@@ -3522,6 +3559,20 @@ impl SessionHub for RemoteHub {
                 .await
         })
     }
+
+    fn read_peer_asset_file<'a>(
+        &'a self,
+        peer_id: &'a str,
+        asset: &'a super::PresentedAsset,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<super::RemoteFile, super::FileProbe>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.stream_peer_asset_file(peer_id, asset).await })
+    }
 }
 
 use super::PresentedAsset;
@@ -3696,12 +3747,8 @@ impl RemoteHub {
         Ok(bytes)
     }
 
-    /// The bytes of an asset [`Self::present_file`] offered.
-    pub(crate) async fn asset_bytes(&self, id: &str) -> Result<Vec<u8>, super::FileProbe> {
-        self.asset_bytes_within(id, None).await
-    }
-
-    /// [`Self::asset_bytes`], given up on once past `limit` bytes.
+    /// The bytes of an asset [`Self::present_file`] offered, given up on once
+    /// past `limit` bytes.
     pub(crate) async fn asset_bytes_within(
         &self,
         id: &str,
@@ -3741,20 +3788,438 @@ impl RemoteHub {
     }
 
     /// Read `path` from this gateway under the same policy as
-    /// [`Self::probe_file`].
+    /// [`Self::probe_file`], streaming large files in 1 MiB HTTP Range chunks
+    /// directly to a local cache file without holding >=200 MB payloads in RAM.
     pub(crate) async fn read_presented_file(
         &self,
         server_id: &str,
         path: &str,
     ) -> Result<super::RemoteFile, super::FileProbe> {
         let asset = self.present_file(server_id, path).await?;
-        let bytes = self.asset_bytes(&asset.id).await?;
-        Ok(super::RemoteFile {
-            name: asset.name,
-            mime: asset.mime,
-            size: asset.size,
-            bytes,
+        self.stream_asset_to_remote_file(
+            &["api", "assets", &asset.id, "content"],
+            &["api", "assets", &asset.id, "download"],
+            asset.name,
+            asset.mime,
+            asset.size,
+        )
+        .await
+        .map_err(stream_failure_to_probe)
+    }
+
+    pub(crate) async fn stream_peer_asset_file(
+        &self,
+        peer_id: &str,
+        asset: &super::PresentedAsset,
+    ) -> Result<super::RemoteFile, super::FileProbe> {
+        if !self.offers_peer_file_preview().await? {
+            return Err(super::FileProbe::Unsupported);
+        }
+        self.stream_asset_to_remote_file(
+            &["api", "peers", peer_id, "assets", &asset.id, "content"],
+            &["api", "peers", peer_id, "assets", &asset.id, "download"],
+            asset.name.clone(),
+            asset.mime.clone(),
+            asset.size,
+        )
+        .await
+        .map_err(stream_failure_to_probe)
+    }
+
+    async fn stream_asset_to_remote_file(
+        &self,
+        content_segments: &[&str],
+        download_segments: &[&str],
+        name: String,
+        mime: Option<String>,
+        declared_size: Option<u64>,
+    ) -> Result<super::RemoteFile, StreamAssetFailure> {
+        use std::io::Write as _;
+        const RANGE_CHUNK_BYTES: u64 = 1024 * 1024;
+        const SINGLE_RESPONSE_LIMIT: u64 = 32 * 1024 * 1024;
+        const INLINE_MEMORY_LIMIT: u64 = 8 * 1024 * 1024;
+        const MAX_STREAMED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+        if declared_size.is_some_and(|s| s > MAX_STREAMED_BYTES) {
+            return Err(StreamAssetFailure::Hub(too_large()));
+        }
+
+        let mut temp = TempStreamFile::create(&name).map_err(|e| {
+            StreamAssetFailure::Hub(HubError::Agent(AgentError::Network(format!(
+                "could not create local cache file: {e}"
+            ))))
+        })?;
+
+        let prefers_download = mime.as_deref().is_some_and(|m| {
+            matches!(
+                m,
+                "application/octet-stream"
+                    | "application/zip"
+                    | "application/gzip"
+                    | "application/zstd"
+                    | "application/x-7z-compressed"
+                    | "application/vnd.rar"
+                    | "application/epub+zip"
+                    | "application/java-archive"
+                    | "application/vnd.android.package-archive"
+            ) || m.starts_with("application/vnd.openxmlformats-officedocument.")
+        });
+        let mut use_download = prefers_download;
+
+        if declared_size == Some(0) {
+            let active = if use_download {
+                download_segments
+            } else {
+                content_segments
+            };
+            let (mut status, _headers, mut body) = self
+                .call_bytes_with_headers(Method::GET, active, &[], &[], None, None, Some(64 * 1024))
+                .await
+                .map_err(StreamAssetFailure::Hub)?;
+            if status == 415 && !use_download {
+                let (s2, _, b2) = self
+                    .call_bytes_with_headers(
+                        Method::GET,
+                        download_segments,
+                        &[],
+                        &[],
+                        None,
+                        None,
+                        Some(64 * 1024),
+                    )
+                    .await
+                    .map_err(StreamAssetFailure::Hub)?;
+                status = s2;
+                body = b2;
+            } else if status == 404 && use_download {
+                let (s2, _, b2) = self
+                    .call_bytes_with_headers(
+                        Method::GET,
+                        content_segments,
+                        &[],
+                        &[],
+                        None,
+                        None,
+                        Some(64 * 1024),
+                    )
+                    .await
+                    .map_err(StreamAssetFailure::Hub)?;
+                status = s2;
+                body = b2;
+            }
+            if !(200..300).contains(&status) {
+                return Err(StreamAssetFailure::Http { status, body });
+            }
+            temp.writer.write_all(&body).map_err(|e| {
+                StreamAssetFailure::Hub(HubError::Agent(AgentError::Network(format!(
+                    "failed writing local cache file: {e}"
+                ))))
+            })?;
+            let path = temp.commit().map_err(|e| {
+                StreamAssetFailure::Hub(HubError::Agent(AgentError::Network(format!(
+                    "failed flushing local cache file: {e}"
+                ))))
+            })?;
+            return Ok(super::RemoteFile {
+                name,
+                mime,
+                size: Some(body.len() as u64),
+                bytes: body,
+                cached_path: Some(path),
+            });
+        }
+
+        let mut offset: u64 = 0;
+        let mut expected_total: Option<u64> = None;
+        let mut file_version: Option<String> = None;
+        let mut strong_etag: Option<String> = None;
+        let mut resolved_mime = mime;
+        let mut inline_bytes: Vec<u8> = Vec::new();
+        let mut retried_alternate_route = false;
+
+        loop {
+            let end = offset + RANGE_CHUNK_BYTES - 1;
+            let range_header = format!("bytes={offset}-{end}");
+            let mut req_headers: Vec<(&str, &str)> = vec![("range", range_header.as_str())];
+            if let Some(ver) = file_version.as_deref() {
+                req_headers.push(("x-muqun-file-version", ver));
+            } else if let Some(etag) = strong_etag.as_deref() {
+                req_headers.push(("if-match", etag));
+            }
+            let active = if use_download {
+                download_segments
+            } else {
+                content_segments
+            };
+            let per_call_limit = if offset == 0 {
+                SINGLE_RESPONSE_LIMIT
+            } else {
+                RANGE_CHUNK_BYTES
+            };
+            let (status, headers, chunk) = self
+                .call_bytes_with_headers(
+                    Method::GET,
+                    active,
+                    &[],
+                    &req_headers,
+                    None,
+                    None,
+                    Some(per_call_limit),
+                )
+                .await
+                .map_err(StreamAssetFailure::Hub)?;
+
+            if offset == 0 && !retried_alternate_route {
+                if status == 415 && !use_download {
+                    use_download = true;
+                    retried_alternate_route = true;
+                    continue;
+                }
+                if matches!(status, 404 | 405) && use_download {
+                    use_download = false;
+                    retried_alternate_route = true;
+                    continue;
+                }
+            }
+
+            if resolved_mime.is_none() {
+                if let Some(ct) = headers.get("content-type") {
+                    let clean = ct.split(';').next().unwrap_or(ct).trim();
+                    if !clean.is_empty() {
+                        resolved_mime = Some(clean.to_owned());
+                    }
+                }
+            }
+
+            if status == 200 && offset == 0 {
+                let total = chunk.len() as u64;
+                if total > MAX_STREAMED_BYTES {
+                    return Err(StreamAssetFailure::Hub(too_large()));
+                }
+                temp.writer.write_all(&chunk).map_err(|e| {
+                    StreamAssetFailure::Hub(HubError::Agent(AgentError::Network(format!(
+                        "failed writing local cache file: {e}"
+                    ))))
+                })?;
+                let path = temp.commit().map_err(|e| {
+                    StreamAssetFailure::Hub(HubError::Agent(AgentError::Network(format!(
+                        "failed flushing local cache file: {e}"
+                    ))))
+                })?;
+                let bytes = if total <= INLINE_MEMORY_LIMIT {
+                    chunk
+                } else {
+                    Vec::new()
+                };
+                return Ok(super::RemoteFile {
+                    name,
+                    mime: resolved_mime,
+                    size: Some(total),
+                    bytes,
+                    cached_path: Some(path),
+                });
+            }
+
+            if status == 416
+                && offset == 0
+                && headers
+                    .get("content-range")
+                    .is_some_and(|cr| cr.trim() == "bytes */0")
+            {
+                let (s0, _, b0) = self
+                    .call_bytes_with_headers(
+                        Method::GET,
+                        active,
+                        &[],
+                        &[],
+                        None,
+                        None,
+                        Some(64 * 1024),
+                    )
+                    .await
+                    .map_err(StreamAssetFailure::Hub)?;
+                if !(200..300).contains(&s0) {
+                    return Err(StreamAssetFailure::Http {
+                        status: s0,
+                        body: b0,
+                    });
+                }
+                temp.writer.write_all(&b0).map_err(|e| {
+                    StreamAssetFailure::Hub(HubError::Agent(AgentError::Network(format!(
+                        "failed writing local cache file: {e}"
+                    ))))
+                })?;
+                let path = temp.commit().map_err(|e| {
+                    StreamAssetFailure::Hub(HubError::Agent(AgentError::Network(format!(
+                        "failed flushing local cache file: {e}"
+                    ))))
+                })?;
+                return Ok(super::RemoteFile {
+                    name,
+                    mime: resolved_mime,
+                    size: Some(b0.len() as u64),
+                    bytes: b0,
+                    cached_path: Some(path),
+                });
+            }
+
+            if status != 206 {
+                if (200..300).contains(&status) {
+                    return Err(StreamAssetFailure::Hub(HubError::Agent(
+                        AgentError::Protocol(
+                            "unexpected full 200 response mid-range stream".into(),
+                        ),
+                    )));
+                }
+                return Err(StreamAssetFailure::Http {
+                    status,
+                    body: chunk,
+                });
+            }
+
+            let Some((start, actual_end, total)) = headers
+                .get("content-range")
+                .and_then(|v| parse_http_content_range(v))
+            else {
+                return Err(StreamAssetFailure::Hub(HubError::Agent(
+                    AgentError::Protocol("missing or invalid Content-Range header".into()),
+                )));
+            };
+            if total > MAX_STREAMED_BYTES {
+                return Err(StreamAssetFailure::Hub(too_large()));
+            }
+            if start != offset
+                || actual_end < start
+                || (actual_end - start + 1) != chunk.len() as u64
+                || chunk.is_empty()
+            {
+                return Err(StreamAssetFailure::Hub(HubError::Agent(
+                    AgentError::Protocol("Content-Range mismatch on streamed chunk".into()),
+                )));
+            }
+            if let Some(prev_total) = expected_total {
+                if prev_total != total {
+                    return Err(StreamAssetFailure::Hub(HubError::Agent(
+                        AgentError::Protocol("remote file size changed during download".into()),
+                    )));
+                }
+            } else {
+                expected_total = Some(total);
+                file_version = headers
+                    .get("x-muqun-file-version")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                strong_etag = headers
+                    .get("etag")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty() && !s.starts_with("W/"));
+            }
+
+            temp.writer.write_all(&chunk).map_err(|e| {
+                StreamAssetFailure::Hub(HubError::Agent(AgentError::Network(format!(
+                    "failed writing local cache file: {e}"
+                ))))
+            })?;
+            if total <= INLINE_MEMORY_LIMIT {
+                inline_bytes.extend_from_slice(&chunk);
+            }
+            offset += chunk.len() as u64;
+            if offset >= total {
+                let path = temp.commit().map_err(|e| {
+                    StreamAssetFailure::Hub(HubError::Agent(AgentError::Network(format!(
+                        "failed flushing local cache file: {e}"
+                    ))))
+                })?;
+                return Ok(super::RemoteFile {
+                    name,
+                    mime: resolved_mime,
+                    size: Some(total),
+                    bytes: inline_bytes,
+                    cached_path: Some(path),
+                });
+            }
+        }
+    }
+}
+
+enum StreamAssetFailure {
+    Http { status: u16, body: Vec<u8> },
+    Hub(HubError),
+}
+
+fn stream_failure_to_probe(err: StreamAssetFailure) -> super::FileProbe {
+    match err {
+        StreamAssetFailure::Http { status, .. } => probe_of_status(status),
+        StreamAssetFailure::Hub(HubError::Agent(AgentError::Network(m))) if m == TOO_LARGE => {
+            super::FileProbe::TooLarge
+        }
+        StreamAssetFailure::Hub(_) => super::FileProbe::Unreachable,
+    }
+}
+
+fn parse_http_content_range(raw: &str) -> Option<(u64, u64, u64)> {
+    let rest = raw.trim().strip_prefix("bytes ")?;
+    let (span, total_str) = rest.split_once('/')?;
+    let (start_str, end_str) = span.split_once('-')?;
+    let start = start_str.parse::<u64>().ok()?;
+    let end = end_str.parse::<u64>().ok()?;
+    let total = total_str.parse::<u64>().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
+}
+
+struct TempStreamFile {
+    path: std::path::PathBuf,
+    writer: std::io::BufWriter<std::fs::File>,
+    committed: bool,
+}
+
+impl TempStreamFile {
+    fn create(name: &str) -> std::io::Result<Self> {
+        let dir = crate::ui::viewer::remote_cache_dir()?;
+        let safe_name: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let uniq = uuid::Uuid::new_v4().simple();
+        let path = dir.join(format!("{stamp}-{uniq}-{safe_name}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
+        Ok(Self {
+            path,
+            writer: std::io::BufWriter::new(file),
+            committed: false,
         })
+    }
+
+    fn commit(mut self) -> std::io::Result<std::path::PathBuf> {
+        use std::io::Write as _;
+        self.writer.flush()?;
+        self.committed = true;
+        Ok(self.path.clone())
+    }
+}
+
+impl Drop for TempStreamFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -7078,6 +7543,208 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(legacy.earlier_exhausted, Some(true));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_presented_file_streams_large_pdf_and_binary_zip_in_ranges_to_disk() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let pdf_total: usize = 10 * 1024 * 1024 + 321;
+        let mut pdf_data = vec![b'A'; pdf_total];
+        pdf_data[..9].copy_from_slice(b"%PDF-1.7\n");
+        pdf_data[pdf_total - 7..].copy_from_slice(b"\n%%EOF\n");
+        let pdf_data = Arc::new(pdf_data);
+        let zip_data = Arc::new(b"PK\x03\x04\x14\x00\x00\x00\x08\x00zip-content-check".to_vec());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_pdf = pdf_data.clone();
+        let server_zip = zip_data.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let pdf_data = server_pdf.clone();
+                let zip_data = server_zip.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    if stream.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    let mut content_len: usize = 0;
+                    let mut range_header: Option<String> = None;
+                    loop {
+                        let mut line = String::new();
+                        if stream.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case("range") {
+                                range_header = Some(v.trim().to_owned());
+                            }
+                        }
+                    }
+                    let mut req_body = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = stream.read_exact(&mut req_body).await;
+                    }
+
+                    let (status, extra_headers, resp_bytes): (u16, String, Vec<u8>) = match (
+                        method.as_str(),
+                        path.as_str(),
+                    ) {
+                        ("GET", "/api/meta") => (
+                            200,
+                            "Content-Type: application/json\r\n".into(),
+                            json!({
+                                "serverId": "srv-range",
+                                "capabilities": [
+                                    "mcp_file_present_v1",
+                                    "peer_file_preview_v1",
+                                    "peer_file_range_v1"
+                                ]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        ("POST", "/api/mcp/files/present") => {
+                            let req: Value =
+                                serde_json::from_slice(&req_body).unwrap_or(Value::Null);
+                            let p = req["path"].as_str().unwrap_or_default();
+                            let body = if p.ends_with(".pdf") {
+                                json!({
+                                    "state": "done",
+                                    "server_id": "srv-range",
+                                    "files": [{
+                                        "id": "as_pdf",
+                                        "path": p,
+                                        "name": "manual.pdf",
+                                        "mime": "application/pdf",
+                                        "size": pdf_data.len() as u64
+                                    }]
+                                })
+                            } else {
+                                json!({
+                                    "state": "done",
+                                    "server_id": "srv-range",
+                                    "files": [{
+                                        "id": "as_zip",
+                                        "path": p,
+                                        "name": "archive.zip",
+                                        "mime": "application/zip",
+                                        "size": zip_data.len() as u64
+                                    }]
+                                })
+                            };
+                            (
+                                200,
+                                "Content-Type: application/json\r\n".into(),
+                                body.to_string().into_bytes(),
+                            )
+                        }
+                        ("GET", "/api/assets/as_zip/content") => (
+                            415,
+                            "Content-Type: application/json\r\n".into(),
+                            br#"{"error":{"code":"asset_not_previewable"}}"#.to_vec(),
+                        ),
+                        (
+                            "GET",
+                            "/api/assets/as_pdf/content"
+                            | "/api/assets/as_pdf/download"
+                            | "/api/assets/as_zip/download",
+                        ) => {
+                            let data = if path.contains("as_pdf") {
+                                &pdf_data
+                            } else {
+                                &zip_data
+                            };
+                            let mime = if path.contains("as_pdf") {
+                                "application/pdf"
+                            } else {
+                                "application/zip"
+                            };
+                            if let Some(range) = range_header {
+                                let (s_str, e_str) = range
+                                    .strip_prefix("bytes=")
+                                    .unwrap()
+                                    .split_once('-')
+                                    .unwrap();
+                                let start: usize = s_str.parse().unwrap();
+                                let end: usize =
+                                    e_str.parse::<usize>().unwrap().min(data.len() - 1);
+                                let slice = data[start..=end].to_vec();
+                                let hdrs = format!(
+                                        "Content-Type: {mime}\r\nContent-Range: bytes {start}-{end}/{}\r\nx-muqun-file-version: v-fixed-1\r\n",
+                                        data.len()
+                                    );
+                                (206, hdrs, slice)
+                            } else {
+                                (
+                                    413,
+                                    "Content-Type: application/json\r\n".into(),
+                                    br#"{"error":{"code":"asset_too_large"}}"#.to_vec(),
+                                )
+                            }
+                        }
+                        _ => (
+                            404,
+                            "Content-Type: application/json\r\n".into(),
+                            b"{}".to_vec(),
+                        ),
+                    };
+
+                    let head = format!(
+                        "HTTP/1.1 {status} OK\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_bytes.len()
+                    );
+                    let raw = stream.get_mut();
+                    let _ = raw.write_all(head.as_bytes()).await;
+                    let _ = raw.write_all(&resp_bytes).await;
+                });
+            }
+        });
+
+        let hub = RemoteHub::for_gateway(LocalGateway {
+            url: format!("http://{addr}"),
+            token: "tok".into(),
+            device_id: None,
+            transport_key: None,
+        })
+        .unwrap();
+
+        let rf_pdf = hub
+            .read_presented_file("srv-range", "/Users/mini/manual.pdf")
+            .await
+            .unwrap();
+        assert_eq!(rf_pdf.size, Some(pdf_total as u64));
+        assert!(
+            rf_pdf.bytes.is_empty(),
+            "files > 8 MiB must stream to disk without retaining an in-memory buffer"
+        );
+        let cached_pdf = rf_pdf.cached_path.expect("streamed PDF cached_path");
+        let on_disk_pdf = std::fs::read(&cached_pdf).unwrap();
+        assert_eq!(on_disk_pdf.len(), pdf_total);
+        assert_eq!(on_disk_pdf, *pdf_data);
+        let _ = std::fs::remove_file(cached_pdf);
+
+        let rf_zip = hub
+            .read_presented_file("srv-range", "/Users/mini/archive.zip")
+            .await
+            .unwrap();
+        assert_eq!(rf_zip.mime.as_deref(), Some("application/zip"));
+        let cached_zip = rf_zip.cached_path.expect("streamed ZIP cached_path");
+        assert_eq!(std::fs::read(&cached_zip).unwrap(), *zip_data);
+        let _ = std::fs::remove_file(cached_zip);
 
         server.abort();
     }

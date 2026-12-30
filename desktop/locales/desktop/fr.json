@@ -1460,7 +1460,7 @@
   "This file is on more than one computer.": "Ce fichier se trouve sur plusieurs ordinateurs.",
   "Found on {computers}.": "Trouvé sur {computers}.",
   "Not found on {computers}.": "Introuvable sur {computers}.",
-  "On {computers}, but too large to open (over 25 MB).": "Sur {computers}, mais trop volumineux pour être ouvert (plus de 25 Mo).",
+  "On {computers}, but too large to open.": "Sur {computers}, mais trop volumineux pour être ouvert.",
   "{computers} was busy. Try again.": "{computers} était occupé. Réessayez.",
   "{computers} could not be reached.": "Impossible de joindre {computers}.",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} ne peut pas encore ouvrir de fichiers pour d’autres ordinateurs. Mettez à jour son Muqun Gateway.",

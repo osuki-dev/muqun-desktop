@@ -65,6 +65,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_session_draft_attachments_v1",
     SESSION_MOVE_CAPABILITY,
     crate::mcp::files::PEER_PREVIEW_CAPABILITY,
+    crate::mcp::files::PEER_RANGE_CAPABILITY,
     "task_send_v1",
     "task_timeline_v1",
     "agent_catalog",
@@ -430,6 +431,14 @@ pub(crate) async fn gateway_metadata(
             herdr_core_ready(&state.config),
         ),
         "planes": planes,
+        "fileRanges": {
+            "maxBytes": crate::platform::file_ranges::MAX_FILE_RANGE_BYTES,
+            "validator": "x-muqun-file-version",
+        },
+        "filePresent": {
+            "maxBytes": state.max_present_file_bytes(),
+            "maxMb": state.max_present_file_mb(),
+        },
         "kept_terminals": kept_terminals(&state.config),
         "serverId": state.config.server_id,
         "label": state.current_label(),

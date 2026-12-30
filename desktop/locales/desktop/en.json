@@ -1472,7 +1472,7 @@
   "This file is on more than one computer.": "This file is on more than one computer.",
   "Found on {computers}.": "Found on {computers}.",
   "Not found on {computers}.": "Not found on {computers}.",
-  "On {computers}, but too large to open (over 25 MB).": "On {computers}, but too large to open (over 25 MB).",
+  "On {computers}, but too large to open.": "On {computers}, but too large to open.",
   "{computers} was busy. Try again.": "{computers} was busy. Try again.",
   "{computers} could not be reached.": "{computers} could not be reached.",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} cannot open files for other computers. Update its Muqun Gateway.",
