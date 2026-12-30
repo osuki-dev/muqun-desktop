@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 use super::write::write_run;
 use super::{agent_asid, internal, repeated, view};
 use crate::orchestration::candidates::{
-    check_candidate_quota, dispatch_cwd_for_machine, is_self_machine, mark_candidate_exhausted,
-    select_fallback_candidate,
+    check_candidate_quota, check_existing_session_lead_ready, dispatch_cwd_for_machine,
+    is_self_machine, mark_candidate_exhausted, select_fallback_candidate,
 };
 use crate::orchestration::intake::{self, Routed};
 use crate::orchestration::kernel::types::FailedAgent;
@@ -105,7 +105,16 @@ pub(crate) async fn start_value(
     let rounds_valid = request
         .max_review_rounds
         .is_none_or(|rounds| (1..=5).contains(&rounds));
-    if !valid_goal(&request.goal)
+    const MAX_ORCHESTRATION_ATTACHMENTS: usize = 16;
+    let attachments_valid = request.attachments.len() <= MAX_ORCHESTRATION_ATTACHMENTS
+        && request
+            .attachments
+            .iter()
+            .all(|a| !a.trim().is_empty() && a.len() <= 4096);
+    let goal_valid = valid_goal(&request.goal)
+        || (request.goal.trim().is_empty() && !request.attachments.is_empty());
+    if !goal_valid
+        || !attachments_valid
         || request.goal.len() > 24 * 1024
         || !valid_name(&request.client_ref)
         || crate::orchestration::kernel::store::is_reserved_ref(&request.client_ref)
@@ -1139,6 +1148,16 @@ fn lead_unavailable() -> (StatusCode, Json<Value>) {
     )
 }
 
+fn lead_unavailable_because(reason: &str) -> (StatusCode, Json<Value>) {
+    let trimmed = reason.trim();
+    let msg = if trimmed.is_empty() {
+        "This session's agent cannot lead an orchestration now".to_owned()
+    } else {
+        format!("This session's agent cannot lead an orchestration now ({trimmed})")
+    };
+    api_error(StatusCode::CONFLICT, "lead_unavailable", &msg)
+}
+
 /// How the gateway takes a message: ordinary queue/steer chat while an
 /// existing Lead session already has an unfinished run or active turn,
 /// otherwise a Lead run (with zero hardcoded prompt/question heuristics —
@@ -1197,20 +1216,40 @@ async fn pick_lead(state: &AppState, request: &Start) -> ApiResult<(ReviewerSpec
                 Ok(Ok(info)) => info.model,
                 _ => None,
             };
+            let session_model_id = model.as_ref().map(|model| {
+                if model.provider_id.is_empty() {
+                    model.model_id.clone()
+                } else {
+                    format!("{}/{}", model.provider_id, model.model_id)
+                }
+            });
+            let session_variant = model.and_then(|model| model.variant);
+            let req_model = request
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            let req_variant = request
+                .variant
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            let effective_model = req_model.clone().or(session_model_id);
+            let effective_variant = if req_model.is_some() {
+                req_variant
+            } else {
+                req_variant.or(session_variant)
+            };
             let lead = ReviewerSpec {
                 agent: manager.agent().kind().to_string(),
-                model: model.as_ref().map(|model| {
-                    if model.provider_id.is_empty() {
-                        model.model_id.clone()
-                    } else {
-                        format!("{}/{}", model.provider_id, model.model_id)
-                    }
-                }),
-                variant: model.and_then(|model| model.variant),
+                model: effective_model,
+                variant: effective_variant,
                 machine: None,
             };
-            if check_candidate_quota(state, &lead, true).await.is_err() {
-                return Err(lead_unavailable());
+            if let Err((reason, _)) = check_existing_session_lead_ready(state, &lead, true).await {
+                return Err(lead_unavailable_because(&reason));
             }
             return Ok((lead, true));
         }

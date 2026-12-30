@@ -270,6 +270,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // streamed via `agent.session.updated` and cleared on submission.
     "agent_prompt_suggestions_v1",
     "agent_task_notice_source_v1",
+    "task_source_session_v1",
 ];
 
 /// `/mcp` on this listener: the gateway as an MCP server for agents on this

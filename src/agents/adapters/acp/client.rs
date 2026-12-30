@@ -343,9 +343,35 @@ impl AcpClient {
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = command
-            .spawn()
-            .map_err(|err| format!("Could not start {provider} ACP: {err}"))?;
+        let mut child = {
+            let mut last_err = None;
+            let mut spawned = None;
+            for attempt in 0..5 {
+                match command.spawn() {
+                    Ok(c) => {
+                        spawned = Some(c);
+                        break;
+                    }
+                    // Multi-threaded test binaries on Linux can briefly race
+                    // `fork()` against closing a freshly written script fd (`ETXTBSY = 26`).
+                    Err(err) if err.raw_os_error() == Some(26) && attempt < 4 => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        last_err = Some(err);
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            match spawned {
+                Some(c) => c,
+                None => {
+                    let err = last_err.expect("spawn error");
+                    return Err(format!("Could not start {provider} ACP: {err}"));
+                }
+            }
+        };
         #[cfg(unix)]
         let process_group = child.id().and_then(|pid| i32::try_from(pid).ok());
         let recorded = crate::platform::helpers::Recorded::new(child.id());

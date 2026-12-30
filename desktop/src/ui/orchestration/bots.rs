@@ -2003,7 +2003,9 @@ pub(crate) fn start_solo_project_bot_session(
     computer_ids: &[String],
 ) -> bool {
     let key = crate::config::normalize_active_computer(computer);
-    if !super::gateway::gateway_has_bot_modes(s, &key) || goal.trim().is_empty() {
+    if !super::gateway::gateway_has_bot_modes(s, &key)
+        || (goal.trim().is_empty() && attachments.is_empty())
+    {
         return false;
     }
     let mut body = serde_json::json!({

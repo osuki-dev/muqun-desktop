@@ -728,6 +728,21 @@ pub trait AgentPort: Send + Sync {
         })
     }
 
+    /// Create an ordinary non-isolated delegated session with its own
+    /// per-session `TokenBinding::Runtime` `mcp_servers` entry so concurrent
+    /// delegated sessions resolve their own task identity without marking the
+    /// session peer-isolated.
+    fn create_delegated_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a ModelRef>,
+        mode: Option<&'a str>,
+        auto_approve: bool,
+        _mcp_servers: &'a serde_json::Value,
+    ) -> AgentFuture<'a, AgentSessionInfo> {
+        self.create_session_with_auto_approve(directory, model, mode, auto_approve)
+    }
+
     /// Check the selected thread's catalog, not only the provider's global catalog.
     fn session_mcp_connected<'a>(
         &'a self,
@@ -821,6 +836,13 @@ pub trait AgentPort: Send + Sync {
 
     /// Interrupt current session execution
     fn interrupt<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, ()>;
+
+    /// Whether `session_id` currently holds a live per-session runtime process
+    /// or active execution handle that [`Self::release_session_runtime`] can
+    /// terminate.
+    fn has_live_session_runtime<'a>(&'a self, _session_id: &'a str) -> AgentFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
 
     /// Abort any in-flight tool execution and release any per-session child
     /// process group held for a completed disposable delegated sub-task

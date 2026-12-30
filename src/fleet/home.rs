@@ -67,6 +67,8 @@ pub(crate) struct Summary {
     pub binding: Value,
     pub updated_ms: u64,
     pub parent_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_asid: Option<String>,
     pub reopen_count: u64,
     pub children: Value,
     pub origin: crate::tasks::domain::TaskOrigin,
@@ -102,6 +104,7 @@ impl From<TaskView> for Summary {
             binding: serde_json::to_value(task.binding).unwrap_or(Value::Null),
             updated_ms: task.updated_ms,
             parent_task_id: task.parent_task_id,
+            source_asid: task.source_asid,
             reopen_count: task.reopen_count,
             children: serde_json::to_value(task.children).unwrap_or(Value::Null),
         }

@@ -1345,6 +1345,10 @@ pub(crate) struct FakeAgent {
     pub supports_live_steering: bool,
     /// Per-session queued prompts returned by `get_inbox`.
     pub inboxes: Arc<Mutex<HashMap<String, Vec<serde_json::Value>>>>,
+    /// Per-session runtime MCP server configs passed to `create_delegated_session`.
+    pub delegated_mcp: Arc<Mutex<Vec<serde_json::Value>>>,
+    /// Sessions currently holding a live per-session runtime process (`has_live_session_runtime`).
+    pub live_runtimes: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Sessions whose next `send_prompt` returns `AgentError::OpenRequired`
     /// until `prepare_selected_session` clears them.
     pub open_required_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -1478,6 +1482,8 @@ impl FakeAgent {
             session_mcp_asids: Vec::new(),
             supports_live_steering: false,
             inboxes: Arc::default(),
+            delegated_mcp: Arc::default(),
+            live_runtimes: Arc::default(),
             open_required_sessions: Arc::default(),
         }
     }
@@ -1641,6 +1647,20 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         })
     }
 
+    fn create_delegated_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a agents::domain::ModelRef>,
+        mode: Option<&'a str>,
+        _auto_approve: bool,
+        mcp_servers: &'a serde_json::Value,
+    ) -> agents::ports::agent::AgentFuture<'a, agents::domain::AgentSessionInfo> {
+        Box::pin(async move {
+            self.delegated_mcp.lock().unwrap().push(mcp_servers.clone());
+            self.create_session(directory, model, mode).await
+        })
+    }
+
     fn session_mcp_connected<'a>(
         &'a self,
         asid: &'a str,
@@ -1673,10 +1693,19 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         Box::pin(async { Ok(()) })
     }
 
+    fn has_live_session_runtime<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, bool> {
+        let alive = self.live_runtimes.lock().unwrap().contains(session_id);
+        Box::pin(async move { Ok(alive) })
+    }
+
     fn release_session_runtime<'a>(
         &'a self,
         session_id: &'a str,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
+        self.live_runtimes.lock().unwrap().remove(session_id);
         self.record(&format!("release_session_runtime {session_id}"));
         Box::pin(async { Ok(()) })
     }
@@ -2089,6 +2118,17 @@ impl agents::ports::agent::AgentPort for FakeAgent {
                 )),
             }
         })
+    }
+    fn cancel_inbox_item<'a>(
+        &'a self,
+        session_id: &'a str,
+        inbox_id: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, ()> {
+        self.record(&format!("cancel_inbox_item {session_id} {inbox_id}"));
+        if let Some(items) = self.inboxes.lock().unwrap().get_mut(session_id) {
+            items.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(inbox_id));
+        }
+        Box::pin(async { Ok(()) })
     }
     fn get_timeline<'a>(
         &'a self,

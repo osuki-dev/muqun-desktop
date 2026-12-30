@@ -1014,6 +1014,10 @@ pub struct AcpDriver<P: AcpProvider> {
     /// this process. After a restart the store says such a session is
     /// isolated and it gets none ([`AcpDriver::start_servers`]).
     scoped_servers: StdMutex<HashMap<String, Value>>,
+    /// Non-isolated local delegated sessions given their own per-session
+    /// `TokenBinding::Runtime` `mcpServers` (`create_delegated_session`) so
+    /// concurrent sibling sessions attribute tool calls deterministically.
+    delegated_servers: StdMutex<HashMap<String, Value>>,
     terminal: StdMutex<Option<Arc<dyn TerminalBridge>>>,
     /// Terminal-held history read by `loaded_timeline`, with the store
     /// modification it was read at.
@@ -1205,6 +1209,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             native_ids: StdMutex::new(HashMap::new()),
             mcp_servers: StdMutex::new(json!([])),
             scoped_servers: StdMutex::new(HashMap::new()),
+            delegated_servers: StdMutex::new(HashMap::new()),
             terminal: StdMutex::new(None),
             terminal_history: StdMutex::new(HashMap::new()),
             followers: StdMutex::new(HashMap::new()),
@@ -1702,10 +1707,12 @@ impl<P: AcpProvider> AcpDriver<P> {
                 }
                 RunSession::NoTools => {
                     self.scoped_servers.lock().unwrap().remove(id);
+                    self.delegated_servers.lock().unwrap().remove(id);
                     return json!([]);
                 }
                 RunSession::Fresh(servers) => {
                     self.scoped_servers.lock().unwrap().remove(id);
+                    self.delegated_servers.lock().unwrap().remove(id);
                     return servers;
                 }
             }
@@ -1715,6 +1722,20 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         if self.isolated(id).await {
             return json!([]);
+        }
+        if let Some(servers) = self.delegated_servers.lock().unwrap().get(id).cloned() {
+            return servers;
+        }
+        if let Some(db) = self.store.get() {
+            if let Some(servers) =
+                crate::mcp::run_tokens::delegated_runtime_servers(db, P::KIND, id).await
+            {
+                self.delegated_servers
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned(), servers.clone());
+                return servers;
+            }
         }
         self.mcp_servers.lock().unwrap().clone()
     }
@@ -3651,7 +3672,8 @@ impl<P: AcpProvider> AcpDriver<P> {
     }
 
     /// A new session; `scoped`: its own `mcpServers`, kept for its later
-    /// starts in this process (`create_scoped_session`).
+    /// starts in this process (`create_scoped_session` when `is_scoped` is
+    /// true, or `create_delegated_session` when `is_scoped` is false).
     async fn create_with(
         &self,
         directory: Option<&str>,
@@ -3659,6 +3681,19 @@ impl<P: AcpProvider> AcpDriver<P> {
         mode: Option<&str>,
         auto_approve: bool,
         scoped: Option<Value>,
+    ) -> Result<AgentSessionInfo, AgentError> {
+        self.create_with_servers(directory, model, mode, auto_approve, scoped, true)
+            .await
+    }
+
+    async fn create_with_servers(
+        &self,
+        directory: Option<&str>,
+        model: Option<&ModelRef>,
+        mode: Option<&str>,
+        auto_approve: bool,
+        custom_servers: Option<Value>,
+        is_scoped: bool,
     ) -> Result<AgentSessionInfo, AgentError> {
         if model.is_some() && !P::MODEL_SELECTION {
             return Err(AgentError::Unsupported("ACP model selection".into()));
@@ -3676,13 +3711,17 @@ impl<P: AcpProvider> AcpDriver<P> {
             && (auto_approve
                 || mode.is_some_and(|m| crate::agents::auto_approve::is_elevating(P::KIND, m)));
         let opened = self
-            .open_launch(directory, None, launch_bypass, scoped.clone())
+            .open_launch(directory, None, launch_bypass, custom_servers.clone())
             .await;
         self.invalidate_session_lists().await;
         let session = opened?;
-        if let Some(servers) = scoped {
+        if let Some(servers) = custom_servers {
             let id = session.state.lock().await.info.asid.0.clone();
-            self.scoped_servers.lock().unwrap().insert(id, servers);
+            if is_scoped {
+                self.scoped_servers.lock().unwrap().insert(id, servers);
+            } else {
+                self.delegated_servers.lock().unwrap().insert(id, servers);
+            }
         }
         if launch_bypass {
             let id = session.state.lock().await.info.asid.0.clone();
@@ -6849,6 +6888,31 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             .await
         })
     }
+    fn create_delegated_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a ModelRef>,
+        mode: Option<&'a str>,
+        auto_approve: bool,
+        mcp_servers: &'a Value,
+    ) -> AgentFuture<'a, AgentSessionInfo> {
+        Box::pin(async move {
+            if !mcp_servers.is_array() {
+                return Err(AgentError::InvalidRequest(
+                    "mcpServers must be a list".into(),
+                ));
+            }
+            self.create_with_servers(
+                directory,
+                model,
+                mode,
+                auto_approve,
+                Some(mcp_servers.clone()),
+                false,
+            )
+            .await
+        })
+    }
     fn get_session<'a>(&'a self, id: &'a str) -> AgentFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
             if let Some(session) = self.retained(id) {
@@ -6951,6 +7015,16 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .notify("session/cancel", json!({"sessionId": acp_id}))
                 .await
                 .map_err(AgentError::Network)
+        })
+    }
+    fn has_live_session_runtime<'a>(&'a self, id: &'a str) -> AgentFuture<'a, bool> {
+        Box::pin(async move {
+            if self.terminal_live(id).await.is_some() {
+                return Ok(false);
+            }
+            Ok(self.retained(id).is_some_and(|session| {
+                session.connected.load(Ordering::Acquire) || session.busy.load(Ordering::Acquire)
+            }))
         })
     }
     fn release_session_runtime<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {

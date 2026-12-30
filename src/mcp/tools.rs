@@ -5222,16 +5222,57 @@ impl MuqunMcp {
                 let res = self
                     .state
                     .tasks
-                    .cancel_authorized_with_caller(&self.state, &self.by(), task, caller.as_ref())
+                    .cancel_authorized_detailed(&self.state, &self.by(), task, caller.as_ref())
                     .await;
                 match res {
-                    Ok(view) => {
+                    Ok(outcome) => {
+                        use crate::tasks::service::CancelStopKind;
+                        let view = outcome.view;
                         if let Some(ref c) = caller {
                             if self.state.tasks.notice_of(&id).await.as_ref() == Some(c) {
                                 self.state.tasks.told_view(&view).await;
                             }
                         }
                         let mut payload = json!(view);
+                        payload["was_already_terminal"] = json!(outcome.was_already_terminal);
+                        payload["previous_state"] = json!(outcome.previous_state);
+                        payload["session_released"] = json!(outcome.session_released);
+                        if outcome.cleared_inbox_items > 0 {
+                            payload["cleared_queued_messages"] = json!(outcome.cleared_inbox_items);
+                        }
+                        match &outcome.stop {
+                            Ok(CancelStopKind::Stopped) => {
+                                payload["stopped_running_work"] = json!(true);
+                                payload["stop_status"] = json!("stopped");
+                                if outcome.was_already_terminal {
+                                    payload["stop_note"] = json!(format!(
+                                        "Task was already {:?}, and its still-running session/runtime was stopped.",
+                                        outcome.previous_state
+                                    ));
+                                }
+                            }
+                            Ok(CancelStopKind::NothingRunning) => {
+                                payload["stopped_running_work"] = json!(false);
+                                payload["stop_status"] = json!("nothing_running");
+                                payload["stop_note"] = json!(if outcome.was_already_terminal {
+                                    format!(
+                                        "Task was already in terminal state {:?}; no active turn, live session runtime, or queued message was running to stop.",
+                                        outcome.previous_state
+                                    )
+                                } else {
+                                    "Task marked cancelled; no active turn or live session runtime was running when cancelled.".into()
+                                });
+                            }
+                            Ok(CancelStopKind::StoppingAsync) => {
+                                payload["stopped_running_work"] = json!(true);
+                                payload["stop_status"] = json!("stopping_async");
+                            }
+                            Err(err) => {
+                                payload["stopped_running_work"] = json!(false);
+                                payload["stop_status"] = json!("stop_failed");
+                                payload["stop_error"] = json!(err);
+                            }
+                        }
                         if let Ok(Some(fresh)) = self.state.tasks.task(&id).await {
                             if let Some((source, reason)) =
                                 self.state.tasks.cancellation_provenance(&fresh).await
@@ -11719,6 +11760,311 @@ for line in sys.stdin:
         assert_eq!(
             state.tasks.get_for_test(&task_id).await.state,
             TaskState::Working
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_grok_delegated_sessions_resolve_tasks_complete_with_digested_args() {
+        use crate::mcp::tokens::Resolved;
+        use crate::tasks::domain::TaskState;
+        use std::sync::Arc;
+
+        let mut state = test_state("admin", Vec::new());
+        state.config.mcp.enabled = true;
+        state.config.mcp.inject_into_agents = true;
+        state.config.listen = "127.0.0.1:8787".into();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let mut grok = FakeAgent::new("grok");
+        grok.scoped = Some(Arc::default());
+        grok.mcp = Some(Arc::new(std::sync::Mutex::new(
+            crate::test_support::FakeMcp {
+                connected: true,
+                ..Default::default()
+            },
+        )));
+        grok.next_asids
+            .lock()
+            .unwrap()
+            .extend(["grok_sub_1".to_owned(), "grok_sub_2".to_owned()]);
+        let delegated_mcp = grok.delegated_mcp.clone();
+
+        // Both concurrent Grok sub-task sessions have `muqun__tasks.complete`
+        // running at the same moment with empty `rawInput: {}` (`x.ai/argsDigest` only).
+        let make_digested = |digest: &str| {
+            let mut item = serde_json::from_value::<crate::agents::domain::ToolCall>(json!({
+                "id": format!("call-{digest}"),
+                "name": "other",
+                "title": "muqun__tasks.complete",
+                "input": {},
+                "metadata": { "x.ai/argsDigest": digest },
+                "state": "running",
+                "status": "running"
+            }))
+            .unwrap();
+            item.title = Some("muqun__tasks.complete".into());
+            vec![crate::agents::domain::TimelineItem {
+                id: format!("p-{digest}"),
+                message_id: format!("m-{digest}"),
+                role: crate::agents::domain::TimelineRole::Assistant,
+                part: crate::agents::domain::AgentPart::Tool(item),
+                seq: 1,
+                updated_ms: 100,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }]
+        };
+        for (asid, digest) in [("grok_sub_1", "sha256:aaa"), ("grok_sub_2", "sha256:bbb")] {
+            let mut info = crate::test_support::fake_session(asid, 1);
+            info.status = crate::agents::domain::AgentSessionStatus::Busy;
+            grok.sessions.push(info);
+            grok.session_timelines
+                .insert(asid.into(), make_digested(digest));
+        }
+        state.agent_runtime.attach_for_test(grok.manager()).await;
+
+        let lead_mcp = MuqunMcp::new(
+            state.clone(),
+            AssistantSession {
+                token_id: "tok-claude-lead".into(),
+                binding: TokenBinding::Runtime {
+                    agent_id: "claude".into(),
+                },
+                label: "claude".into(),
+                expires_ms: None,
+            },
+        );
+        let (err1, _, d1) = answer(
+            lead_mcp
+                .tasks_delegate(Parameters(DelegateArgs {
+                    agent_id: Some("grok".into()),
+                    goal: "Audit merchant modal confirm buttons".into(),
+                    cwd: Some(cwd.clone()),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(!err1, "{d1}");
+        let t1 = TaskId(d1["task_id"].as_str().unwrap().to_owned());
+
+        let (err2, _, d2) = answer(
+            lead_mcp
+                .tasks_delegate(Parameters(DelegateArgs {
+                    agent_id: Some("grok".into()),
+                    goal: "Audit admin export filter labels".into(),
+                    cwd: Some(cwd),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(!err2, "{d2}");
+        let t2 = TaskId(d2["task_id"].as_str().unwrap().to_owned());
+
+        let minted_servers = delegated_mcp.lock().unwrap().clone();
+        assert_eq!(minted_servers.len(), 2, "expected 2 per-session tokens");
+        let extract_bearer = |val: &Value| -> String {
+            val[0]["headers"][0]["value"]
+                .as_str()
+                .and_then(|h| h.strip_prefix("Bearer "))
+                .expect("Bearer token header")
+                .to_owned()
+        };
+        let tok1 = extract_bearer(&minted_servers[0]);
+        let tok2 = extract_bearer(&minted_servers[1]);
+        assert_ne!(tok1, tok2);
+
+        // Neither session is marked peer-isolated in SQLite.
+        let any_isolated = state
+            .db
+            .call(|c| {
+                Ok(
+                    crate::mcp::session_tokens::session_isolated(c, "grok", "grok_sub_1")?
+                        || crate::mcp::session_tokens::session_isolated(c, "grok", "grok_sub_2")?,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            !any_isolated,
+            "local delegated sessions must not be peer-isolated"
+        );
+
+        let Resolved::Live(ses1) = state.mcp_tokens.resolve(&tok1).await.unwrap() else {
+            panic!("tok1 should resolve live");
+        };
+        let Resolved::Live(ses2) = state.mcp_tokens.resolve(&tok2).await.unwrap() else {
+            panic!("tok2 should resolve live");
+        };
+
+        // Calling `tasks.complete` WITHOUT `task_id` on session 2 completes `t2`
+        // even while session 1 is also running `tasks.complete` with digested args!
+        let mcp2 = MuqunMcp::new(state.clone(), ses2);
+        let (c2_err, _, c2_body) = answer(
+            mcp2.tasks_complete(Parameters(CompleteArgs {
+                summary: "Large 8KB report from Grok session 2".into(),
+                outcome: Outcome::Done,
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!c2_err, "{c2_body}");
+        assert_eq!(c2_body["task_id"], t2.0);
+        assert_eq!(state.tasks.get_for_test(&t2).await.state, TaskState::Done);
+        assert_eq!(
+            state.tasks.get_for_test(&t1).await.state,
+            TaskState::Working
+        );
+
+        // Session 1 completes `t1` cleanly too, even after simulated restart rotation!
+        let rotated_servers =
+            crate::mcp::run_tokens::delegated_runtime_servers(&state.db, "grok", "grok_sub_1")
+                .await
+                .expect("delegated runtime token rotates on reload");
+        let rotated_tok1 = extract_bearer(&rotated_servers);
+        assert_ne!(rotated_tok1, tok1);
+        let Resolved::Live(ses1_reloaded) = state.mcp_tokens.resolve(&rotated_tok1).await.unwrap()
+        else {
+            panic!("rotated tok1 should resolve live");
+        };
+        assert_eq!(ses1.binding, ses1_reloaded.binding);
+
+        let mcp1 = MuqunMcp::new(state.clone(), ses1_reloaded);
+        let (c1_err, _, c1_body) = answer(
+            mcp1.tasks_complete(Parameters(CompleteArgs {
+                summary: "Large 8KB report from Grok session 1".into(),
+                outcome: Outcome::Done,
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!c1_err, "{c1_body}");
+        assert_eq!(c1_body["task_id"], t1.0);
+        assert_eq!(state.tasks.get_for_test(&t1).await.state, TaskState::Done);
+    }
+
+    #[tokio::test]
+    async fn tasks_cancel_stops_runaway_failed_session_runtime_and_reports_when_nothing_running() {
+        use crate::tasks::domain::{Task, TaskKind, TaskOrigin, TaskState};
+        let state = test_state("admin", Vec::new());
+        let mut grok = FakeAgent::new("grok");
+        let mut info = crate::test_support::fake_session("ses_grok_runaway", 1);
+        info.status = crate::agents::domain::AgentSessionStatus::Busy;
+        grok.sessions.push(info);
+        grok.live_runtimes
+            .lock()
+            .unwrap()
+            .insert("ses_grok_runaway".into());
+        grok.inboxes.lock().unwrap().insert(
+            "ses_grok_runaway".into(),
+            vec![json!({"id": "queued-stop-1", "text": "stop emulator restart"})],
+        );
+        let live_runtimes = grok.live_runtimes.clone();
+        let calls = grok.calls.clone();
+        state.agent_runtime.attach_for_test(grok.manager()).await;
+
+        let mcp = MuqunMcp::new(state.clone(), session("%11"));
+        let failed_task = Task {
+            id: TaskId("t_grok_failed_runaway".into()),
+            kind: TaskKind::Delegation,
+            goal: "verify Android emulator flow".into(),
+            cwd: Some("/work".into()),
+            binding: TaskBinding::AgentSession {
+                agent_id: "grok".into(),
+                asid: "ses_grok_runaway".into(),
+            },
+            state: TaskState::Failed,
+            summary: Some("AcpUnexpectedCancel".into()),
+            exit_code: None,
+            created_by: mcp.session.principal(),
+            created_ms: 1_000,
+            updated_ms: 2_000,
+            seq: 2,
+            parent: None,
+            origin: TaskOrigin::Mcp,
+            label: None,
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        let task_id = state.tasks.insert_for_test(&failed_task).await;
+
+        // First `tasks.cancel` on the already-Failed task stops the runaway
+        // background session runtime and clears queued inbox messages.
+        let (err1, _, cancel1) = answer(
+            mcp.tasks_cancel(Parameters(CancelArgs {
+                task_id: task_id.0.clone(),
+                name: None,
+            }))
+            .await,
+        );
+        assert!(!err1, "{cancel1}");
+        assert_eq!(cancel1["state"], "failed");
+        assert_eq!(cancel1["was_already_terminal"], true);
+        assert_eq!(cancel1["previous_state"], "failed");
+        assert_eq!(cancel1["stopped_running_work"], true);
+        assert_eq!(cancel1["stop_status"], "stopped");
+        assert_eq!(cancel1["session_released"], true);
+        assert_eq!(cancel1["cleared_queued_messages"], 1);
+        assert!(live_runtimes.lock().unwrap().is_empty());
+        {
+            let recorded = calls.lock().unwrap().clone();
+            assert!(
+                recorded
+                    .iter()
+                    .any(|c| c == "cancel_inbox_item ses_grok_runaway queued-stop-1"),
+                "expected queued inbox item cancelled, got {recorded:?}"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|c| c == "release_session_runtime ses_grok_runaway"),
+                "expected session runtime released, got {recorded:?}"
+            );
+        }
+
+        // Now mark the session idle in FakeAgent (as releasing its runtime did)
+        // and call `tasks.cancel` again: it must honestly report `nothing_running`.
+        let mut grok_idle = FakeAgent::new("grok");
+        grok_idle
+            .sessions
+            .push(crate::test_support::fake_session("ses_grok_runaway", 2));
+        grok_idle
+            .inboxes
+            .lock()
+            .unwrap()
+            .insert("ses_grok_runaway".into(), Vec::new());
+        state
+            .agent_runtime
+            .attach_for_test(grok_idle.manager())
+            .await;
+
+        let (err2, _, cancel2) = answer(
+            mcp.tasks_cancel(Parameters(CancelArgs {
+                task_id: task_id.0.clone(),
+                name: None,
+            }))
+            .await,
+        );
+        assert!(!err2, "{cancel2}");
+        assert_eq!(cancel2["state"], "failed");
+        assert_eq!(cancel2["was_already_terminal"], true);
+        assert_eq!(cancel2["stopped_running_work"], false);
+        assert_eq!(cancel2["stop_status"], "nothing_running");
+        assert_eq!(cancel2["session_released"], false);
+        assert!(
+            cancel2["stop_note"]
+                .as_str()
+                .is_some_and(|n| n.contains("no active turn")),
+            "expected explicit stop_note when nothing was running: {cancel2}"
         );
     }
 }

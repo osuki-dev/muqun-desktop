@@ -52,6 +52,13 @@ pub(crate) trait TaskStore: Send + Sync {
     fn notice_of<'a>(&'a self, _id: &'a TaskId) -> TaskFuture<'a, Option<NoticeTarget>> {
         Box::pin(async { Ok(None) })
     }
+    /// Batch lookup of [`Self::notice_of`] for a page of tasks.
+    fn notices_of<'a>(
+        &'a self,
+        _ids: Vec<TaskId>,
+    ) -> TaskFuture<'a, HashMap<TaskId, NoticeTarget>> {
+        Box::pin(async { Ok(HashMap::new()) })
+    }
     /// Tell `target` how task `id` ends (see `tasks::notices`).
     fn set_notice<'a>(&'a self, _id: &'a TaskId, _target: &'a NoticeTarget) -> TaskFuture<'a, ()> {
         Box::pin(async { Ok(()) })

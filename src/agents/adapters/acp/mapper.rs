@@ -1258,6 +1258,7 @@ impl Projection {
                                     .and_then(|t| t.get("name"))
                                     .and_then(Value::as_str)
                             })
+                            .or_else(|| meta.get("x.ai/modelToolName").and_then(Value::as_str))
                     })
                     .map(str::trim)
                     .filter(|s| !s.is_empty());

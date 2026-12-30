@@ -616,6 +616,7 @@ fn task_update(seq: u64) -> TaskDomainEvent {
             reopened_ms: None,
             reopen_count: 0,
             parent_task_id: None,
+            source_asid: None,
             origin: Default::default(),
             label: None,
             title: "t".into(),

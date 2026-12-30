@@ -74,6 +74,19 @@ pub(crate) fn task_sentence(fleet: Option<&str>) -> String {
     }
 }
 
+/// Single-line [`TASK_SENTENCE`] naming the assigned `task_id` so the agent
+/// can pass `task_id` explicitly to `tasks.read` and `tasks.complete`, while
+/// keeping a single paragraph that `tasks::transcript` strips cleanly.
+pub(crate) fn task_sentence_for_task(task_id: &str, fleet: Option<&str>) -> String {
+    let base = format!(
+        "{TASK_SENTENCE} Assigned task_id: {task_id} (include task_id when calling tasks.read or tasks.complete)."
+    );
+    match fleet {
+        Some(fleet) => format!("{base} {fleet}"),
+        None => base,
+    }
+}
+
 /// `goal` with the task sentence after it, for an agent that takes no
 /// per-session instruction; the served transcript cuts it again.
 pub(crate) fn with_task_sentence(goal: &str, sentence: &str) -> String {

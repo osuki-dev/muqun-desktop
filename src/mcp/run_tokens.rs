@@ -98,6 +98,13 @@ INSERT OR IGNORE INTO run_token_sessions(token_id, agent_id, asid, created_ms)
 /// a task-session token's, so no label-keyed path takes one for the other.
 const LABEL_SUFFIX: &str = " (run session)";
 
+/// The end of a per-session runtime token's label: `"<agent> (delegated session)"`.
+/// Distinct from `LABEL_SUFFIX` and OpenCode's runtime label so each newly
+/// created `SessionCredential::Shared` ACP/Pi session resolves `(agent_id, asid)`
+/// in O(1) through `run_token_sessions` even when multiple sibling sessions run
+/// concurrently with digested tool inputs.
+const DELEGATED_RUNTIME_LABEL_SUFFIX: &str = " (delegated session)";
+
 /// What a Bot, reviewer or verifier may call: its own work, fleet discovery,
 /// cross-computer file presentation/transfer and Git sync, plus cross-session
 /// discovery and silent agent-to-agent messaging (`sessions.list`,
@@ -800,12 +807,12 @@ fn servers(url: &str, token: &str) -> Value {
     }])
 }
 
-/// Store a new token for `binding` (a run binding of `agent`) inside `tx`:
-/// only its hash is kept. The token and its id.
-fn insert_token(
+/// Store a new token for `binding` inside `tx` with `label`: only its hash is
+/// kept. The token and its id.
+fn insert_labeled_token(
     tx: &rusqlite::Transaction<'_>,
     binding: &TokenBinding,
-    agent: &str,
+    label: String,
     now: i64,
 ) -> anyhow::Result<(String, String)> {
     let token = crate::generate_token();
@@ -818,12 +825,23 @@ fn insert_token(
             crate::hash_token(&token),
             serde_json::to_string(binding)?,
             binding.owner_key(),
-            format!("{agent}{LABEL_SUFFIX}"),
+            label,
             now,
             NO_EXPIRY as i64,
         ],
     )?;
     Ok((token, token_id))
+}
+
+/// Store a new token for `binding` (a run binding of `agent`) inside `tx`:
+/// only its hash is kept. The token and its id.
+fn insert_token(
+    tx: &rusqlite::Transaction<'_>,
+    binding: &TokenBinding,
+    agent: &str,
+    now: i64,
+) -> anyhow::Result<(String, String)> {
+    insert_labeled_token(tx, binding, format!("{agent}{LABEL_SUFFIX}"), now)
 }
 
 /// The owner key a person's session of `agent` delegates under before a
@@ -924,6 +942,161 @@ fn release_lead_tasks(c: &Connection, agent: &str, asid: &str, run_id: &str) -> 
         agent_id: agent.to_owned(),
     });
     rebind_session_tasks(c, agent, asid, &lead, &shared_owner(agent))
+}
+
+/// Mint a per-session `TokenBinding::Runtime { agent_id }` credential for a
+/// newly delegated `SessionCredential::Shared` session on an agent supporting
+/// per-session MCP credentials (`AcpDriver`, `PiDriver`), so concurrent
+/// sibling sessions never collide when tool inputs are digested (`argsDigest`).
+pub(crate) async fn mint_delegated_runtime(
+    state: &AppState,
+    agent_id: &str,
+) -> anyhow::Result<(IssuedToken, Value)> {
+    anyhow::ensure!(!agent_id.is_empty(), "a runtime token names its agent");
+    remember_endpoint(state);
+    let binding = TokenBinding::Runtime {
+        agent_id: agent_id.to_owned(),
+    };
+    let label = format!("{agent_id}{DELEGATED_RUNTIME_LABEL_SUFFIX}");
+    let (stored, stored_label) = (binding.clone(), label.clone());
+    let (token, token_id) = state
+        .db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let minted = insert_labeled_token(&tx, &stored, stored_label, now_ms() as i64)?;
+            tx.commit()?;
+            Ok(minted)
+        })
+        .await?;
+    let servers = servers(&super::local_url(&state.config.listen), &token);
+    let issued = IssuedToken {
+        token,
+        session: AssistantSession {
+            token_id,
+            binding,
+            label,
+            expires_ms: None,
+        },
+    };
+    Ok((issued, servers))
+}
+
+/// Bind a newly created session `(agent_id, asid)` to its per-session
+/// `TokenBinding::Runtime` token in `run_token_sessions` so `recorded_token_session`
+/// resolves the calling session deterministically in O(1).
+pub(crate) async fn record_delegated_runtime(
+    state: &AppState,
+    agent_id: &str,
+    asid: &str,
+    token_id: &str,
+) -> anyhow::Result<()> {
+    let expected = TokenBinding::Runtime {
+        agent_id: agent_id.to_owned(),
+    };
+    let (agent, asid, tid) = (agent_id.to_owned(), asid.to_owned(), token_id.to_owned());
+    state
+        .db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let now = now_ms() as i64;
+            let fits = tx
+                .query_row(
+                    "SELECT binding FROM assistant_tokens WHERE id = ?1 \
+                     AND revoked_ms IS NULL AND expires_ms > ?2",
+                    params![tid, now],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|stored| serde_json::from_str::<TokenBinding>(&stored).ok())
+                .is_some_and(|stored| stored == expected);
+            if !fits || agent.is_empty() || asid.is_empty() {
+                tx.execute(
+                    "UPDATE assistant_tokens SET revoked_ms = ?1 \
+                     WHERE id = ?2 AND revoked_ms IS NULL",
+                    params![now, tid],
+                )?;
+                tx.commit()?;
+                anyhow::bail!("delegated runtime credential cannot be recorded");
+            }
+            tx.execute(
+                "UPDATE assistant_tokens SET revoked_ms = ?1 \
+                 WHERE revoked_ms IS NULL AND id != ?2 \
+                   AND json_extract(binding, '$.kind') = 'runtime' \
+                   AND id IN (SELECT token_id FROM run_token_sessions \
+                              WHERE agent_id = ?3 AND asid = ?4)",
+                params![now, tid, agent, asid],
+            )?;
+            tx.execute(
+                "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+                 VALUES(?1, ?2, ?3, ?4) \
+                 ON CONFLICT(token_id) DO UPDATE SET agent_id = excluded.agent_id, \
+                 asid = excluded.asid",
+                params![tid, agent, asid, now],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+}
+
+/// Rotate and return a fresh per-session `TokenBinding::Runtime` `mcpServers`
+/// entry when a previously delegated ordinary session (`run_token_sessions`
+/// entry with no `run_session_credentials` row) is reloaded after a Gateway
+/// restart. Ordinary interactive sessions and run sessions return `None`.
+pub(crate) async fn delegated_runtime_servers(
+    db: &SqliteStore,
+    agent: &str,
+    asid: &str,
+) -> Option<Value> {
+    let url = endpoint()?;
+    let (agent, asid) = (agent.to_owned(), asid.to_owned());
+    let token = db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let eligible: bool = tx.query_row(
+                "SELECT EXISTS( \
+                   SELECT 1 FROM run_token_sessions WHERE agent_id = ?1 AND asid = ?2 \
+                 ) AND NOT EXISTS( \
+                   SELECT 1 FROM run_session_credentials WHERE agent_id = ?1 AND asid = ?2 \
+                 )",
+                params![agent, asid],
+                |row| row.get(0),
+            )?;
+            if !eligible || !local_session_may_use_runtime(&tx, &agent, &asid)? {
+                return Ok(None);
+            }
+            let now = now_ms() as i64;
+            let binding = TokenBinding::Runtime {
+                agent_id: agent.clone(),
+            };
+            let label = format!("{agent}{DELEGATED_RUNTIME_LABEL_SUFFIX}");
+            let (token, token_id) = insert_labeled_token(&tx, &binding, label, now)?;
+            tx.execute(
+                "UPDATE assistant_tokens SET revoked_ms = ?1 \
+                 WHERE revoked_ms IS NULL AND id != ?2 \
+                   AND id IN (SELECT token_id FROM run_token_sessions \
+                              WHERE agent_id = ?3 AND asid = ?4)",
+                params![now, token_id, agent, asid],
+            )?;
+            tx.execute(
+                "DELETE FROM run_token_sessions \
+                 WHERE agent_id = ?1 AND asid = ?2 AND token_id != ?3",
+                params![agent, asid, token_id],
+            )?;
+            tx.execute(
+                "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+                 VALUES(?1, ?2, ?3, ?4) \
+                 ON CONFLICT(token_id) DO UPDATE SET agent_id = excluded.agent_id, \
+                 asid = excluded.asid",
+                params![token_id, agent, asid, now],
+            )?;
+            tx.commit()?;
+            Ok(Some(token))
+        })
+        .await
+        .ok()
+        .flatten()?;
+    Some(servers(&url, &token))
 }
 
 /// Mint the token for one attempt: the token as issued and the MCP server

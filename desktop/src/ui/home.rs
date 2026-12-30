@@ -190,7 +190,7 @@ pub fn submit_start(s: &mut UiState) {
     let is_prompt = matches!(&deliver, crate::model::compose::Deliver::Prompt(_));
     if let Some(ref bot) = selected_start_bot {
         let curr_comp = s.current_computer().to_owned();
-        if !is_prompt || prompt.trim().is_empty() {
+        if !is_prompt || (prompt.trim().is_empty() && attachments.is_empty()) {
             s.toast_error(tr_ref(s.cfg.general.language, "Could not open Bot"), None);
             return;
         }

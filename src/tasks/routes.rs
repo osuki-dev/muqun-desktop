@@ -274,10 +274,14 @@ fn requested_directory(cwd: Option<&str>) -> ApiResult<Option<String>> {
 impl CreateBody {
     /// `linked`: the linked computers' names, which `mentions` must be among.
     fn request(self, default_cwd: Option<&str>, linked: &[String]) -> ApiResult<DelegateRequest> {
-        if !valid_goal(&self.goal) {
+        let goal_ok = valid_goal(&self.goal)
+            || (self.goal.trim().is_empty()
+                && self.goal.len() <= crate::tasks::service::MAX_GOAL_BYTES
+                && !self.attachments.is_empty());
+        if !goal_ok {
             return Err(refused(
                 "invalid_request",
-                "goal must be non-empty and at most 32 KiB",
+                "goal must be non-empty (unless attachments are supplied) and at most 32 KiB",
             ));
         }
         let names = [

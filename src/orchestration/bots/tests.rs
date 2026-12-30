@@ -801,6 +801,7 @@ fn bot_capabilities_and_routes_are_announced_and_documented() {
     assert!(crate::API_CAPABILITIES.contains(&super::BOTS_CAPABILITY));
     assert!(crate::API_CAPABILITIES.contains(&super::BOT_SESSIONS_CAPABILITY));
     assert!(crate::API_CAPABILITIES.contains(&super::BOT_AVATARS_CAPABILITY));
+    assert!(crate::API_CAPABILITIES.contains(&"task_source_session_v1"));
     let spec = crate::platform::openapi::openapi_spec();
     for path in [
         "/api/orchestrations/bots",
@@ -3296,5 +3297,118 @@ async fn start_bot_validates_reserved_refs_and_guards_resident_solo_and_replay_s
             .unwrap(),
         Some(false),
         "conflicting client_ref must return 409 with zero side effects on session_switch"
+    );
+}
+
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
+#[tokio::test]
+async fn dispatch_records_durable_source_asid_and_parent_task_linkage() {
+    use crate::tasks::domain::{PrincipalKind, Requested, TaskId, TaskPrincipal};
+    use crate::tasks::service::{DelegateRequest, Delivery};
+    use crate::test_support::FakeAgent;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let mut s = state();
+    s.generation = format!("gen-src-{}", uuid::Uuid::new_v4()).into();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+
+    let claude = FakeAgent::new("claude").with_sessions(&[("caller-src", 1)]);
+    s.agent_runtime.attach_for_test(claude.manager()).await;
+    s.agent_runtime
+        .record_session_route("caller-src", "claude")
+        .await;
+
+    let pi = FakeAgent::new("pi").with_sessions(&[("pi_bot_1", 1)]);
+    s.agent_runtime.attach_for_test(pi.manager()).await;
+
+    // Bind a task on `caller-src` so `@Bot` dispatch from `caller-src` inherits
+    // both `source_asid` and `parent_task_id`, while preserving `parent_id == None`
+    // on the resident catalog Bot's own session.
+    let caller_task = s
+        .tasks
+        .delegate_with(
+            &s,
+            Requested::mcp(TaskPrincipal {
+                kind: PrincipalKind::Device,
+                id: "phone".into(),
+            }),
+            DelegateRequest {
+                goal: "User Lead session".into(),
+                cwd: Some(cwd.clone()),
+                agent_id: Some("claude".into()),
+                delivery: Some(Delivery::Session),
+                ..Default::default()
+            },
+            Some("caller-src"),
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (st_bot, bot) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name":"Inspector","role":"Checks paging.","spec":{"agent":"pi"}}),
+    )
+    .await;
+    assert_eq!(st_bot, StatusCode::CREATED);
+    let bot_id = bot["id"].as_str().unwrap();
+
+    let (st_disp, disp) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{bot_id}/dispatch"),
+        json!({
+            "goal": "Inspect admin paging",
+            "cwd": cwd,
+            "source_asid": "caller-src"
+        }),
+    )
+    .await;
+    assert_eq!(st_disp, StatusCode::OK, "{disp}");
+    assert_eq!(disp["source_asid"], "caller-src");
+    assert!(
+        disp["session"]["parent_id"].is_null(),
+        "resident catalog Bot session must remain top-level in Bots catalog"
+    );
+
+    let bot_task_id = TaskId(disp["task_id"].as_str().unwrap().to_owned());
+    let view = s.tasks.own_view(&bot_task_id).await.unwrap();
+    assert_eq!(view.source_asid.as_deref(), Some("caller-src"));
+    assert_eq!(
+        view.parent_task_id.as_deref(),
+        Some(caller_task.task_id.as_str())
+    );
+
+    let listed = s.tasks.list_home(50).await.unwrap();
+    let listed_bot = listed
+        .iter()
+        .find(|t| t.task_id == bot_task_id.0)
+        .expect("dispatched bot task in list_home");
+    assert_eq!(listed_bot.source_asid.as_deref(), Some("caller-src"));
+    assert_eq!(
+        listed_bot.parent_task_id.as_deref(),
+        Some(caller_task.task_id.as_str())
+    );
+    let caller_listed = listed
+        .iter()
+        .find(|t| t.task_id == caller_task.task_id)
+        .expect("caller task in list_home");
+    assert!(
+        caller_listed.source_asid.is_none(),
+        "standalone task without session notice target must omit source_asid"
+    );
+    let serialized_caller = serde_json::to_value(caller_listed).unwrap();
+    assert!(
+        serialized_caller.get("source_asid").is_none(),
+        "None source_asid should be skipped in JSON output"
     );
 }

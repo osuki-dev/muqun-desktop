@@ -940,6 +940,12 @@ async fn launch_bot_task_locked(
 ) -> Result<(String, Bot, AgentSessionInfo), TaskError> {
     let switch_actor = format!("device:{caller_device_id}");
     let label = format!("@{}: {}", bot.name, concise_excerpt(clean_goal, 96));
+    let source_parent_task = match &notice_target {
+        Some(NoticeTarget::Session { asid, .. }) => {
+            state.tasks.latest_task_id_for_session(asid).await
+        }
+        _ => None,
+    };
     let by = Requested {
         forwarding: ForwardingContext::Unknown,
         by: TaskPrincipal {
@@ -947,7 +953,7 @@ async fn launch_bot_task_locked(
             id: caller_device_id,
         },
         origin: TaskOrigin::Device,
-        parent: None,
+        parent: source_parent_task,
         name: Some(caller_name),
         server_id: None,
     };
@@ -1090,6 +1096,7 @@ async fn launch_bot_task_locked(
     let task_id = TaskId(view.task_id.clone());
     if let Some(ref target) = notice_target {
         state.tasks.notify(&task_id, target).await;
+        state.tasks.republish_id(&task_id).await;
     }
     let mut session_info = manager
         .sessions()
@@ -1356,6 +1363,7 @@ async fn dispatch_bot_with_mode(
             Ok(Json(json!({
                 "status": "started",
                 "task_id": task_id,
+                "source_asid": source_asid,
                 "bot": updated_bot,
                 "asid": bot_asid,
                 "agent_id": refreshed.agent_id,
@@ -1433,6 +1441,7 @@ async fn dispatch_bot_with_mode(
                 return Ok(Json(json!({
                     "status": "started",
                     "task_id": task_id,
+                    "source_asid": source_asid,
                     "bot": updated_bot,
                     "asid": bot_asid,
                     "agent_id": refreshed.agent_id,
@@ -1499,6 +1508,7 @@ async fn dispatch_bot_with_mode(
                     return Ok(Json(json!({
                         "status": "steered",
                         "task_id": active_task.id.0,
+                        "source_asid": source_asid,
                         "bot": prepared.bot,
                         "asid": bot_asid,
                         "agent_id": prepared.info.agent_id,
@@ -1548,6 +1558,7 @@ async fn dispatch_bot_with_mode(
             Ok(Json(json!({
                 "status": "queued",
                 "queued_position": position,
+                "source_asid": source_asid,
                 "bot": prepared.bot,
                 "asid": bot_asid,
                 "agent_id": prepared.info.agent_id,
@@ -1574,23 +1585,6 @@ pub(crate) async fn start_bot(
     if caller.kind == DeviceKind::Gateway {
         return Err(crate::platform::http::peer_forbidden());
     }
-    let clean_goal = body.goal.trim().to_owned();
-    if clean_goal.is_empty() || !valid_goal(&clean_goal) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Supply a non-empty goal (at most 32 KiB)",
-        ));
-    }
-    if body.client_ref.as_deref().is_some_and(|r| {
-        !crate::valid_install_id(r) || crate::orchestration::kernel::store::is_reserved_ref(r)
-    }) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Invalid client_ref",
-        ));
-    }
     if body.attachments.len() > MAX_BOT_ATTACHMENTS
         || body
             .attachments
@@ -1601,6 +1595,25 @@ pub(crate) async fn start_bot(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "attachments must be at most 16 non-empty references",
+        ));
+    }
+    let clean_goal = body.goal.trim().to_owned();
+    let goal_ok =
+        valid_goal(&clean_goal) || (clean_goal.is_empty() && !body.attachments.is_empty());
+    if !goal_ok {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Supply a goal or attachment (goal at most 32 KiB)",
+        ));
+    }
+    if body.client_ref.as_deref().is_some_and(|r| {
+        !crate::valid_install_id(r) || crate::orchestration::kernel::store::is_reserved_ref(r)
+    }) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid client_ref",
         ));
     }
 
@@ -1969,7 +1982,15 @@ pub(crate) async fn start_bot(
         label: Some(format!(
             "{}: {}",
             bot.name,
-            concise_excerpt(&clean_goal, 96)
+            if clean_goal.is_empty() {
+                if body.attachments.len() == 1 {
+                    "1 attachment".to_owned()
+                } else {
+                    format!("{} attachments", body.attachments.len())
+                }
+            } else {
+                concise_excerpt(&clean_goal, 96)
+            }
         )),
         mentions,
         computer_ids: body.computer_ids,

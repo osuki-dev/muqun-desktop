@@ -514,6 +514,30 @@ impl TaskStore for SqliteTaskStore {
         }))
     }
 
+    fn notices_of<'a>(&'a self, ids: Vec<TaskId>) -> TaskFuture<'a, HashMap<TaskId, NoticeTarget>> {
+        Box::pin(self.db.call(move |c| {
+            let mut out: HashMap<TaskId, NoticeTarget> = HashMap::new();
+            if ids.is_empty() {
+                return Ok(out);
+            }
+            let marks: Vec<String> = (1..=ids.len()).map(|i| format!("?{i}")).collect();
+            let mut stmt = c.prepare(&format!(
+                "SELECT task_id, target FROM task_notices WHERE task_id IN ({})",
+                marks.join(", ")
+            ))?;
+            let rows = stmt.query_map(params_from_iter(ids.iter().map(|id| &id.0)), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (task_id, raw) = row?;
+                if let Ok(target) = serde_json::from_str::<NoticeTarget>(&raw) {
+                    out.insert(TaskId(task_id), target);
+                }
+            }
+            Ok(out)
+        }))
+    }
+
     fn pending_notices<'a>(
         &'a self,
         since_ms: u64,

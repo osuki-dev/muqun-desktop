@@ -46,6 +46,13 @@ pub(crate) const GIT_CLEANUP_PATH: &str = "/api/mcp/git/cleanup";
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
 const GIT_SYNC_TEMP_PREFIX: &str = "muqun-git-sync-";
 const PART_FILE_PREFIX: &str = ".muqun-part-";
+/// Per-step control RPC deadline (`pull/stat`, `push/init`, `push/complete`,
+/// `git/inspect`), kept well below MCP clients' 60s tool-call timeout so an
+/// overloaded peer reports the exact stalled step instead of a generic timeout.
+const STEP_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+/// Per-step data/bundle deadline (`pull/chunk`, `push/chunk`, `git/prepare`,
+/// `git/apply`, local hashing/bundling).
+const STEP_DATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 const SENSITIVE_DOT_SEGMENTS: &[&str] = &[
     ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc",
@@ -1694,42 +1701,85 @@ fn verify_peer_server_id(peer: &Peer, value: &Value) -> Result<(), TransferError
     }
 }
 
+fn feature_unsupported_error(peer_name: &str, capability: &str, tool_name: &str) -> TransferError {
+    TransferError::new(
+        StatusCode::NOT_IMPLEMENTED,
+        "feature_unsupported",
+        format!(
+            "{peer_name}'s Muqun Gateway does not support {tool_name} (missing capability {capability}); upgrade the Muqun Gateway on {peer_name} and try again."
+        ),
+    )
+}
+
+fn check_cached_peer_capability(
+    peer: &Peer,
+    capability: &str,
+    tool_name: &str,
+) -> Result<(), TransferError> {
+    if !peer.capabilities.is_empty() && !peer.capabilities.iter().any(|name| name == capability) {
+        return Err(feature_unsupported_error(&peer.name, capability, tool_name));
+    }
+    Ok(())
+}
+
+async fn peer_post_step(
+    client: &PeerClient,
+    peer: &Peer,
+    step: &str,
+    timeout: std::time::Duration,
+    path: &str,
+    body: &Value,
+    missing_route_capability: Option<(&str, &str)>,
+) -> Result<Value, TransferError> {
+    let started = std::time::Instant::now();
+    let res = tokio::time::timeout(timeout, client.json(Method::POST, path, Some(body))).await;
+    let value = match res {
+        Err(_) => {
+            return Err(TransferError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "peer_no_answer",
+                format!(
+                    "{} did not answer in time during {step} ({:.1}s limit exceeded; machine may be under heavy load).",
+                    peer.name,
+                    timeout.as_secs_f64()
+                ),
+            ));
+        }
+        Ok(Err(PeerError::Refused { status, ref code }))
+            if matches!(status, 404 | 405 | 501)
+                && !matches!(code.as_str(), "file_not_found" | "not_git_repo")
+                && missing_route_capability.is_some() =>
+        {
+            let (capability, tool_name) = missing_route_capability.unwrap();
+            return Err(feature_unsupported_error(&peer.name, capability, tool_name));
+        }
+        Ok(Err(err)) => {
+            let mut mapped = TransferError::from_peer(&peer.name, err);
+            if matches!(
+                mapped.code.as_str(),
+                "peer_no_answer" | "machine_unreachable"
+            ) {
+                mapped.message = format!(
+                    "{} [step={step}, elapsed={:.1}s]",
+                    mapped.message,
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            return Err(mapped);
+        }
+        Ok(Ok(val)) => val,
+    };
+    verify_peer_server_id(peer, &value)?;
+    Ok(value)
+}
+
 async fn peer_post(
     client: &PeerClient,
     peer: &Peer,
     path: &str,
     body: &Value,
 ) -> Result<Value, TransferError> {
-    let value = client
-        .json(Method::POST, path, Some(body))
-        .await
-        .map_err(|err| TransferError::from_peer(&peer.name, err))?;
-    verify_peer_server_id(peer, &value)?;
-    Ok(value)
-}
-
-async fn require_peer_capability(
-    client: &PeerClient,
-    peer: &Peer,
-    capability: &str,
-    tool_name: &str,
-) -> Result<(), TransferError> {
-    let caps = client
-        .capabilities()
-        .await
-        .map_err(|err| TransferError::from_peer(&peer.name, err))?;
-    if caps.names.iter().any(|name| name == capability) {
-        Ok(())
-    } else {
-        Err(TransferError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "feature_unsupported",
-            format!(
-                "{}'s Muqun Gateway does not support {tool_name} (missing capability {capability}); upgrade the Muqun Gateway on {} and try again.",
-                peer.name, peer.name
-            ),
-        ))
-    }
+    peer_post_step(client, peer, path, STEP_CONTROL_TIMEOUT, path, body, None).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1786,10 +1836,10 @@ pub(crate) async fn transfer_file(
     peer: &Peer,
     request: TransferRequest,
 ) -> Result<TransferOutcome, TransferError> {
+    check_cached_peer_capability(peer, TRANSFER_CAPABILITY, "files.transfer")?;
     let client = PeerClient::for_peer(peer).map_err(|err| {
         TransferError::new(StatusCode::BAD_GATEWAY, "unavailable", err.to_string())
     })?;
-    require_peer_capability(&client, peer, TRANSFER_CAPABILITY, "files.transfer").await?;
     match request.direction {
         Direction::Push => push_file_with_client(&client, peer, &request).await,
         Direction::Pull => pull_file_with_client(&client, peer, &request).await,
@@ -1802,11 +1852,24 @@ async fn push_file_with_client(
     request: &TransferRequest,
 ) -> Result<TransferOutcome, TransferError> {
     let local_source = validate_source_path(&request.local_path)?;
-    let (size, sha256) = stream_file_sha256(local_source.clone()).await?;
+    let (size, sha256) =
+        tokio::time::timeout(STEP_DATA_TIMEOUT, stream_file_sha256(local_source.clone()))
+            .await
+            .map_err(|_| {
+                TransferError::internal(
+                    "io_timeout",
+                    format!(
+                        "Timed out hashing local source file during push_hash_local ({:.1}s limit)",
+                        STEP_DATA_TIMEOUT.as_secs_f64()
+                    ),
+                )
+            })??;
 
-    let init = peer_post(
+    let init = peer_post_step(
         client,
         peer,
+        "push_init",
+        STEP_CONTROL_TIMEOUT,
         PUSH_INIT_PATH,
         &json!({
             "path": request.remote_path,
@@ -1815,6 +1878,7 @@ async fn push_file_with_client(
             "overwrite": request.overwrite,
             "resume": request.resume,
         }),
+        Some((TRANSFER_CAPABILITY, "files.transfer")),
     )
     .await?;
 
@@ -1864,9 +1928,11 @@ async fn push_file_with_client(
         let data_b64 = URL_SAFE_NO_PAD.encode(&bytes);
         let chunk_len = bytes.len() as u64;
 
-        peer_post(
+        peer_post_step(
             client,
             peer,
+            "push_chunk",
+            STEP_DATA_TIMEOUT,
             PUSH_CHUNK_PATH,
             &json!({
                 "path": request.remote_path,
@@ -1876,6 +1942,7 @@ async fn push_file_with_client(
                 "data_b64": data_b64,
                 "chunk_sha256": chunk_sha256,
             }),
+            None,
         )
         .await?;
 
@@ -1884,9 +1951,11 @@ async fn push_file_with_client(
         chunks += 1;
     }
 
-    peer_post(
+    peer_post_step(
         client,
         peer,
+        "push_complete",
+        STEP_CONTROL_TIMEOUT,
         PUSH_COMPLETE_PATH,
         &json!({
             "path": request.remote_path,
@@ -1894,6 +1963,7 @@ async fn push_file_with_client(
             "expected_sha256": sha256,
             "overwrite": request.overwrite,
         }),
+        None,
     )
     .await?;
 
@@ -1917,13 +1987,16 @@ async fn pull_file_with_client(
     peer: &Peer,
     request: &TransferRequest,
 ) -> Result<TransferOutcome, TransferError> {
-    let stat = peer_post(
+    let stat = peer_post_step(
         client,
         peer,
+        "pull_stat",
+        STEP_CONTROL_TIMEOUT,
         PULL_STAT_PATH,
         &json!({
             "path": request.remote_path,
         }),
+        Some((TRANSFER_CAPABILITY, "files.transfer")),
     )
     .await?;
 
@@ -1985,15 +2058,18 @@ async fn pull_file_with_client(
 
     while offset < size {
         let wanted = ((size - offset) as usize).min(chunk_bytes);
-        let resp = peer_post(
+        let resp = peer_post_step(
             client,
             peer,
+            "pull_chunk",
+            STEP_DATA_TIMEOUT,
             PULL_CHUNK_PATH,
             &json!({
                 "path": request.remote_path,
                 "offset": offset,
                 "length": wanted,
             }),
+            None,
         )
         .await?;
 
@@ -2095,18 +2171,21 @@ pub(crate) async fn git_sync(
     peer: &Peer,
     request: GitSyncRequest,
 ) -> Result<GitSyncOutcome, TransferError> {
+    check_cached_peer_capability(peer, GIT_SYNC_CAPABILITY, "git.sync")?;
+    check_cached_peer_capability(peer, TRANSFER_CAPABILITY, "git.sync")?;
     let client = PeerClient::for_peer(peer).map_err(|err| {
         TransferError::new(StatusCode::BAD_GATEWAY, "unavailable", err.to_string())
     })?;
-    require_peer_capability(&client, peer, GIT_SYNC_CAPABILITY, "git.sync").await?;
-    require_peer_capability(&client, peer, TRANSFER_CAPABILITY, "git.sync").await?;
 
     let local_inspect = git_inspect_local(&request.local_cwd).await?;
-    let remote_val = peer_post(
+    let remote_val = peer_post_step(
         &client,
         peer,
+        "git_inspect_remote",
+        STEP_CONTROL_TIMEOUT,
         GIT_INSPECT_PATH,
         &json!({ "cwd": request.remote_cwd }),
+        Some((GIT_SYNC_CAPABILITY, "git.sync")),
     )
     .await?;
     let remote_inspect = GitInspect {
@@ -2204,9 +2283,11 @@ pub(crate) async fn git_sync(
                 return Err(err);
             }
 
-            let applied = peer_post(
+            let applied = peer_post_step(
                 &client,
                 peer,
+                "git_apply_remote",
+                STEP_DATA_TIMEOUT,
                 GIT_APPLY_PATH,
                 &json!({
                     "cwd": request.remote_cwd,
@@ -2215,6 +2296,7 @@ pub(crate) async fn git_sync(
                     "bundle_path": remote_bundle,
                     "patch_path": remote_patch,
                 }),
+                None,
             )
             .await;
 
@@ -2249,15 +2331,18 @@ pub(crate) async fn git_sync(
                     "Local Git working tree has uncommitted changes; pass allow_dirty_target=true to overwrite them",
                 ));
             }
-            let prepared = peer_post(
+            let prepared = peer_post_step(
                 &client,
                 peer,
+                "git_prepare_remote",
+                STEP_DATA_TIMEOUT,
                 GIT_PREPARE_PATH,
                 &json!({
                     "cwd": request.remote_cwd,
                     "target_head": local_inspect.head_sha,
                     "include_uncommitted": request.include_uncommitted,
                 }),
+                None,
             )
             .await?;
 
@@ -3107,5 +3192,93 @@ mod tests {
             std::fs::read_to_string(repo_a.join("README.md")).unwrap(),
             "base line\ncommitted on A\nuncommitted edit on A\nuncommitted edit on B\n"
         );
+    }
+
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
+    #[tokio::test]
+    async fn pull_succeeds_fast_when_peer_capabilities_endpoint_hangs_under_load() {
+        // Reproduce an overloaded 0.14.3 peer (`mini` under `xcodebuild` load)
+        // whose `GET /api/capabilities` probe blocks >60s while `pull/stat` and
+        // `pull/chunk` respond immediately.
+        let device_id = format!("dev-box-{}", uuid::Uuid::new_v4());
+        let device = sealed(test_peer_device(&device_id, "tok-fast-pull"));
+        let transport_key = device.transport_key.clone();
+        let peer_state = named(
+            required_test_state("admin-tok", vec![device]),
+            "srv-mini-busy",
+            "mini",
+        );
+        peer_state.peers.set_accepts_delegations(true).unwrap();
+
+        let router = peer_router(peer_state).layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                if req.uri().path() == "/api/capabilities" {
+                    std::future::pending::<()>().await;
+                }
+                next.run(req).await
+            },
+        ));
+        let url = serve(router).await;
+        let peer = Peer {
+            peer_id: "peer-mini-busy".into(),
+            server_id: "srv-mini-busy".into(),
+            name: "mini".into(),
+            url,
+            token: "tok-fast-pull".into(),
+            device_id,
+            transport_key,
+            transport_min_version: crate::transport::VERSION_V2,
+            added_ms: 0,
+            last_seen_ms: None,
+            capabilities: vec![],
+            manifest: None,
+            unauthorized: false,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote_file = dir.path().join("remote-400b.json");
+        let local_file = dir.path().join("pulled-400b.json");
+        let payload = make_deterministic_payload(400);
+        let expected_sha = sha256_bytes_hex(&payload);
+        std::fs::write(&remote_file, &payload).unwrap();
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transfer_file(
+                &peer,
+                TransferRequest {
+                    direction: Direction::Pull,
+                    local_path: local_file.to_string_lossy().into_owned(),
+                    remote_path: remote_file.to_string_lossy().into_owned(),
+                    overwrite: true,
+                    resume: true,
+                },
+            ),
+        )
+        .await
+        .expect("files.transfer pull must not wait on hung /api/capabilities")
+        .expect("files.transfer pull should succeed");
+
+        assert_eq!(outcome.size, 400);
+        assert_eq!(outcome.sha256, expected_sha);
+        assert_eq!(std::fs::read(&local_file).unwrap(), payload);
+
+        // Cached peer capabilities without `mcp_file_transfer_v1` fail fast in
+        // 0ms without hitting the network.
+        let mut outdated_peer = peer.clone();
+        outdated_peer.capabilities = vec!["mcp_file_present_v1".into()];
+        let err = transfer_file(
+            &outdated_peer,
+            TransferRequest {
+                direction: Direction::Pull,
+                local_path: local_file.to_string_lossy().into_owned(),
+                remote_path: remote_file.to_string_lossy().into_owned(),
+                overwrite: true,
+                resume: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "feature_unsupported");
     }
 }

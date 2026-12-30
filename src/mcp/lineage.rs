@@ -426,7 +426,10 @@ fn fallback_meta_args<'a>(
     if !input_empty {
         return Cow::Borrowed(input);
     }
-    let Some(meta_input) = metadata.and_then(|m| m.get("x.ai/modelToolInput")) else {
+    let Some(meta_input) = metadata.and_then(|m| {
+        m.get("x.ai/wholeToolInput")
+            .or_else(|| m.get("x.ai/modelToolInput"))
+    }) else {
         return Cow::Borrowed(input);
     };
     match meta_input {
@@ -481,7 +484,10 @@ pub(crate) fn unwrap_mcp_tool_call<'a>(
         if let Some(meta_obj) = part
             .metadata
             .as_ref()
-            .and_then(|m| m.get("x.ai/modelToolInput"))
+            .and_then(|m| {
+                m.get("x.ai/wholeToolInput")
+                    .or_else(|| m.get("x.ai/modelToolInput"))
+            })
             .filter(|v| v.is_object())
         {
             if let Some(unwrapped) = unwrap_mcp_input_envelope(meta_obj, &part.name, part_title) {
@@ -1900,5 +1906,29 @@ mod tests {
                 asid: "claude_alpha".into(),
             })
         );
+
+        // 3. Grok `_meta["x.ai/wholeToolInput"]` fallback when `rawInput` is `{}`.
+        let mut whole_input_call = calling("other", "running", json!({}));
+        if let AgentPart::Tool(part) = &mut whole_input_call[0].part {
+            part.title = Some("muqun__tasks.complete".into());
+            part.metadata = Some(json!({
+                "x.ai/wholeToolInput": {
+                    "summary": "Recovered from x.ai/wholeToolInput"
+                }
+            }));
+            let (name, args) = unwrap_mcp_tool_call(part);
+            assert!(names_tool(&name, "tasks.complete"));
+            assert_eq!(
+                args.get("summary").and_then(|v| v.as_str()),
+                Some("Recovered from x.ai/wholeToolInput")
+            );
+        }
+
+        // 4. `task_sentence_for_task` stays single-line with `task_id` so transcript
+        //    stripping leaves user-facing prompts clean.
+        let sentence =
+            crate::mcp::inject::task_sentence_for_task("t_abc123", Some("Linked computers: mini."));
+        assert!(!sentence.contains('\n'));
+        assert!(sentence.contains("Assigned task_id: t_abc123"));
     }
 }
