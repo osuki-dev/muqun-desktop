@@ -1020,24 +1020,55 @@ async fn append_linked_children(
     let missing: Vec<_> = links
         .iter()
         .filter(|(child, owner)| {
-            owner.as_str() == parent && !sessions.iter().any(|s| s.asid.0 == **child)
+            owner.as_str() == parent
+                && !state.agent_runtime.is_ephemeral_session(child)
+                && !state.agent_runtime.is_recently_missing_session(child)
+                && !sessions.iter().any(|s| s.asid.0 == **child)
         })
         .map(|(child, _)| child.clone())
         .collect();
-    for child in missing {
-        let Ok(manager) = state
+    if missing.is_empty() {
+        return;
+    }
+    let resolved = futures::future::join_all(missing.into_iter().map(|child| async move {
+        let manager = if let Some(target_kind) = agent_id.filter(|id| !id.trim().is_empty()) {
+            if let Some(recorded) = state.agent_runtime.recorded_session_agent(&child).await {
+                if recorded != target_kind {
+                    return None;
+                }
+            }
+            state
+                .agent_runtime
+                .request_manager_for_agent(target_kind)
+                .await?
+        } else {
+            match state
+                .agent_runtime
+                .request_manager_for_session(&child)
+                .await
+            {
+                Ok(manager) => manager,
+                Err(super::SessionOwnerMiss::Unknown) => {
+                    state.agent_runtime.remember_missing_session(&child);
+                    return None;
+                }
+                Err(super::SessionOwnerMiss::OwnerNotAttached(_)) => return None,
+            }
+        };
+        let mut info = match manager.sessions().get_session(&child).await {
+            Ok(info) => info,
+            Err(super::ports::agent::AgentError::SessionNotFound(_)) => {
+                if agent_id.is_none() {
+                    state.agent_runtime.remember_missing_session(&child);
+                }
+                return None;
+            }
+            Err(_) => return None,
+        };
+        state
             .agent_runtime
-            .request_manager_for_session(&child)
-            .await
-        else {
-            continue;
-        };
-        if agent_id.is_some_and(|id| id != manager.agent().kind()) {
-            continue;
-        }
-        let Ok(mut info) = manager.sessions().get_session(&child).await else {
-            continue;
-        };
+            .record_session_route(&info.asid.0, manager.agent().kind())
+            .await;
         if info.deleted
             || query
                 .directory
@@ -1048,11 +1079,13 @@ async fn append_linked_children(
                 .as_deref()
                 .is_some_and(|text| !info.title.to_lowercase().contains(&text.to_lowercase()))
         {
-            continue;
+            return None;
         }
         info.parent_id = Some(parent.to_owned());
-        sessions.push(info);
-    }
+        Some(info)
+    }))
+    .await;
+    sessions.extend(resolved.into_iter().flatten());
 }
 
 async fn do_list_agent_sessions(
@@ -4440,8 +4473,10 @@ async fn do_list_agent_session_descendants(
                 }
             }))
             .await;
+            let mut combined = Vec::new();
+            let mut parent_had_success = false;
             for (kind, res) in results {
-                let mut list = match res {
+                let list = match res {
                     Ok(list) => list,
                     Err(e) => {
                         tracing::warn!(
@@ -4453,26 +4488,34 @@ async fn do_list_agent_session_descendants(
                         continue;
                     }
                 };
-                append_linked_children(state, &q, Some(kind), &mut list).await;
-                filter_superseded_bot_sessions(state, &mut list).await;
-                apply_session_parent_links(state, &mut list).await;
-                list.retain(|info| q.keeps_parent(info.parent_id.as_deref()));
+                parent_had_success = true;
                 any_success = true;
                 for session in list {
-                    if !seen.insert(session.asid.0.clone()) {
-                        continue;
-                    }
-                    if sessions.len() >= MAX_DESCENDANTS {
-                        truncated = true;
-                        break 'walk;
-                    }
                     state
                         .agent_runtime
                         .record_session_route(&session.asid.0, kind)
                         .await;
-                    next.push(session.asid.0.clone());
-                    sessions.push(session);
+                    combined.push(session);
                 }
+            }
+            if !parent_had_success {
+                continue;
+            }
+            append_linked_children(state, &q, agent_id, &mut combined).await;
+            combined.retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
+            filter_superseded_bot_sessions(state, &mut combined).await;
+            apply_session_parent_links(state, &mut combined).await;
+            combined.retain(|info| q.keeps_parent(info.parent_id.as_deref()));
+            for session in combined {
+                if !seen.insert(session.asid.0.clone()) {
+                    continue;
+                }
+                if sessions.len() >= MAX_DESCENDANTS {
+                    truncated = true;
+                    break 'walk;
+                }
+                next.push(session.asid.0.clone());
+                sessions.push(session);
             }
         }
         frontier = next;

@@ -12,6 +12,7 @@ pub(crate) const REFRESH: Duration = Duration::from_secs(30);
 const MAX_WORKSPACES: usize = 16;
 const MAX_PANES: usize = 100;
 const MAX_SESSIONS: usize = 50;
+const PROVIDER_TREE_LIMIT: usize = 200;
 
 #[derive(Default)]
 pub(crate) struct OverviewCache {
@@ -100,8 +101,8 @@ async fn collect(state: &AppState) -> Value {
         return Value::Null;
     }
     let query = SessionQuery {
-        parent_id: Some("null".into()),
-        limit: Some(MAX_SESSIONS),
+        parent_id: None,
+        limit: Some(PROVIDER_TREE_LIMIT),
         order: Some("desc".into()),
         ..Default::default()
     };
@@ -111,6 +112,10 @@ async fn collect(state: &AppState) -> Value {
     }
     let mut sessions = Vec::new();
     let mut child_sessions = Vec::new();
+    let mut live_children: std::collections::HashMap<
+        String,
+        std::collections::HashSet<(String, String)>,
+    > = std::collections::HashMap::new();
     let mut unavailable_providers = Vec::new();
     let mut unavailable_workspaces = Vec::new();
     let superseded_bots = crate::orchestration::bots::store::superseded_bot_sessions(&state.db)
@@ -147,12 +152,22 @@ async fn collect(state: &AppState) -> Value {
                     "agentId": row.agent_id,
                     "parentId": "",
                 }));
-            } else if let Some(parent) = row.parent_id.as_ref() {
+            } else if let Some(parent) = row
+                .parent_id
+                .as_deref()
+                .filter(|p| !p.trim().is_empty() && *p != "null" && *p != row.asid.0)
+            {
                 child_sessions.push(json!({
                     "asid": row.asid.0,
                     "agentId": row.agent_id,
                     "parentId": parent,
                 }));
+                if !row.deleted && !state.agent_runtime.is_ephemeral_session(&row.asid.0) {
+                    live_children
+                        .entry(parent.to_owned())
+                        .or_default()
+                        .insert(key);
+                }
             }
         }
         for row in rows.into_iter().filter(|row| {
@@ -174,15 +189,12 @@ async fn collect(state: &AppState) -> Value {
             .then_with(|| a["asid"].as_str().cmp(&b["asid"].as_str()))
     });
     sessions.truncate(MAX_SESSIONS);
-    if let Ok(parents) = crate::orchestration::all_session_parents(&state.db).await {
-        for session in &mut sessions {
-            if let Some(asid) = session["asid"].as_str() {
-                let count = parents
-                    .values()
-                    .filter(|parent| parent.as_str() == asid)
-                    .count();
-                session["childCount"] = json!(count);
-            }
+    for session in &mut sessions {
+        if let Some(asid) = session["asid"].as_str() {
+            let count = live_children
+                .get(asid)
+                .map_or(0, std::collections::HashSet::len);
+            session["childCount"] = json!(count);
         }
     }
     let mut workspaces = Vec::new();
@@ -294,6 +306,33 @@ mod tests {
         assert_eq!(overview["sessions"][0]["asid"], "lead");
         assert_eq!(overview["sessions"][0]["childCount"], 1);
         assert_eq!(overview["childSessions"][0]["asid"], "bot");
+    }
+
+    #[tokio::test]
+    async fn overview_counts_native_subagents_and_ignores_missing_historical_links() {
+        let state = test_state("admin", vec![]);
+        let agent = FakeAgent::new("opencode").with_session_tree(&[
+            ("lead", None, 10),
+            ("native-bot", Some("lead"), 20),
+            ("empty-root", None, 5),
+        ]);
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+        crate::orchestration::record_session_parent(
+            &state.db,
+            "gone-historical-bot".into(),
+            "empty-root".into(),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let overview = collect(&state).await;
+        let rows = overview["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["asid"], "lead");
+        assert_eq!(rows[0]["childCount"], 1);
+        assert_eq!(rows[1]["asid"], "empty-root");
+        assert_eq!(rows[1]["childCount"], 0);
     }
 
     #[tokio::test]

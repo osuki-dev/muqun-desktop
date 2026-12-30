@@ -368,6 +368,10 @@ pub struct AgentRuntime {
     /// Internal / ephemeral session IDs (such as temporary AI Commit helpers)
     /// hidden from session listings, WebSocket streams, search, and push notices.
     ephemeral_sessions: std::sync::RwLock<std::collections::HashSet<String>>,
+    /// Short-lived negative cache for linked `session_parents` IDs that no
+    /// attached provider knows anymore, so `/children` and `/descendants` do not
+    /// repeatedly cold-probe all adapters for deleted historical Bot sessions.
+    missing_sessions: std::sync::RwLock<std::collections::HashMap<String, tokio::time::Instant>>,
     /// Where the routes are kept across restarts, once the store is open.
     route_store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
     /// The last agent discovery and when it was taken.
@@ -718,6 +722,7 @@ impl AgentRuntime {
             config_writes: tokio::sync::Mutex::new(()),
             session_routes: RwLock::new(SessionRoutes::default()),
             ephemeral_sessions: std::sync::RwLock::new(std::collections::HashSet::new()),
+            missing_sessions: std::sync::RwLock::new(std::collections::HashMap::new()),
             discovery_cache: RwLock::new(None),
             discovery_refresh: Arc::new(Mutex::new(())),
             events_tx,
@@ -1128,6 +1133,9 @@ impl AgentRuntime {
 
     /// Record routing for a session id to its owning agent.
     pub async fn record_session_route(&self, asid: &str, agent_id: &str) {
+        if let Ok(mut missing) = self.missing_sessions.write() {
+            missing.remove(asid);
+        }
         let changed = {
             let mut routes = self.session_routes.write().await;
             let changed = routes.map.get(asid).is_none_or(|owner| owner != agent_id);
@@ -1136,6 +1144,35 @@ impl AgentRuntime {
         };
         if changed {
             self.store_route(asid, Some(agent_id)).await;
+        }
+    }
+
+    pub(crate) async fn recorded_session_agent(&self, asid: &str) -> Option<String> {
+        self.session_routes.read().await.map.get(asid).cloned()
+    }
+
+    pub(crate) fn is_recently_missing_session(&self, asid: &str) -> bool {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        let now = tokio::time::Instant::now();
+        self.missing_sessions
+            .read()
+            .ok()
+            .and_then(|map| map.get(asid).copied())
+            .is_some_and(|at| now.saturating_duration_since(at) < TTL)
+    }
+
+    pub(crate) fn remember_missing_session(&self, asid: &str) {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        const MAX_MISSING: usize = 1024;
+        let now = tokio::time::Instant::now();
+        if let Ok(mut map) = self.missing_sessions.write() {
+            if map.len() >= MAX_MISSING {
+                map.retain(|_, at| now.saturating_duration_since(*at) < TTL);
+                if map.len() >= MAX_MISSING {
+                    map.clear();
+                }
+            }
+            map.insert(asid.to_owned(), now);
         }
     }
 
