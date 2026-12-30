@@ -2254,8 +2254,10 @@ impl AgentPort for PiDriver {
             let child = self.child_for(session_id).await?;
             child
                 .request(json!({"type": "set_session_name", "name": name}))
-                .await
-                .map(|_| ())
+                .await?;
+            self.live
+                .with(session_id, |s| s.title = Some(name.to_owned()));
+            Ok(())
         })
     }
 
@@ -2532,6 +2534,16 @@ for raw in sys.stdin.buffer:
         ));
         assert!(old.is_alive());
         drop(lease);
+
+        // Startup extension chrome (`setStatus`) or completed prior-turn tool
+        // records latch `execution_observed` for background idle reaping, but
+        // must not block explicit credential reload once the session is idle.
+        old.request(
+            json!({"type":"event", "event":{"type":"extension_ui_request", "method":"setStatus"}}),
+        )
+        .await
+        .unwrap();
+        driver.rename_session(id, "My Pi").await.unwrap();
 
         driver.refresh_session_credentials(id).await.unwrap();
         assert!(!old.is_alive());

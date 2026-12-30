@@ -422,7 +422,7 @@ pub(crate) fn sniff_asset_type(bytes: &[u8], name: &str) -> AssetType {
     if !looks_textual(bytes) {
         return AssetType {
             kind: AssetKind::Binary,
-            mime: "application/octet-stream",
+            mime: sniff_binary_container_mime(bytes, name).unwrap_or("application/octet-stream"),
         };
     }
     if has_markdown_extension(name) {
@@ -435,6 +435,48 @@ pub(crate) fn sniff_asset_type(bytes: &[u8], name: &str) -> AssetType {
         kind: AssetKind::Text,
         mime: "text/plain; charset=utf-8",
     }
+}
+
+/// Recognize common archive and ZIP-packaged document signatures so binary
+/// handoffs advertise an accurate MIME without marking archives previewable.
+fn sniff_binary_container_mime(bytes: &[u8], name: &str) -> Option<&'static str> {
+    if bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+    {
+        let ext = std::path::Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        return Some(if ext.eq_ignore_ascii_case("docx") {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        } else if ext.eq_ignore_ascii_case("xlsx") {
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        } else if ext.eq_ignore_ascii_case("pptx") {
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        } else if ext.eq_ignore_ascii_case("epub") {
+            "application/epub+zip"
+        } else if ext.eq_ignore_ascii_case("apk") {
+            "application/vnd.android.package-archive"
+        } else if ext.eq_ignore_ascii_case("jar") {
+            "application/java-archive"
+        } else {
+            "application/zip"
+        });
+    }
+    if bytes.starts_with(b"\x1f\x8b") {
+        return Some("application/gzip");
+    }
+    if bytes.starts_with(b"\x28\xb5\x2f\xfd") {
+        return Some("application/zstd");
+    }
+    if bytes.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        return Some("application/x-7z-compressed");
+    }
+    if bytes.starts_with(b"Rar!\x1a\x07") {
+        return Some("application/vnd.rar");
+    }
+    None
 }
 
 /// Recognize audio signatures without treating every MP4 or Ogg container as audio.
@@ -2099,6 +2141,31 @@ mod tests {
         assert_eq!(
             sniff_asset_type(&[0xff, 0xfe, 0xfd, 0xfc], "blob.bin").kind,
             AssetKind::Binary
+        );
+        assert_eq!(
+            sniff_asset_type(b"PK\x03\x04\x14\x00\x00\x00\x08\x00bundle", "bundle.zip"),
+            AssetType {
+                kind: AssetKind::Binary,
+                mime: "application/zip",
+            }
+        );
+        assert_eq!(
+            sniff_asset_type(b"PK\x03\x04\x14\x00\x00\x00\x08\x00doc", "manual.docx"),
+            AssetType {
+                kind: AssetKind::Binary,
+                mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            }
+        );
+        assert_eq!(
+            sniff_asset_type(b"\x1f\x8b\x08\x00\x00\x00\x00\x00archive", "logs.tar.gz"),
+            AssetType {
+                kind: AssetKind::Binary,
+                mime: "application/gzip",
+            }
+        );
+        assert_eq!(
+            sniff_asset_type(&[0xff, 0xfe, 0xfd, 0xfc], "fake.zip").mime,
+            "application/octet-stream"
         );
         assert_eq!(sniff_asset_type(b"", "empty.txt").kind, AssetKind::Text);
 

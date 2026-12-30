@@ -701,6 +701,9 @@ pub struct UiState {
     pub start_draft: TextEdit,
     pub start_agent: String,
     pub start_agent_explicit: bool,
+    /// Optional Named Bot selected on Home to lead a new independent project
+    /// session (either Shepherd-orchestrated or solo).
+    pub start_bot_id: Option<String>,
     pub start_cwd: TextEdit,
     start_cwd_explicit: bool,
     pub start_worktree: bool,
@@ -882,7 +885,13 @@ pub struct UiState {
     /// Themes: the library, the gallery, running installs, the link field.
     pub theme_library: Arc<Vec<ThemeEntry>>,
     pub theme_gallery: Arc<GalleryView>,
-    /// Gallery card pictures keyed by theme id (`ThemeUpdate::Preview`).
+    /// Loaded historical version entries per gallery theme `id`.
+    pub theme_histories: HashMap<String, Vec<crate::theme::gallery::IndexEntry>>,
+    /// Currently inspected version (`version` string) on an expanded gallery card.
+    pub theme_selected_versions: HashMap<String, String>,
+    /// Gallery theme cards whose historical version strip is currently expanded.
+    pub theme_expanded_histories: HashSet<String>,
+    /// Gallery card pictures keyed by `id@version` and `id` (`ThemeUpdate::Preview`).
     pub theme_previews: HashMap<String, PathBuf>,
     pub theme_jobs: HashMap<String, Job>,
     pub theme_url: TextEdit,
@@ -1129,6 +1138,7 @@ impl UiState {
             start_draft,
             start_agent,
             start_agent_explicit: false,
+            start_bot_id: None,
             start_cwd: TextEdit::new(start_cwd_text),
             start_cwd_explicit: false,
             start_worktree: false,
@@ -1242,6 +1252,9 @@ impl UiState {
             cwd_input,
             theme_library: Arc::new(Vec::new()),
             theme_gallery: Arc::new(GalleryView::default()),
+            theme_histories: HashMap::new(),
+            theme_selected_versions: HashMap::new(),
+            theme_expanded_histories: HashSet::new(),
             theme_previews: HashMap::new(),
             theme_jobs: HashMap::new(),
             theme_url: TextEdit::new(""),
@@ -2819,27 +2832,43 @@ impl UiState {
 
     /// Clean up an optimistic `new-{token}` session placeholder when creation fails.
     pub fn cleanup_pending_start(&mut self) {
-        let Some((pending_asid, _)) = self.pending_start.take() else {
+        let Some((pending_asid, token)) = self.pending_start.take() else {
             return;
         };
+        let handover_source = orchestration::settle_in_flight_handover(self, token, false);
         self.sessions.retain(|s| s.asid.0 != pending_asid);
         if let Some(mut echoes) = self.echoes.remove(&pending_asid) {
-            if self.start_draft.text.trim().is_empty() {
+            if handover_source.is_none() && self.start_draft.text.trim().is_empty() {
                 if let Some(first) = echoes.drain(..).next() {
                     self.start_draft = TextEdit::new(first.text);
                 }
             }
         }
         self.timelines.remove(&pending_asid);
+        let restored_in_place = handover_source
+            .as_deref()
+            .filter(|id| self.sessions.iter().any(|s| s.asid.0 == *id));
         if let Some(i) = self.tile_of(&pending_asid) {
-            if self.in_split() {
+            if let Some(src) = restored_in_place {
+                let comp = self
+                    .computer_of_session(src)
+                    .unwrap_or_else(|| self.current_computer().to_string());
+                self.tiles[i].set_session_on(&comp, src);
+            } else if self.in_split() {
                 self.close_tile(i);
             } else {
                 self.tiles[i].asid = None;
                 self.tiles[i].content = TileContent::Empty;
             }
         }
-        if self.selected.as_deref() == Some(pending_asid.as_str()) {
+        if let Some(src) = restored_in_place {
+            if self.timelines.contains_key(src) {
+                self.selected = Some(src.to_string());
+                self.mode = Mode::Session;
+            } else {
+                self.open_session_current(src);
+            }
+        } else if self.selected.as_deref() == Some(pending_asid.as_str()) {
             self.selected = self
                 .last_selected
                 .take()
@@ -2930,6 +2959,9 @@ impl UiState {
     }
 
     pub fn open_session_on(&mut self, computer: &str, asid: &str) {
+        if asid.trim().is_empty() {
+            return;
+        }
         let computer = crate::config::normalize_active_computer(computer);
         if self.computer_needs_pairing(&computer) {
             self.open_pairing(computer);
@@ -3001,6 +3033,26 @@ impl UiState {
             self.open_settings(SettingsTab::Diagnostics);
             self.diagnostic_filter = Default::default();
             self.diagnostic_filter.selected = Some(id);
+            return;
+        }
+        if let Some(rest) = key.strip_prefix("mao-run:") {
+            if let Some((computer, run_id)) = rest.split_once(':') {
+                let comp = crate::config::normalize_active_computer(computer);
+                if self.current_computer() != comp {
+                    self.switch_computer(comp.clone());
+                }
+                if let Some(coder_asid) = self
+                    .orchestration
+                    .runs
+                    .iter()
+                    .find(|r| r.id == run_id)
+                    .map(|r| r.coder_asid.clone())
+                    .filter(|id| !id.is_empty() && !id.starts_with("new-"))
+                {
+                    self.open_session_on(&comp, &coder_asid);
+                }
+                orchestration::View::open_inspector_for_run(self, run_id);
+            }
             return;
         }
         if let Ok((computer, asid)) = serde_json::from_str::<(String, String)>(key) {
@@ -6663,7 +6715,11 @@ impl UiState {
                     }
                 }
                 Update::Ui(action) => self.on_action(action),
-                Update::Detail { asid, result } => self.on_detail(asid, result),
+                Update::Detail { asid, result } => {
+                    let comp = self.current_computer().to_string();
+                    orchestration::on_pending_handover_detail(self, &comp, &asid, &result);
+                    self.on_detail(asid, result);
+                }
                 Update::RemoteFileLoaded {
                     computer,
                     path,
@@ -6695,12 +6751,17 @@ impl UiState {
                     items,
                     exhausted,
                 } => {
+                    let count = items.len();
+                    let cur_comp = self.current_computer().to_string();
                     if self.timelines.contains_key(&asid) {
                         self.remember_timeline_lineage(&asid, &items);
                     }
                     if let Some(tl) = self.timelines.get_mut(&asid) {
                         tl.prepend(items, exhausted);
                     }
+                    orchestration::on_pending_handover_earlier(
+                        self, &cur_comp, &asid, count, exhausted,
+                    );
                 }
                 Update::TimelineGroupLoaded {
                     asid,
@@ -7192,7 +7253,15 @@ impl UiState {
             if !self.cfg.notifications.enabled || on_screen {
                 continue;
             }
-            let info = change.info.get(&attention.asid);
+            let info = change
+                .info
+                .get(&attention.asid)
+                .or_else(|| self.session_on_computer(&computer, &attention.asid));
+            if attention.kind == crate::model::notify::AttentionKind::Finished
+                && self.should_suppress_session_completion_notice(&computer, &attention.asid, info)
+            {
+                continue;
+            }
             let agent = info.map(|i| self.agent_name(&i.agent_id));
             if let Some(mut notice) = crate::model::notify::compose(
                 &attention,
@@ -7224,10 +7293,59 @@ impl UiState {
         }
     }
 
+    fn should_suppress_session_completion_notice(
+        &self,
+        computer: &str,
+        asid: &str,
+        info: Option<&AgentSessionInfo>,
+    ) -> bool {
+        let norm_comp = crate::config::normalize_active_computer(computer);
+        if info.is_some_and(|i| self.is_subagent_session_on(&norm_comp, i))
+            || self
+                .cfg
+                .ui
+                .subagent_contexts
+                .iter()
+                .any(|c| c.computer == norm_comp && c.asid == asid)
+        {
+            return true;
+        }
+        let lineage = session_lineage::RunLineage::new(&self.orchestration.runs);
+        if lineage.internal.contains(asid) {
+            return true;
+        }
+        if self
+            .orchestration
+            .notified_session_completions
+            .get(&(norm_comp.clone(), asid.to_string()))
+            .is_some_and(|at| at.elapsed() < crate::model::notify::COMPLETION_COOLDOWN)
+        {
+            return true;
+        }
+        if let Some(latest_run) = self
+            .orchestration
+            .runs
+            .iter()
+            .filter(|r| {
+                crate::config::normalize_active_computer(&r.computer) == norm_comp
+                    && r.coder_asid == asid
+            })
+            .max_by_key(|r| (r.created_ms, r.rev))
+        {
+            if !matches!(latest_run.notification_state(), "done" | "cancelled") {
+                return true;
+            }
+        }
+        false
+    }
+
     fn on_theme(&mut self, update: ThemeUpdate) {
         match update {
             ThemeUpdate::Library(list) => self.theme_library = list,
             ThemeUpdate::Gallery(view) => self.theme_gallery = view,
+            ThemeUpdate::History { id, entries } => {
+                self.theme_histories.insert(id, entries);
+            }
             ThemeUpdate::Preview { id, path } => {
                 self.theme_previews.insert(id, path);
             }
@@ -7256,15 +7374,32 @@ impl UiState {
                 self.dark = self.effective_dark();
             }
             ThemeUpdate::Applied(applied) => {
-                let (id, scheme) = (applied.manifest.id.clone(), applied.scheme);
+                let (base_id, ver, scheme) = (
+                    applied.manifest.id.clone(),
+                    applied.manifest.version.clone(),
+                    applied.scheme,
+                );
+                let versioned_key = crate::theme::store::install_key(&base_id, &ver);
+                let active_key = if base_id == crate::theme::omarchy::ID {
+                    base_id.clone()
+                } else if self.cfg.appearance.theme_id == versioned_key
+                    || self
+                        .theme_library
+                        .iter()
+                        .any(|e| e.install_id() == versioned_key)
+                {
+                    versioned_key
+                } else {
+                    base_id.clone()
+                };
                 match crate::theme::apply::activate(applied) {
                     Ok(_) => {
-                        self.cfg.appearance.theme_id = id.clone();
-                        if id != crate::theme::omarchy::ID {
+                        self.cfg.appearance.theme_id = active_key;
+                        if base_id != crate::theme::omarchy::ID {
                             self.cfg.appearance.scheme = scheme;
                         }
                         self.dark = self.effective_dark();
-                        self.status = format!("Theme: {id}");
+                        self.status = format!("Theme: {base_id}");
                         self.arm_splash(splash::SplashKind::Theme);
                         fx::trigger_theme_reveal();
                     }
@@ -7855,6 +7990,7 @@ impl UiState {
         if tracked {
             orchestration::on_session_status(self, &asid, snapshot.info.status);
         }
+        orchestration::on_pending_handover_snapshot(self, &computer, &asid);
         if !focused {
             return;
         }
@@ -8301,12 +8437,18 @@ impl UiState {
                 items,
                 exhausted,
             } => {
-                if self.session_open_on_computer(&computer, &asid) {
+                let count = items.len();
+                if self.session_open_on_computer(&computer, &asid)
+                    || orchestration::is_pending_handover_session(self, &computer, &asid)
+                {
                     self.remember_timeline_lineage(&asid, &items);
                     if let Some(tl) = self.timelines.get_mut(&asid) {
                         tl.prepend(items, exhausted);
                     }
                 }
+                orchestration::on_pending_handover_earlier(
+                    self, &computer, &asid, count, exhausted,
+                );
             }
             Update::TimelineGroupLoaded {
                 asid,
@@ -8323,6 +8465,7 @@ impl UiState {
                 }
             }
             Update::Detail { asid, result } => {
+                orchestration::on_pending_handover_detail(self, &computer, &asid, &result);
                 if self.session_open_on_computer(&computer, &asid) {
                     self.on_detail(asid, result);
                 }
@@ -8583,6 +8726,12 @@ impl UiState {
                 self.plugin_source = TextEdit::new(path.to_string_lossy().as_ref())
             }
             UiAction::ThemeFilePicked(path) => self.send(Command::ThemeImportFile(path)),
+            UiAction::BotAvatarFilePicked(path) => {
+                orchestration::bots::on_avatar_file_picked(self, path);
+            }
+            UiAction::BotAvatarCatalogLoaded(result) => {
+                orchestration::bots::on_avatar_catalog_loaded(self, result);
+            }
             UiAction::ViewerLoaded { path, loaded } => self.viewer_loaded(&path, *loaded),
             UiAction::FileSaved(result) => self.file_saved(result),
             UiAction::VoiceKey(store) => self.voice_form.key_saved = store,
@@ -8757,6 +8906,8 @@ impl UiState {
                         .is_some_and(|(_, pending_tok)| *pending_tok == token)
                 {
                     self.cleanup_pending_start();
+                } else if ok {
+                    let _ = orchestration::settle_in_flight_handover(self, token, true);
                 }
                 // Read before `echo_submitted`, which clears it.
                 let pending = self.pending_submit;
@@ -9504,6 +9655,119 @@ mod tests {
         assert_eq!(s.waiting_count(), 0);
         s.switch_computer("local".into());
         assert_eq!(s.form_inputs["question/answer"].text, "local private draft");
+    }
+
+    #[test]
+    fn completion_suppression_filters_shepherd_children_mid_run_lead_and_empty_open() {
+        use crate::model::fleet_attention::Change;
+        use crate::model::notify::{Attention, AttentionKind};
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.current_computer = "local".into();
+        s.cfg.notifications.enabled = true;
+
+        // Opening an empty session id (e.g. a Shepherd run whose Lead failed before
+        // binding `coder_asid`) must be a no-op rather than selecting `""`.
+        s.open_session_on("local", "   ");
+        assert!(s.selected.is_none());
+
+        let mut lead = session_fixture("lead-1");
+        lead.title = "Verify pagination fixes".into();
+        let bot = session_fixture("bot-1");
+        let reviewer = session_fixture("rev-1");
+        s.sessions = vec![lead.clone(), bot.clone(), reviewer.clone()];
+        s.remember_subagent_context("bot-1", Some("lead-1"));
+
+        let mut run = orchestration::MaoRun {
+            id: "o_run_1".into(),
+            computer: "local".into(),
+            goal: "Verify pagination fixes".into(),
+            coder_asid: "lead-1".into(),
+            reviewer_asid: Some("rev-1".into()),
+            phase: orchestration::MaoPhase::Coding { round: 1 },
+            created_ms: 10,
+            rev: 1,
+            ..Default::default()
+        };
+        s.orchestration.runs.push(run.clone());
+
+        // Delegated Bot, Shepherd Review child, and mid-run Shepherd Lead must all suppress Finished.
+        assert!(s.should_suppress_session_completion_notice("local", "bot-1", Some(&bot)));
+        assert!(s.should_suppress_session_completion_notice("local", "rev-1", Some(&reviewer)));
+        assert!(s.should_suppress_session_completion_notice("local", "lead-1", Some(&lead)));
+
+        // Once the Shepherd run finishes (`Approved`) and its cooldown is not active,
+        // ordinary follow-up turns in `lead-1` are no longer suppressed.
+        run.phase = orchestration::MaoPhase::Approved {
+            round: 1,
+            summary: String::new(),
+        };
+        s.orchestration.runs[0] = run;
+        assert!(!s.should_suppress_session_completion_notice("local", "lead-1", Some(&lead)));
+
+        // When a Shepherd run enters `needs_you` live (not initial list seed), a warning toast is raised,
+        // and moving back to active (`Coding`) withdraws that toast.
+        let run_coding = serde_json::json!({
+            "run": {
+                "id": "o_live_2",
+                "rev": 1,
+                "created_ms": 20,
+                "request": { "goal": "Ship Grok effort fix", "cwd": "/project", "coordinator": "grok", "reviewer": { "agent": "codex" } },
+                "state": { "coder_asid": "", "coder_agent": "grok", "mao_phase": "coding" },
+                "attention": { "state": "working", "line": "Working", "actions": ["pause"], "code": "working", "params": {} }
+            }
+        });
+        orchestration::on_gateway_orchestration(&mut s, "local", 9001, Ok(run_coding));
+        assert!(s.toasts.is_empty());
+
+        let run_needs_you = serde_json::json!({
+            "run": {
+                "id": "o_live_2",
+                "rev": 2,
+                "created_ms": 20,
+                "request": { "goal": "Ship Grok effort fix", "cwd": "/project", "coordinator": "grok", "reviewer": { "agent": "codex" } },
+                "state": { "coder_asid": "", "coder_agent": "grok", "mao_phase": "failed" },
+                "attention": { "state": "needs_you", "line": "Verification failed: check exited 1", "actions": ["retry_item"], "code": "item_failed", "params": {} }
+            }
+        });
+        orchestration::on_gateway_orchestration(&mut s, "local", 9002, Ok(run_needs_you));
+        assert_eq!(s.toasts.len(), 1);
+        assert_eq!(
+            s.toasts[0].target.as_deref(),
+            Some("mao-run:local:o_live_2")
+        );
+
+        let run_resumed = serde_json::json!({
+            "run": {
+                "id": "o_live_2",
+                "rev": 3,
+                "created_ms": 20,
+                "request": { "goal": "Ship Grok effort fix", "cwd": "/project", "coordinator": "grok", "reviewer": { "agent": "codex" } },
+                "state": { "coder_asid": "", "coder_agent": "grok", "mao_phase": "coding" },
+                "attention": { "state": "working", "line": "Working", "actions": ["pause"], "code": "working", "params": {} }
+            }
+        });
+        orchestration::on_gateway_orchestration(&mut s, "local", 9003, Ok(run_resumed));
+        assert!(
+            s.toasts.is_empty(),
+            "leaving needs_you must withdraw its warning toast"
+        );
+
+        // Fallback lookup in `on_fleet_attention` finds session metadata in `s.sessions` even when `Change.info` is empty.
+        s.apply_updates(vec![Update::FleetAttention(Box::new(Change {
+            computer: "local".into(),
+            pending: vec![],
+            raised: vec![Attention {
+                asid: "lead-1".into(),
+                kind: AttentionKind::Question,
+                summary: None,
+            }],
+            info: HashMap::new(),
+        }))]);
+        assert!(
+            s.toasts.iter().any(|t| t.title.contains("Verify pagination fixes")),
+            "session title must fall back to UiState.sessions when Ledger.info lacks SessionUpdated"
+        );
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! computer's Bots, and the editor for one of them.
 
 use super::bots::{
-    self, clean_line, Draft, DraftError, Listing, MaoBot, MaoBotSpec, MAX_FALLBACK, MAX_NAME_CHARS,
-    MAX_ROLE_CHARS,
+    self, clean_line, CropAnchor, Draft, DraftError, Listing, MaoBot, MaoBotSpec, MAX_FALLBACK,
+    MAX_NAME_CHARS, MAX_ROLE_CHARS,
 };
 use super::*;
 use rune_kit::TextArea;
@@ -197,7 +197,7 @@ fn picker(
             current: current_model.as_ref(),
             allow_agent_default: true,
             agent_default_selected: current.is_some_and(|c| c.agent == agent && c.model.is_none()),
-            toggle_active_variant: key == MODEL_MENU,
+            toggle_active_variant: true,
         },
         move |s, aid| {
             ensure_reviewer_catalog(s, &aid);
@@ -233,7 +233,7 @@ fn bot_row(s: &UiState, k: &Kit, bot: &MaoBot, busy: bool) -> El {
         .center_y()
         .radius(k.radius.md)
         .fill(k.c.layer_02)
-        .child(agents::mark(&bot.spec.agent, 14.0, s.dark))
+        .child(bots::bot_avatar_circle(s, k, bot, 22.0))
         .child(
             text(clean_line(&bot.name, SHOWN_NAME))
                 .font(k.ty.small_medium)
@@ -251,6 +251,7 @@ fn bot_row(s: &UiState, k: &Kit, bot: &MaoBot, busy: bool) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
+        .child(agents::mark(&bot.spec.agent, 12.0, s.dark))
         .child(
             text(spec_label(s, &bot.spec))
                 .font(k.ty.small)
@@ -258,6 +259,13 @@ fn bot_row(s: &UiState, k: &Kit, bot: &MaoBot, busy: bool) -> El {
                 .single_line()
                 .truncate(),
         )
+        .child(if bot.default_shepherd {
+            Badge::new("Shepherd")
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+        } else {
+            el()
+        })
         .child(
             Button::new(tr_ref(language, "Edit"))
                 .variant(ButtonVariant::GhostMuted)
@@ -426,6 +434,234 @@ fn editor(s: &UiState, k: &Kit, layer: &mut Vec<El>, draft: &Draft) -> El {
             .key("settings-bot-save"),
         );
 
+    let shown_comp = shown_computer(s);
+    let lacks_avatars = super::gateway_lacks_bot_avatars(s, &shown_comp);
+    let has_active_avatar =
+        draft.pending_avatar.is_some() || (!draft.remove_avatar && draft.existing_avatar.is_some());
+    let mut avatar_controls = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(bots::draft_avatar_preview(s, k, draft, 40.0));
+    if lacks_avatars {
+        avatar_controls = avatar_controls.child(
+            text(tr_ref(language, "Update Gateway to customize Bot avatars"))
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        );
+    } else {
+        avatar_controls = avatar_controls.child(
+            Button::new(if has_active_avatar {
+                tr_ref(language, "Replace avatar…")
+            } else {
+                tr_ref(language, "Choose avatar…")
+            })
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .disabled(draft.saving)
+            .on_press(|_: &mut UiState| crate::platform::dialogs::choose_bot_avatar())
+            .build(k)
+            .key("settings-bot-avatar-choose"),
+        );
+        if has_active_avatar {
+            avatar_controls = avatar_controls
+                .child(
+                    Button::new(tr_ref(language, "Top"))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(draft.saving)
+                        .on_press(|s: &mut UiState| bots::set_draft_crop_anchor(s, CropAnchor::Top))
+                        .build(k)
+                        .key("settings-bot-avatar-crop-top"),
+                )
+                .child(
+                    Button::new(tr_ref(language, "Center"))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(draft.saving)
+                        .on_press(|s: &mut UiState| {
+                            bots::set_draft_crop_anchor(s, CropAnchor::Center)
+                        })
+                        .build(k)
+                        .key("settings-bot-avatar-crop-center"),
+                )
+                .child(
+                    Button::new(tr_ref(language, "Bottom"))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(draft.saving)
+                        .on_press(|s: &mut UiState| {
+                            bots::set_draft_crop_anchor(s, CropAnchor::Bottom)
+                        })
+                        .build(k)
+                        .key("settings-bot-avatar-crop-bottom"),
+                )
+                .child(
+                    Button::new(tr_ref(language, "Zoom +"))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(draft.saving)
+                        .on_press(|s: &mut UiState| bots::zoom_draft_crop(s, -0.15))
+                        .build(k)
+                        .key("settings-bot-avatar-zoom-in"),
+                )
+                .child(
+                    Button::new(tr_ref(language, "Zoom −"))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(draft.saving)
+                        .on_press(|s: &mut UiState| bots::zoom_draft_crop(s, 0.15))
+                        .build(k)
+                        .key("settings-bot-avatar-zoom-out"),
+                )
+                .child(
+                    Button::new(tr_ref(language, "Remove avatar"))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(draft.saving)
+                        .on_press(bots::remove_draft_avatar)
+                        .build(k)
+                        .key("settings-bot-avatar-remove"),
+                );
+        }
+    }
+
+    let preset_row = if lacks_avatars {
+        el()
+    } else {
+        let active_preset = bots::active_draft_preset_id(s, draft).map(str::to_string);
+        let mut row_el = row()
+            .key("settings-bot-preset-row")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(tr_ref(language, "Companions"))
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint),
+            );
+        for preset in super::bot_presets::presets() {
+            let pid = preset.id;
+            let remote = s
+                .orchestration
+                .bots
+                .catalog_avatars
+                .iter()
+                .find(|item| item.entry.id == pid);
+            let bytes = remote.map_or(&preset.webp, |r| &r.bytes);
+            let raw_label = remote.map_or(preset.label, |r| r.entry.name.as_str());
+            let selected = active_preset.as_deref() == Some(pid);
+            let label = tr(language, raw_label);
+            let thumb = bots::avatar_choice_circle(s, k, bytes, raw_label, 30.0, selected);
+            let btn = if draft.saving {
+                thumb.opacity(0.5)
+            } else {
+                k.interactive(thumb)
+                    .cursor(rune::Cursor::Pointer)
+                    .role("button")
+                    .label(label.clone())
+                    .help(label)
+                    .on_press(move |s: &mut UiState| bots::pick_preset_avatar(s, pid))
+            };
+            row_el = row_el.child(btn.key(format!("settings-bot-preset-{pid}")));
+        }
+        for remote in s.orchestration.bots.catalog_avatars.iter().filter(|item| {
+            !super::bot_presets::presets()
+                .iter()
+                .any(|p| p.id == item.entry.id)
+        }) {
+            let pid = remote.entry.id.clone();
+            let selected = active_preset.as_deref() == Some(pid.as_str());
+            let label = tr(language, &remote.entry.name);
+            let thumb =
+                bots::avatar_choice_circle(s, k, &remote.bytes, &remote.entry.name, 30.0, selected);
+            let click_id = pid.clone();
+            let btn = if draft.saving {
+                thumb.opacity(0.5)
+            } else {
+                k.interactive(thumb)
+                    .cursor(rune::Cursor::Pointer)
+                    .role("button")
+                    .label(label.clone())
+                    .help(label)
+                    .on_press(move |s: &mut UiState| bots::pick_preset_avatar(s, &click_id))
+            };
+            row_el = row_el.child(btn.key(format!("settings-bot-preset-{pid}")));
+        }
+        if s.orchestration.bots.catalog_loading {
+            row_el = row_el.child(
+                text(tr_ref(language, "Loading…"))
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint),
+            );
+        } else if s.orchestration.bots.catalog_failed {
+            row_el = row_el.child(
+                Button::new(tr_ref(language, "Try again"))
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut UiState| bots::ensure_avatar_catalog_loaded(s, true))
+                    .build(k)
+                    .key("settings-bot-catalog-retry"),
+            );
+        }
+        row_el
+    };
+
+    let mode_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(tr_ref(language, "Default mode"))
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        )
+        .child(
+            Button::new(tr_ref(language, "Solo"))
+                .variant(if !draft.default_shepherd {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(ControlSize::Small)
+                .disabled(draft.saving)
+                .on_press(|s: &mut UiState| {
+                    if let Some(d) = draft_mut(s) {
+                        d.default_shepherd = false;
+                    }
+                })
+                .build(k)
+                .key("settings-bot-mode-solo"),
+        )
+        .child(
+            Button::new(tr_ref(language, "Shepherd Lead"))
+                .variant(if draft.default_shepherd {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(ControlSize::Small)
+                .disabled(draft.saving)
+                .on_press(|s: &mut UiState| {
+                    if let Some(d) = draft_mut(s) {
+                        d.default_shepherd = true;
+                    }
+                })
+                .build(k)
+                .key("settings-bot-mode-shepherd"),
+        )
+        .child(
+            text(tr_ref(
+                language,
+                "You can still switch Shepherd on or off in any session.",
+            ))
+            .font(k.ty.caption())
+            .color(k.c.text_faint),
+        );
+
     col()
         .key(format!(
             "settings-bot-editor-{}",
@@ -438,6 +674,9 @@ fn editor(s: &UiState, k: &Kit, layer: &mut Vec<El>, draft: &Draft) -> El {
         .radius(k.radius.md)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_weak)
+        .child(avatar_controls)
+        .child(preset_row)
+        .child(mode_row)
         .child(
             row()
                 .w_full()
@@ -547,9 +786,21 @@ pub(super) fn section(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("Bots")
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base),
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(crate::ui::art::bots_section_emblem(
+                                    s,
+                                    18.0,
+                                    [160.0, 36.0],
+                                    15.0,
+                                    k.c.text_base,
+                                ))
+                                .child(
+                                    text("Bots")
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base),
+                                ),
                         )
                         .child(
                             text(tr_ref(

@@ -78,6 +78,12 @@ pub enum UiAction {
     ImagePasted(Vec<u8>),
     /// A `.muqun-theme` file came back from Settings → Themes → Import file.
     ThemeFilePicked(std::path::PathBuf),
+    /// An avatar image file came back from Settings → Agents → Bots → Choose avatar.
+    BotAvatarFilePicked(std::path::PathBuf),
+    /// The remote Bot avatar catalog finished loading and verifying.
+    BotAvatarCatalogLoaded(
+        Result<Vec<crate::ui::orchestration::bot_presets::LoadedCatalogAvatar>, String>,
+    ),
     PluginFilePicked(std::path::PathBuf),
     /// Files came back from the attach dialog.
     FilesPicked(Vec<std::path::PathBuf>),

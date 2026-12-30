@@ -70,7 +70,7 @@ pub(crate) struct Plumbing {
 /// Whether `text` is a gateway-written silent cross-session agent message or
 /// idle-completion notice (`<muqun-agent-message ...>` or `<muqun-agent-notice ...>`),
 /// optionally followed by `<muqun-tools>` discovery briefing.
-pub(crate) fn is_agent_message_envelope(text: &str) -> bool {
+pub fn is_agent_message_envelope(text: &str) -> bool {
     let body = crate::mcp::inject::without_discovery_briefing(text).trim_start();
     body.starts_with("<muqun-agent-message ")
         || body.starts_with("<muqun-agent-message>")

@@ -23,7 +23,9 @@ pub(crate) mod workspace;
 
 use kernel::types::{Gates, Hold, Item, Outgoing, Requirement};
 pub(crate) use routes::{mount, spawn_reconciler};
-pub(crate) use store::{all_session_parents, record_session_parent, MIGRATION};
+pub(crate) use store::{
+    all_session_parents, record_session_parent, superseded_attempt_sessions, MIGRATION,
+};
 pub(crate) const CAPABILITY: &str = "agent_orchestration_preview_v1";
 pub(crate) const POOL_CAPABILITY: &str = "agent_orchestration_pool_v1";
 pub(crate) const ROUTER_CAPABILITY: &str = "agent_orchestration_router_v1";
@@ -44,6 +46,9 @@ pub(crate) const SETTINGS_CAPABILITY: &str = "agent_orchestration_settings_v1";
 /// A start without `coordinator` is routed by the gateway (`routed`), and
 /// `POST /api/orchestrations/{id}/requirement` hands a running run more work.
 pub(crate) const INTAKE_CAPABILITY: &str = "agent_orchestration_intake_v1";
+/// `Start.strict_preferred_coordinator` and `Start.machine` strictly pin a
+/// handover target without silently falling back to another pool candidate.
+pub(crate) const STRICT_HANDOVER_CAPABILITY: &str = "agent_orchestration_strict_handover_v1";
 /// `GET`/`PUT /api/orchestrations/sessions/{asid}` and the
 /// `orchestration.settings` frame that names a session.
 pub(crate) const SESSION_SWITCH_CAPABILITY: &str = "agent_orchestration_session_switch_v1";
@@ -75,6 +80,17 @@ pub(crate) struct Start {
     coordinator: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preferred_coordinator: Option<String>,
+    /// When `true` (explicit session handover), `preferred_coordinator` +
+    /// `model` + `machine` (local when `None`) are pinned strictly: Gateway
+    /// refuses with `coordinator_unavailable` instead of copying another
+    /// computer from `shepherd_pool` or failing over to a different Lead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) strict_preferred_coordinator: bool,
+    /// Optional Named Bot (`b_...` id or Bot name) leading this orchestration
+    /// run: fills model/fallbacks from the Bot when unset, injects the Bot's
+    /// role persona, and associates the session with the Bot's identity/avatar.
+    #[serde(default, alias = "bot", skip_serializing_if = "Option::is_none")]
+    pub(crate) bot_id: Option<String>,
     model: Option<String>,
     variant: Option<String>,
     #[serde(default)]
@@ -369,6 +385,15 @@ pub fn is_quota_or_capacity_error(text: &str) -> bool {
     if contains_http_429_token(&lower) {
         return true;
     }
+    if ((lower.contains("hit your ")
+        || lower.contains("reached your ")
+        || lower.contains("exceeded your "))
+        && lower.contains(" limit"))
+        || lower.contains(" limit · resets ")
+        || lower.contains(" limit - resets ")
+    {
+        return true;
+    }
     const PATTERNS: &[&str] = &[
         "rate limit",
         "rate_limit",
@@ -381,7 +406,14 @@ pub fn is_quota_or_capacity_error(text: &str) -> bool {
         "quota",
         "insufficient_quota",
         "usage limit",
+        "usage_limit_reached",
         "limit reached",
+        "cc_cli_limit_message",
+        "weekly limit",
+        "daily limit",
+        "monthly limit",
+        "session limit",
+        "plan limit",
         "out of credits",
         "no credits",
         "credit balance",
@@ -574,6 +606,32 @@ pub(crate) fn is_grok_limit_bucket(id: &str) -> bool {
     id.eq_ignore_ascii_case("grok") || id.eq_ignore_ascii_case("cursor")
 }
 
+pub(crate) fn is_claude_limit_bucket(id: &str) -> bool {
+    id.eq_ignore_ascii_case("claude")
+}
+
+/// Whether a Claude rate window (`five_hour`, `seven_day`, `seven_day_<model>`, …)
+/// governs `target_model`. Account-wide windows govern every model, while any
+/// `<window>_<tier>` model window governs only models matching `<tier>` without
+/// hardcoding any specific model list.
+fn claude_window_applies(window_id: &str, target_model: Option<&str>) -> bool {
+    let wid = window_id.trim().to_ascii_lowercase();
+    let tier = wid
+        .strip_prefix("seven_day_")
+        .or_else(|| wid.strip_prefix("five_hour_"));
+    let Some(tier) = tier else {
+        return true;
+    };
+    if matches!(tier, "oauth_apps" | "cowork" | "overage_included" | "all") {
+        return true;
+    }
+    let Some(model) = target_model else {
+        return false;
+    };
+    let bare = bare_model_name(model).to_ascii_lowercase();
+    !bare.is_empty() && bare != "default" && (bare.contains(tier) || tier.contains(&bare))
+}
+
 fn bucket_exhausted_reason(
     limit: &crate::agents::domain::account_limits::AccountLimit,
 ) -> Option<String> {
@@ -621,8 +679,12 @@ fn bucket_exhausted_reason_for_model(
         return Some("account credits exhausted".into());
     }
     let is_grok_bucket = is_grok_limit_bucket(&limit.id);
+    let is_claude_bucket = is_claude_limit_bucket(&limit.id);
     for w in &limit.windows {
         if is_grok_bucket && !grok_window_applies(&w.id, target_model) {
+            continue;
+        }
+        if is_claude_bucket && !claude_window_applies(&w.id, target_model) {
             continue;
         }
         let label = w.label.as_deref().unwrap_or(&w.id);
@@ -725,7 +787,27 @@ pub fn account_limits_min_remaining_pct(
             None => clamped,
         });
     };
+    let target_bare = target_model
+        .map(bare_model_name)
+        .filter(|m| !m.is_empty())
+        .map(str::to_ascii_lowercase);
     for limit in &limits.limits {
+        let model_scoped = limit
+            .model_id
+            .as_deref()
+            .map(bare_model_name)
+            .filter(|m| !m.is_empty());
+        if let Some(limit_model) = model_scoped {
+            let lm = limit_model.to_ascii_lowercase();
+            let Some(ref target) = target_bare else {
+                continue;
+            };
+            if target == "default"
+                || (lm != *target && !lm.contains(target.as_str()) && !target.contains(&lm))
+            {
+                continue;
+            }
+        }
         if let Some(group) = target_model.and_then(antigravity_model_group) {
             if let Some(bg) = antigravity_bucket_group(&limit.id) {
                 if bg != group {
@@ -741,8 +823,12 @@ pub fn account_limits_min_remaining_pct(
             observe(pct);
         }
         let is_grok_bucket = is_grok_limit_bucket(&limit.id);
+        let is_claude_bucket = is_claude_limit_bucket(&limit.id);
         for w in &limit.windows {
             if is_grok_bucket && !grok_window_applies(&w.id, target_model) {
+                continue;
+            }
+            if is_claude_bucket && !claude_window_applies(&w.id, target_model) {
                 continue;
             }
             if w.unit.eq_ignore_ascii_case("percent") {
@@ -855,14 +941,20 @@ pub fn is_account_limits_exhausted(
             .as_deref()
             .map(bare_model_name)
             .filter(|m| !m.is_empty());
-        if let (Some(limit_model), Some(target)) = (model_scoped, target_bare.as_deref()) {
+        if let Some(limit_model) = model_scoped {
             let lm = limit_model.to_ascii_lowercase();
-            if lm != target && !lm.contains(target) && !target.contains(&lm) {
+            let Some(ref target) = target_bare else {
+                continue;
+            };
+            if target == "default"
+                || (lm != *target && !lm.contains(target.as_str()) && !target.contains(&lm))
+            {
                 continue;
             }
         }
         let is_grok_split = is_grok_limit_bucket(&limit.id) && target_model.is_some();
-        let agent_wide = model_scoped.is_none() && !is_grok_split;
+        let is_claude_split = is_claude_limit_bucket(&limit.id) && target_model.is_some();
+        let agent_wide = model_scoped.is_none() && !is_grok_split && !is_claude_split;
         if let Some(reason) = bucket_exhausted_reason_for_model(limit, target_model) {
             return Some((reason, agent_wide));
         }
@@ -970,6 +1062,88 @@ pub(crate) async fn run_led_by(
             run.state.mao_phase == Phase::Cancelled,
         )
     })
+}
+
+/// Summary of an orchestration run's user-facing notification state.
+#[derive(Clone, Debug)]
+pub(crate) struct RunPushOutcome {
+    pub run_id: String,
+    pub state: &'static str,
+    pub line: String,
+    pub coder_asid: String,
+    pub agent_id: String,
+    pub goal: String,
+    pub coder_summary: Option<String>,
+}
+
+fn run_lead_asid(run: &Run) -> String {
+    run.state
+        .coder_asid
+        .as_deref()
+        .or(run.request.asid.as_deref())
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn run_lead_agent(run: &Run) -> String {
+    run.effective_coder().agent.trim().to_owned()
+}
+
+fn run_attention_snapshot(run: &Run) -> attention::Attention {
+    attention::of_state(&run.state, false, 0)
+}
+
+/// Seed existing orchestration run states at push-watcher startup so historical
+/// finished or blocked runs are not re-pushed on reboot.
+pub(crate) async fn seed_run_push_states(
+    state: &crate::AppState,
+) -> std::collections::HashMap<String, &'static str> {
+    let mut out = std::collections::HashMap::new();
+    if let Ok(runs) = store::list(&state.db).await {
+        for run in runs {
+            let att = run_attention_snapshot(&run);
+            out.insert(run.id, att.state);
+        }
+    }
+    out
+}
+
+/// Read the latest user-facing push state for orchestration `run_id`.
+pub(crate) async fn read_run_push_outcome(
+    state: &crate::AppState,
+    run_id: &str,
+) -> Option<RunPushOutcome> {
+    let run = store::read(&state.db, run_id.to_owned()).await.ok()??;
+    let att = run_attention_snapshot(&run);
+    Some(RunPushOutcome {
+        run_id: run.id.clone(),
+        state: att.state,
+        line: att.line,
+        coder_asid: run_lead_asid(&run),
+        agent_id: run_lead_agent(&run),
+        goal: run.request.goal.clone(),
+        coder_summary: run.state.coder_summary.clone(),
+    })
+}
+
+/// Whether a raw per-turn `"Agent done"` notification on `asid` must be
+/// suppressed because `asid` is either a non-Lead Shepherd child session
+/// (`Review` / `Verification` / `Advisor` / `Bot`) or a Shepherd Lead pausing
+/// mid-run while Shepherd is still working, waiting on Bots/quota, paused, or
+/// blocked in `needs_you` (where Shepherd's run watcher owns user notification).
+pub(crate) async fn suppresses_session_turn_completion(
+    state: &crate::AppState,
+    asid: &str,
+) -> bool {
+    if store::is_non_lead_run_session(&state.db, asid).await {
+        return true;
+    }
+    let Ok(Some(run)) = store::latest_for_caller(&state.db, Some(asid), None).await else {
+        return false;
+    };
+    let att = run_attention_snapshot(&run);
+    !matches!(att.state, "done" | "cancelled")
 }
 
 /// How long one reading of a workspace's version may take before it counts

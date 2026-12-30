@@ -179,7 +179,7 @@ pub fn probe_line(language: Language, name: &str, probe: &FileProbe) -> String {
     let template = match probe {
         FileProbe::Found { .. } => "Found on {computers}.",
         FileProbe::Missing => "Not found on {computers}.",
-        FileProbe::TooLarge => "On {computers}, but too large to open (over 25 MB).",
+        FileProbe::TooLarge => "On {computers}, but too large to open.",
         FileProbe::Busy => "{computers} was busy. Try again.",
         FileProbe::Unreachable => "{computers} could not be reached.",
         FileProbe::Unsupported => {

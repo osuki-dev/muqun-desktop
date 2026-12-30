@@ -374,16 +374,10 @@ pub(crate) async fn admit(
     remote: bool,
 ) -> Result<Option<String>, Refusal> {
     let Some(standing) = standing(state, caller, caller_asid, parent_task_id).await else {
-        if spec.purpose == WorkPurpose::Review {
-            return Err(Refusal::Pool(PoolRefusal::new(
-                PoolReason::Unplaced,
-                "Review delegation requires an active Shepherd run and its configured strong pool"
-                    .into(),
-            )));
-        }
-        // A person can continue the Lead's conversation after a run ends.
-        // Its next delegation is ordinary work, but the saved Bot selection
-        // still applies; stale model arguments in its context are not settings.
+        // A person can continue the Lead's conversation after a run ends (or in
+        // an ordinary Lead conversation without an active Shepherd run).
+        // `WorkPurpose::Review` selects from the configured `shepherd_pool`,
+        // while ordinary work selects from `agent_pool`.
         let current = super::pools::for_caller(&state.db, caller_asid, parent_task_id)
             .await
             .map_err(|_| {
@@ -392,6 +386,55 @@ pub(crate) async fn admit(
                     "Current Bot settings could not be read; no Bot was started".into(),
                 ))
             })?;
+        if spec.purpose == WorkPurpose::Review {
+            if current.shepherd_pool.is_empty() {
+                if current.rev > 0 || request.agent_id.is_none() {
+                    return Err(Refusal::Pool(PoolRefusal::new(
+                        PoolReason::Unplaced,
+                        "Review requires a configured Shepherd pool; no coding Bot was started"
+                            .into(),
+                    )));
+                }
+                return Ok(None);
+            }
+            let here = Here::of(state);
+            let health =
+                super::candidates::probe_specs(state, current.shepherd_pool.clone(), false).await;
+            let pool = &current.shepherd_pool;
+            let req_agent = normalized_opt(request.agent_id.as_deref());
+            let req_model = normalized_opt(request.model.as_deref());
+            let matches_request = |entry: &&ReviewerSpec| -> bool {
+                req_agent.is_none_or(|agent| agent.eq_ignore_ascii_case(&entry.agent))
+                    && req_model.is_none_or(|model| {
+                        entry
+                            .model
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case(model))
+                    })
+                    && here.bound(entry).allows(remote, request.machine.as_deref())
+            };
+            let usable: Vec<&ReviewerSpec> = super::candidates::usable_in_order(pool, &health, &[])
+                .into_iter()
+                .filter(matches_request)
+                .collect();
+            let selected = usable
+                .into_iter()
+                .next()
+                .or_else(|| pool.iter().find(matches_request))
+                .ok_or_else(|| {
+                    Refusal::Pool(PoolRefusal::new(
+                        PoolReason::Unplaced,
+                        "No matching model in the Shepherd pool is available for review; no coding Bot was started"
+                            .into(),
+                    ))
+                })?;
+            request.agent_id = Some(selected.agent.clone());
+            request.model = selected.model.clone();
+            if request.variant.is_none() {
+                request.variant = selected.variant.clone();
+            }
+            return Ok(None);
+        }
         if current.rev > 0 {
             let here = Here::of(state);
             let health =
@@ -480,20 +523,20 @@ pub(crate) async fn admit(
                 )));
             }
             review_run.request.shepherd_pool.retain(|spec| {
-                !run.state
-                    .exhausted_candidates
-                    .contains(&candidate_key(spec))
-                    && run
+                let live_status = run.state.route_decision.as_ref().and_then(|decision| {
+                    decision
+                        .candidates
+                        .iter()
+                        .find(|status| candidate_key(&status.spec) == candidate_key(spec))
+                });
+                let recovered = live_status
+                    .is_some_and(|s| s.is_usable() && s.remaining_pct.is_some_and(|pct| pct > 0));
+                (recovered
+                    || !run
                         .state
-                        .route_decision
-                        .as_ref()
-                        .and_then(|decision| {
-                            decision
-                                .candidates
-                                .iter()
-                                .find(|status| candidate_key(&status.spec) == candidate_key(spec))
-                        })
-                        .is_none_or(|status| status.is_usable())
+                        .exhausted_candidates
+                        .contains(&candidate_key(spec)))
+                    && live_status.is_none_or(|status| status.is_usable())
             });
             if review_run.request.shepherd_pool.is_empty() {
                 return Err(Refusal::Pool(PoolRefusal::new(
@@ -623,6 +666,124 @@ pub(crate) async fn fallback_pool_entries(
         }
     }
     ordered
+}
+
+/// When an automatic pool-selected delegation (`agent_id` and `model` omitted)
+/// skips the #1 configured pool entry for `(spec.purpose, machine, remote)` and
+/// falls back to another candidate, return a structured explanation so the Lead
+/// immediately sees why its preferred pool entry was bypassed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pool_fallback_json(
+    state: &AppState,
+    run_id: Option<&str>,
+    caller_asid: Option<&str>,
+    parent_task_id: Option<&str>,
+    machine: Option<&str>,
+    spec: &WorkSpec,
+    remote: bool,
+    effective_agent: Option<&str>,
+    effective_model: Option<&str>,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let eff_agent = normalized_opt(effective_agent)?;
+    let here = Here::of(state);
+    let req_machine = normalized_machine(machine);
+    let (primary_pool, run_exhausted): (Vec<ReviewerSpec>, Vec<String>) = if let Some(rid) = run_id
+    {
+        let (shepherd, agent) = current_pools_of_run(state, rid).await.unwrap_or_default();
+        let exhausted = store::read(&state.db, rid.to_owned())
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.state.exhausted_candidates)
+            .unwrap_or_default();
+        let pool = if spec.purpose == WorkPurpose::Review || agent.is_empty() {
+            shepherd
+        } else {
+            agent
+        };
+        (pool, exhausted)
+    } else {
+        let saved = super::pools::for_caller(&state.db, caller_asid, parent_task_id)
+            .await
+            .ok()?;
+        let pool = if spec.purpose == WorkPurpose::Review || saved.agent_pool.is_empty() {
+            saved.shepherd_pool
+        } else {
+            saved.agent_pool
+        };
+        (pool, Vec::new())
+    };
+    let allows_machine = |entry: &ReviewerSpec| -> bool {
+        match here.bound(entry) {
+            Bound::Anywhere => !remote,
+            bound => bound.allows(remote, req_machine),
+        }
+    };
+    let preferred = primary_pool.into_iter().find(allows_machine)?;
+    let agent_matches = preferred.agent.eq_ignore_ascii_case(eff_agent);
+    let model_matches = match (
+        normalized_opt(preferred.model.as_deref()),
+        normalized_opt(effective_model),
+    ) {
+        (Some(pm), Some(em)) => model_id_matches(pm, em),
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    if agent_matches && model_matches {
+        return None;
+    }
+    let probed = super::candidates::probe_specs(
+        state,
+        vec![preferred.clone()],
+        spec.purpose == WorkPurpose::Review,
+    )
+    .await;
+    let status = probed.first();
+    let reason = if let Some(st) = status {
+        if !st.is_usable() {
+            st.reason.clone().unwrap_or_else(|| st.health.clone())
+        } else if run_exhausted.contains(&candidate_key(&preferred))
+            && !st.remaining_pct.is_some_and(|pct| pct > 0)
+        {
+            "exhausted_in_run".to_owned()
+        } else if st.standing() == super::candidates::Health::Low {
+            format!("low_remaining_quota ({}%)", st.remaining_pct.unwrap_or(0))
+        } else {
+            st.reason
+                .clone()
+                .unwrap_or_else(|| "model_or_variant_unavailable".to_owned())
+        }
+    } else if run_exhausted.contains(&candidate_key(&preferred)) {
+        "exhausted_in_run".to_owned()
+    } else {
+        "unavailable".to_owned()
+    };
+    let pref_desc = match normalized_opt(preferred.model.as_deref()) {
+        Some(m) => format!("{} ({m})", preferred.agent),
+        None => preferred.agent.clone(),
+    };
+    let sel_desc = match normalized_opt(effective_model) {
+        Some(m) => format!("{eff_agent} ({m})"),
+        None => eff_agent.to_owned(),
+    };
+    let mut out = json!({
+        "preferred_agent": preferred.agent,
+        "preferred_model": preferred.model,
+        "selected_agent": eff_agent,
+        "selected_model": effective_model,
+        "reason": reason,
+        "message": format!(
+            "Preferred pool entry {pref_desc} was unavailable ({reason}); routed to {sel_desc}."
+        ),
+    });
+    if let Some(st) = status {
+        out["preferred_health"] = json!(st.health);
+        if let Some(pct) = st.remaining_pct {
+            out["preferred_remaining_pct"] = json!(pct);
+        }
+    }
+    Some(out)
 }
 
 fn compact_overview_preview(raw: &str, max_lines: usize, max_chars: usize) -> String {
@@ -925,9 +1086,15 @@ pub(crate) async fn run_overview_json(
         if let Some(u) = usage {
             entry["usage"] = u;
         }
-        if let Some(act) =
-            crate::tasks::service::session_activity_json(state, &view.binding, view.state, start_ms)
-                .await
+        if let Some(act) = crate::tasks::service::session_activity_json(
+            state,
+            Some(&TaskId(view.task_id.clone())),
+            &view.binding,
+            view.state,
+            None,
+            start_ms,
+        )
+        .await
         {
             if let Some(tool_ms) = act.get("last_tool_call_ms").filter(|v| !v.is_null()) {
                 entry["last_tool_call_ms"] = tool_ms.clone();
@@ -1296,10 +1463,19 @@ fn apply_pool_defaults_for_tier(
         }
     };
 
-    let is_exhausted = |spec: &ReviewerSpec| {
+    let live_recovered = |spec: &ReviewerSpec| {
         run.state
-            .exhausted_candidates
-            .contains(&candidate_key(spec))
+            .worker_statuses
+            .iter()
+            .find(|s| candidate_key(&s.spec) == candidate_key(spec))
+            .is_some_and(|s| s.is_usable() && s.remaining_pct.is_some_and(|pct| pct > 0))
+    };
+    let is_exhausted = |spec: &ReviewerSpec| {
+        (!live_recovered(spec)
+            && run
+                .state
+                .exhausted_candidates
+                .contains(&candidate_key(spec)))
             || run
                 .state
                 .worker_statuses
@@ -1310,10 +1486,11 @@ fn apply_pool_defaults_for_tier(
     let mut worker_specs: Vec<&ReviewerSpec> = Vec::new();
     for status in &run.state.worker_statuses {
         if status.is_usable()
-            && !run
-                .state
-                .exhausted_candidates
-                .contains(&candidate_key(&status.spec))
+            && (status.remaining_pct.is_some_and(|pct| pct > 0)
+                || !run
+                    .state
+                    .exhausted_candidates
+                    .contains(&candidate_key(&status.spec)))
             && machine_matches(&status.spec)
         {
             worker_specs.push(&status.spec);
@@ -1764,6 +1941,8 @@ pub(crate) mod test_runs {
             cwd: "/work".into(),
             coordinator: "opencode".into(),
             preferred_coordinator: None,
+            strict_preferred_coordinator: false,
+            bot_id: None,
             model: None,
             variant: None,
             asid: None,
@@ -1819,6 +1998,8 @@ mod worker_pool_defaults_tests {
             cwd: "/work".into(),
             coordinator: "codex".into(),
             preferred_coordinator: None,
+            strict_preferred_coordinator: false,
+            bot_id: None,
             model: Some("openai/gpt-6.2-sol".into()),
             variant: Some("xhigh".into()),
             asid: None,
@@ -1947,6 +2128,39 @@ mod worker_pool_defaults_tests {
         apply_worker_pool_defaults_from_run(&run, &mut req, false);
         assert_eq!(req.agent_id.as_deref(), Some("claude"));
         assert_eq!(req.model.as_deref(), Some("claude/default"));
+
+        // Once the live quota window resets (`remaining_pct > 0` and healthy),
+        // the stale `exhausted_candidates` entry is ignored and `opencode` is
+        // chosen again as the #1 preferred pool entry.
+        run.state.worker_statuses = vec![
+            crate::orchestration::candidates::CandidateStatus {
+                spec: first_opencode,
+                health: "healthy".into(),
+                reason: None,
+                remaining_pct: Some(61),
+                resets_at_ms: None,
+            },
+            crate::orchestration::candidates::CandidateStatus {
+                spec: ReviewerSpec {
+                    agent: "claude".into(),
+                    model: Some("claude/default".into()),
+                    variant: None,
+                    machine: None,
+                },
+                health: "healthy".into(),
+                reason: None,
+                remaining_pct: Some(28),
+                resets_at_ms: None,
+            },
+        ];
+        let mut recovered_req = crate::tasks::service::DelegateRequest {
+            goal: "implement order filters".into(),
+            ..Default::default()
+        };
+        apply_worker_pool_defaults_from_run(&run, &mut recovered_req, false);
+        assert_eq!(recovered_req.agent_id.as_deref(), Some("opencode"));
+        assert_eq!(recovered_req.model.as_deref(), Some("nexus-fireworks/auto"));
+        assert_eq!(recovered_req.variant.as_deref(), Some("high"));
     }
 }
 
@@ -2098,6 +2312,129 @@ mod admission_tests {
         assert_eq!(
             admit(&state, &caller(&frozen, Role::Lead)).await,
             Err(RUN_PAUSED.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn review_delegation_without_active_run_selects_from_configured_shepherd_pool() {
+        let state = crate::test_state("admin", Vec::new());
+        super::super::settings::write(
+            &state.db,
+            super::super::settings::Patch {
+                shepherd_pool: Some(vec![ReviewerSpec {
+                    agent: "claude".into(),
+                    model: Some("claude/fable".into()),
+                    variant: Some("high".into()),
+                    machine: None,
+                }]),
+                agent_pool: Some(vec![opencode()]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+
+        let mut request = DelegateRequest {
+            goal: "review passkey gate".into(),
+            ..Default::default()
+        };
+        let review_spec = WorkSpec {
+            purpose: WorkPurpose::Review,
+            ..Default::default()
+        };
+        let run_id = admit_delegation(
+            &state,
+            None,
+            Some("ordinary-lead-session"),
+            None,
+            &mut request,
+            &review_spec,
+            false,
+        )
+        .await
+        .expect(
+            "review delegation without an active Shepherd run should use configured shepherd_pool",
+        );
+        assert!(run_id.is_none());
+        assert_eq!(request.agent_id.as_deref(), Some("claude"));
+        assert_eq!(request.model.as_deref(), Some("claude/fable"));
+        assert_eq!(request.variant.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn pool_fallback_json_explains_when_preferred_pool_entry_is_skipped() {
+        let state = crate::test_state("admin", Vec::new());
+        let claude = crate::test_support::FakeAgent::new("claude");
+        state.agent_runtime.attach_for_test(claude.manager()).await;
+        super::super::settings::write(
+            &state.db,
+            super::super::settings::Patch {
+                agent_pool: Some(vec![
+                    ReviewerSpec {
+                        agent: "opencode".into(),
+                        model: Some("nexus-fireworks/auto".into()),
+                        variant: Some("high".into()),
+                        machine: None,
+                    },
+                    ReviewerSpec {
+                        agent: "claude".into(),
+                        model: None,
+                        variant: None,
+                        machine: None,
+                    },
+                ]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+
+        // Preferred #1 entry selected -> no fallback notice.
+        let no_fallback = super::pool_fallback_json(
+            &state,
+            None,
+            Some("lead-asid"),
+            None,
+            None,
+            &WorkSpec::default(),
+            false,
+            Some("opencode"),
+            Some("nexus-fireworks/auto"),
+        )
+        .await;
+        assert!(no_fallback.is_none(), "{no_fallback:?}");
+
+        // Preferred #1 entry skipped -> structured fallback reason returned.
+        let fallback = super::pool_fallback_json(
+            &state,
+            None,
+            Some("lead-asid"),
+            None,
+            None,
+            &WorkSpec::default(),
+            false,
+            Some("claude"),
+            Some("claude/default"),
+        )
+        .await
+        .expect("fallback metadata when #1 pool entry was skipped");
+        assert_eq!(fallback["preferred_agent"], "opencode");
+        assert_eq!(fallback["preferred_model"], "nexus-fireworks/auto");
+        assert_eq!(fallback["selected_agent"], "claude");
+        assert_eq!(fallback["selected_model"], "claude/default");
+        assert!(
+            fallback["reason"]
+                .as_str()
+                .is_some_and(|r| !r.trim().is_empty()),
+            "{fallback}"
+        );
+        assert!(
+            fallback["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("opencode") && m.contains("claude")),
+            "{fallback}"
         );
     }
 }

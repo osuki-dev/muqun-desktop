@@ -8,6 +8,7 @@
 //! Role text is the person's data: it is stored and sent to agents, never
 //! logged.
 
+pub(crate) mod avatar;
 pub(crate) mod cwd_tracker;
 pub(crate) mod runtime;
 pub(crate) mod store;
@@ -23,6 +24,8 @@ use super::{candidate_display, candidate_key, ReviewerSpec};
 
 pub const BOTS_CAPABILITY: &str = "agent_orchestration_bots_v1";
 pub const BOT_SESSIONS_CAPABILITY: &str = "agent_orchestration_bot_sessions_v1";
+pub const BOT_AVATARS_CAPABILITY: &str = "agent_orchestration_bot_avatars_v1";
+pub const BOT_MODES_CAPABILITY: &str = "agent_orchestration_bot_modes_v1";
 pub(crate) const MAX_BOTS: usize = 32;
 pub(crate) const MAX_NAME_CHARS: usize = 40;
 pub(crate) const MAX_ROLE_CHARS: usize = 2000;
@@ -58,6 +61,8 @@ pub(crate) struct Bot {
     pub role: String,
     pub spec: ReviewerSpec,
     pub fallback: Vec<ReviewerSpec>,
+    #[serde(default)]
+    pub default_shepherd: bool,
     pub rev: u64,
     pub updated_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +71,10 @@ pub(crate) struct Bot {
     pub active_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backing_asids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persona_asids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<avatar::BotAvatar>,
 }
 
 /// What a piece of work records about the Bot doing it.
@@ -85,6 +94,8 @@ pub(crate) struct NewBot {
     pub spec: ReviewerSpec,
     #[serde(default)]
     pub fallback: Vec<ReviewerSpec>,
+    #[serde(default)]
+    pub default_shepherd: bool,
 }
 
 /// A `PUT /api/orchestrations/bots/{id}` body: an absent field is left as
@@ -96,6 +107,7 @@ pub(crate) struct BotPatch {
     pub role: Option<String>,
     pub spec: Option<ReviewerSpec>,
     pub fallback: Option<Vec<ReviewerSpec>>,
+    pub default_shepherd: Option<bool>,
     pub base_rev: Option<u64>,
 }
 
@@ -265,6 +277,7 @@ pub(crate) fn normalize_new(new: NewBot) -> Result<NewBot, Invalid> {
         role,
         spec: new.spec,
         fallback,
+        default_shepherd: new.default_shepherd,
     })
 }
 
@@ -285,6 +298,7 @@ pub(crate) fn normalize_patch(patch: BotPatch) -> Result<BotPatch, Invalid> {
         role,
         spec: patch.spec,
         fallback,
+        default_shepherd: patch.default_shepherd,
         base_rev: patch.base_rev,
     })
 }
@@ -469,10 +483,13 @@ pub(crate) fn bot_for_test(name: &str, agent: &str) -> Bot {
             machine: None,
         },
         fallback: Vec::new(),
+        default_shepherd: false,
         rev: 1,
         updated_ms: 0,
         active_asid: None,
         active_agent: None,
         backing_asids: Vec::new(),
+        persona_asids: Vec::new(),
+        avatar: None,
     }
 }

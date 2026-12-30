@@ -614,6 +614,21 @@ fn model_row(
         .gap(6.0)
         .flex_wrap()
         .center_y();
+    if toggle_active_variant {
+        let is_default_active = active_variant.is_none();
+        let default_key = format!("{key}-variant-none");
+        let pick_none = on_variant.clone();
+        chips = chips.child(variant_chip(
+            k,
+            default_key,
+            crate::ui::tr(lang, "Default"),
+            is_default_active,
+            move |s| {
+                close(s);
+                pick_none(s, None);
+            },
+        ));
+    }
     for variant_id in variants {
         let is_active = active_variant == Some(variant_id.as_str());
         let label = super::labels::readable_catalog_id(&variant_id);

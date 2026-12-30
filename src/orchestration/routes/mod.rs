@@ -19,6 +19,7 @@ use crate::orchestration::Phase;
 // Paths other orchestration modules use (`routes::…`).
 pub(super) use super::candidates::{fallback_preference_rank, is_self_machine};
 pub(super) use control::observe;
+pub(crate) use start::start_value;
 pub(super) use tasks_view::is_active_subtask;
 pub(super) use tasks_view::latest_assistant_text;
 pub(crate) use write::spawn_reconciler;

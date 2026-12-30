@@ -25,7 +25,7 @@ mod keys;
 pub(crate) mod mcp_hub;
 mod plugins;
 mod storage;
-mod themes;
+pub(crate) mod themes;
 pub use themes::ThemeTab;
 
 use rune::{col, el, row as hrow, text, El, TextEdit, Tx};

@@ -231,6 +231,9 @@ fn recent_sessions_from<'a>(
 fn nav(s: &UiState, k: &Kit, label: &str, icon: &'static rune::Icon, mode: Mode) -> El {
     // The theme's own glyph for the row, when its pack draws one.
     let themed = match mode {
+        Mode::Inbox => Some("home.attention"),
+        Mode::Tasks => Some("home.sessions"),
+        Mode::Mao => Some("home.bots"),
         Mode::Settings => Some("chrome.settings"),
         _ => None,
     }
@@ -492,9 +495,12 @@ fn tree<'a>(
                 let project = by_id.get(id.as_str());
                 let label = project
                     .map_or_else(|| id.clone(), |p| project_label(s.cfg.general.language, p));
-                let mut row = SidebarRow::new(label)
-                    .icon(if open { &FOLDER_OPEN } else { &FOLDER })
-                    .select_only();
+                let proj_glyph = super::art::themed_glyph(s, "home.project", 16.0, k.c.icon_muted);
+                let mut row = match proj_glyph {
+                    Some(g) => SidebarRow::new(label).avatar(g),
+                    None => SidebarRow::new(label).icon(if open { &FOLDER_OPEN } else { &FOLDER }),
+                }
+                .select_only();
                 if let Some(p) = project {
                     if let Some(branch) = &p.branch {
                         row = row.detail(super::timeline::clip(branch, 18));
@@ -774,42 +780,87 @@ fn mount_session_menu(
             },
         ));
     }
-    menu.item(
-        MenuItem::new(if pinned { t("Unpin") } else { t("Pin") }).on_select(
-            move |s: &mut UiState| {
+    menu = menu
+        .item(
+            MenuItem::new(if pinned { t("Unpin") } else { t("Pin") }).on_select(
+                move |s: &mut UiState| {
+                    s.menu = None;
+                    s.edit(ConfigEdit::TogglePin(pin_id.clone()));
+                },
+            ),
+        )
+        .item(
+            MenuItem::new(t("Add to split view")).on_select(move |s: &mut UiState| {
                 s.menu = None;
-                s.edit(ConfigEdit::TogglePin(pin_id.clone()));
-            },
-        ),
-    )
-    .item(
-        MenuItem::new(t("Add to split view")).on_select(move |s: &mut UiState| {
-            s.menu = None;
-            s.open_in_tile_on(&split_comp, &split_id);
-        }),
-    )
-    .item(MenuItem::new(t("Fork")).on_select(move |s: &mut UiState| {
-        s.menu = None;
-        if !s.in_split() && s.current_computer() != fork_comp {
-            s.switch_computer(fork_comp.clone());
-        } else {
-            s.sync_session_computer(&fork_comp, &fork_id);
-        }
-        s.send(Command::ForkSession {
-            asid: AgentSessionId(fork_id.clone()),
-            message_id: None,
-        });
-    }))
-    .separator()
-    .item(
-        MenuItem::new(t("Delete"))
-            .danger(true)
-            .on_select(move |s: &mut UiState| {
-                s.menu = None;
-                s.delete_session_on(&delete_comp, &delete_id);
+                s.open_in_tile_on(&split_comp, &split_id);
             }),
-    )
-    .build_overlay(k, layer);
+        )
+        .item(MenuItem::new(t("Fork")).on_select(move |s: &mut UiState| {
+            s.menu = None;
+            if !s.in_split() && s.current_computer() != fork_comp {
+                s.switch_computer(fork_comp.clone());
+            } else {
+                s.sync_session_computer(&fork_comp, &fork_id);
+            }
+            s.send(Command::ForkSession {
+                asid: AgentSessionId(fork_id.clone()),
+                message_id: None,
+            });
+        }));
+    let info_opt = s
+        .session_on_computer(computer, asid)
+        .or_else(|| s.session_by_id(asid));
+    let busy = info_opt.is_some_and(|x| {
+        matches!(
+            x.status,
+            muqun_gateway::agents::AgentSessionStatus::Busy
+                | muqun_gateway::agents::AgentSessionStatus::Retry
+        )
+    });
+    if computer == s.current_computer() {
+        if let Some(cur_agent) = info_opt.map(|x| x.agent_id.as_str()) {
+            let handovers = super::orchestration::handover_menu_candidates_for_session(
+                s,
+                Some(asid),
+                cur_agent,
+            );
+            if !handovers.is_empty() {
+                menu = menu
+                    .separator()
+                    .group_label(super::copy::tr(language, "Continue with another agent"));
+                for cand in handovers.into_iter().take(4) {
+                    let label = super::orchestration::handover_role_menu_label(s, &cand.role);
+                    let ho_id = id.clone();
+                    let ho_comp = comp.clone();
+                    let role = cand.role;
+                    menu = menu.item(
+                        MenuItem::new(label)
+                            .disabled(busy || !cand.routable)
+                            .on_select(move |s: &mut UiState| {
+                                s.menu = None;
+                                s.sync_session_computer(&ho_comp, &ho_id);
+                                super::orchestration::switch_session_to_role(
+                                    s,
+                                    &ho_id,
+                                    role.clone(),
+                                    super::orchestration::SwitchReasonKind::Manual,
+                                );
+                            }),
+                    );
+                }
+            }
+        }
+    }
+    menu.separator()
+        .item(
+            MenuItem::new(t("Delete"))
+                .danger(true)
+                .on_select(move |s: &mut UiState| {
+                    s.menu = None;
+                    s.delete_session_on(&delete_comp, &delete_id);
+                }),
+        )
+        .build_overlay(k, layer);
 }
 
 /// The agent's mark with a small lit dot at its corner: breathing in the
@@ -819,10 +870,23 @@ fn avatar_with_state(
     s: &UiState,
     k: &Kit,
     look: &crate::theme::look::Look,
+    computer: &str,
     info: &muqun_gateway::agents::AgentSessionInfo,
     activity: Activity,
 ) -> El {
-    let mark = super::agents::mark(&info.agent_id, 14.0, s.dark);
+    let persona_bot = super::orchestration::bots::bot_for_asid(s, computer, &info.asid.0);
+    let (box_sz, dot_pos, mark) = match persona_bot {
+        Some(bot) => (
+            20.0,
+            13.0,
+            super::orchestration::bots::bot_avatar_circle(s, k, bot, 18.0),
+        ),
+        None => (
+            16.0,
+            10.0,
+            super::agents::mark(&info.agent_id, 14.0, s.dark),
+        ),
+    };
     let dot = |c: rune::Color| {
         el().size(7.0, 7.0)
             .radius(3.5)
@@ -835,7 +899,7 @@ fn avatar_with_state(
             Some(
                 look.pulse(
                     el().size(7.0, 7.0)
-                        .absolute(10.0, 10.0)
+                        .absolute(dot_pos, dot_pos)
                         .child(look.spark(dot(c), c)),
                 ),
             )
@@ -845,15 +909,15 @@ fn avatar_with_state(
             Some(
                 look.pulse(
                     el().size(7.0, 7.0)
-                        .absolute(10.0, 10.0)
+                        .absolute(dot_pos, dot_pos)
                         .child(look.spark(dot(c), c)),
                 ),
             )
         }
-        Activity::Failed => Some(dot(k.c.danger.icon).absolute(10.0, 10.0)),
+        Activity::Failed => Some(dot(k.c.danger.icon).absolute(dot_pos, dot_pos)),
         Activity::Idle => None,
     };
-    let mut avatar = el().size(16.0, 16.0).center().child(mark);
+    let mut avatar = el().size(box_sz, box_sz).center().child(mark);
     if let Some(b) = badge {
         avatar = avatar.child(b.a11y_hidden());
     }
@@ -1201,7 +1265,7 @@ fn session_children_block(
                 s.agent_name(&child.agent_id),
                 title_of(child)
             ))
-            .child(avatar_with_state(s, k, &look, child, activity))
+            .child(avatar_with_state(s, k, &look, child_comp, child, activity))
             .child(
                 look.legible_text(
                     k,
@@ -1355,11 +1419,11 @@ fn session_row(
         k.c.text_muted
             .alpha(0.74 + 0.26 * look.text_contrast.clamp(0.0, 1.0));
     let row_h = if flat { 52.0 } else { 48.0 };
-    let avatar_el = avatar_with_state(s, k, &look, info, activity);
+    let avatar_el = avatar_with_state(s, k, &look, computer, info, activity);
     let mut row = SidebarRow::new(row_title.clone())
         .depth(if flat { 0 } else { 1 })
         .height(row_h)
-        .avatar(avatar_with_state(s, k, &look, info, activity))
+        .avatar(avatar_with_state(s, k, &look, computer, info, activity))
         .subtitle(subtitle.clone())
         .subtitle_color(sub_ink)
         .selected(row_is_selected);
@@ -1774,7 +1838,11 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .cursor(rune::Cursor::Pointer)
         .role("button")
         .label(super::copy::tr_ref(language, "Switch computer"))
-        .child(rune::icon(glyph, 15.0).color(icon_ink))
+        .child(if scope == "all" {
+            rune::icon(glyph, 15.0).color(icon_ink)
+        } else {
+            super::art::icon_or_glyph(s, "home.computer", glyph, 15.0, icon_ink)
+        })
         .child(
             s.look().legible_text(
                 k,
@@ -1786,7 +1854,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .min_w(0.0),
             ),
         )
-        .child(super::art::directional_arrow(
+        .child(super::art::directional_disclosure(
             s,
             k,
             12.0,
@@ -1871,7 +1939,13 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 status_color,
             )
         } else {
-            rune::icon(&super::parts::glyphs::COMPUTER, 16.0).color(status_color)
+            super::art::icon_or_glyph(
+                s,
+                "home.computer",
+                &super::parts::glyphs::COMPUTER,
+                16.0,
+                status_color,
+            )
         };
 
         menu = menu.item(
@@ -2054,18 +2128,19 @@ fn bots_sidebar_view(s: &UiState, k: &Kit) -> Option<El> {
         }
     }
 
+    let lead_ink = if waiting_count > 0 {
+        k.c.warning.icon
+    } else if working_count > 0 {
+        k.c.text_accent
+    } else {
+        k.c.icon_muted
+    };
     let lead = if working_count > 0 && look.motion {
         crate::ui::art::ActivityMark::Compact.build(k)
     } else {
-        rune::icon(&super::icons::AGENT, 14.0).color(if waiting_count > 0 {
-            k.c.warning.icon
-        } else if working_count > 0 {
-            k.c.text_accent
-        } else {
-            k.c.icon_muted
-        })
+        super::art::icon_or_glyph(s, "home.bots", &super::icons::AGENT, 14.0, lead_ink)
     };
-    let chevron = super::art::directional_arrow(
+    let chevron = super::art::directional_disclosure(
         s,
         k,
         12.0,
@@ -2161,7 +2236,7 @@ fn bots_sidebar_view(s: &UiState, k: &Kit) -> Option<El> {
                 } else {
                     bot.name.clone()
                 };
-                let mark = super::agents::mark(&bot.spec.agent, 14.0, s.dark);
+                let mark = super::orchestration::bots::bot_avatar_circle(s, k, bot, 18.0);
                 let avatar = if waiting || working {
                     let lit = if waiting {
                         k.c.warning.icon
@@ -2173,8 +2248,8 @@ fn bots_sidebar_view(s: &UiState, k: &Kit) -> Option<El> {
                         .radius(3.5)
                         .fill(lit)
                         .border(1.5, k.c.bg_deep)
-                        .absolute(10.0, 10.0);
-                    el().size(16.0, 16.0)
+                        .absolute(13.0, 13.0);
+                    el().size(20.0, 20.0)
                         .center()
                         .child(mark)
                         .child(look.pulse(dot).a11y_hidden())
@@ -2184,13 +2259,13 @@ fn bots_sidebar_view(s: &UiState, k: &Kit) -> Option<El> {
                         .radius(3.0)
                         .fill(k.c.success.icon.alpha(0.75))
                         .border(1.2, k.c.bg_deep)
-                        .absolute(10.0, 10.0);
-                    el().size(16.0, 16.0)
+                        .absolute(13.5, 13.5);
+                    el().size(20.0, 20.0)
                         .center()
                         .child(mark)
                         .child(dot.a11y_hidden())
                 } else {
-                    el().size(16.0, 16.0).center().child(mark)
+                    el().size(20.0, 20.0).center().child(mark)
                 };
                 let selected = s.mode == Mode::Session
                     && bot.active_asid.as_deref().is_some_and(|asid| {
@@ -2250,11 +2325,22 @@ fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &m
     } else {
         rune::Spring::new(0.3, 0.04)
     };
+    let (create_visual, create_art_sz) = super::art::action_or_glyph_sized(
+        s,
+        "home.session-create.artwork",
+        "chrome.create",
+        &super::icons::PLUS,
+        20.0,
+        [88.0, 26.0],
+        15.0,
+        k.c.icon_muted,
+    );
+    let create_btn_w = create_art_sz.map_or(32.0, |[aw, _]| (aw + 10.0).max(32.0));
     let new_btn = k
         .interactive(
             rune::row()
                 .key("sidebar-new-session-btn")
-                .size(32.0, 32.0)
+                .size(create_btn_w, 32.0)
                 .center()
                 .radius(k.radius.md)
                 .fill(k.c.bg_base.alpha(0.0))
@@ -2262,7 +2348,7 @@ fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &m
                 .role("button")
                 .label(super::copy::tr_ref(language, "New session"))
                 .help(super::copy::tr_ref(language, "New session"))
-                .child(rune::icon(&super::icons::PLUS, 15.0).color(k.c.icon_muted)),
+                .child(create_visual),
         )
         .on_press(|s: &mut UiState| {
             s.menu = None;
@@ -2323,7 +2409,13 @@ fn search(s: &UiState, k: &Kit) -> El {
                     .role("button")
                     .label(super::copy::tr_ref(language, "Search sessions"))
                     .help(super::copy::tr_ref(language, "Search sessions"))
-                    .child(rune::icon(&SEARCH, 15.0).color(k.c.icon_muted)),
+                    .child(super::art::icon_or_glyph(
+                        s,
+                        "chrome.search",
+                        &SEARCH,
+                        15.0,
+                        k.c.icon_muted,
+                    )),
             )
             .on_press(|s: &mut UiState| {
                 s.menu = None;
@@ -3116,6 +3208,57 @@ mod tests {
         assert!(group_of(&s, "local", "root-lead").1);
         s.toggle_session_group("local", "root-lead", true, &[]);
         assert!(!group_of(&s, "local", "root-lead").1);
+
+        // Multiple completed review rounds under the same Lead collapse down to
+        // only the single newest Review session instead of listing 6 duplicates.
+        let mut rev_old_1 = session("reviewer-old-1", now - 30);
+        rev_old_1.agent_id = "codex".into();
+        rev_old_1.title = "Review the run's work".into();
+        let mut rev_old_2 = session("reviewer-old-2", now - 20);
+        rev_old_2.agent_id = "codex".into();
+        rev_old_2.title = "Review the run's work".into();
+        let mut rev_latest = session("reviewer-latest", now - 1);
+        rev_latest.agent_id = "codex".into();
+        rev_latest.title = "Review the run's work".into();
+        s.sessions.extend([rev_old_1, rev_old_2, rev_latest]);
+        s.orchestration.runs[0].v2.items = vec![
+            crate::ui::orchestration::MaoItem {
+                task_id: "t-r1".into(),
+                role: "review".into(),
+                title: "Review".into(),
+                asid: Some("reviewer-old-1".into()),
+                ..Default::default()
+            },
+            crate::ui::orchestration::MaoItem {
+                task_id: "t-r2".into(),
+                role: "review".into(),
+                title: "Review".into(),
+                asid: Some("reviewer-old-2".into()),
+                ..Default::default()
+            },
+            crate::ui::orchestration::MaoItem {
+                task_id: "t-r3".into(),
+                role: "review".into(),
+                title: "Review".into(),
+                asid: Some("reviewer-latest".into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            listed(&s),
+            vec!["root-lead"],
+            "older review sessions must stay hidden from top-level roots"
+        );
+        let (collapsed_children, _) = group_of(&s, "local", "root-lead");
+        let collapsed_ids: Vec<_> = collapsed_children
+            .iter()
+            .map(|(_, id, _)| id.as_str())
+            .collect();
+        assert_eq!(
+            collapsed_ids,
+            vec!["worker-1", "reviewer-latest"],
+            "only the latest completed review session may appear in the Lead's child list: {collapsed_ids:?}"
+        );
     }
 
     #[test]

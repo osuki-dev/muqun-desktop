@@ -85,8 +85,18 @@ pub struct Notice {
 pub enum ThemeUpdate {
     Library(Arc<Vec<ThemeEntry>>),
     Gallery(Arc<GalleryView>),
-    Preview { id: String, path: PathBuf },
-    Job { id: String, job: Job },
+    History {
+        id: String,
+        entries: Vec<IndexEntry>,
+    },
+    Preview {
+        id: String,
+        path: PathBuf,
+    },
+    Job {
+        id: String,
+        job: Job,
+    },
     Applied(AppliedTheme),
     SystemRefreshed(AppliedTheme),
     SystemModeChanged(bool),
@@ -99,8 +109,9 @@ struct Service {
     gallery_error: Option<String>,
     previews_dir: PathBuf,
     index: Mutex<Vec<IndexEntry>>,
+    histories: Mutex<HashMap<String, Vec<IndexEntry>>>,
     busy: Mutex<HashSet<String>>,
-    /// Gallery thumbnails already announced, by id.
+    /// Gallery thumbnails already announced, by `install_key` (`id@version`) and `id`.
     previews: Mutex<HashMap<String, PathBuf>>,
     /// A round of preview fetches is running; a second refresh does not
     /// start another.
@@ -134,6 +145,7 @@ fn service() -> Option<&'static Arc<Service>> {
         gallery_error,
         previews_dir: state.join("theme-previews"),
         index: Mutex::new(Vec::new()),
+        histories: Mutex::new(HashMap::new()),
         busy: Mutex::new(HashSet::new()),
         previews: Mutex::new(HashMap::new()),
         previews_running: AtomicBool::new(false),
@@ -168,6 +180,7 @@ pub async fn run(command: Command, inbox: Arc<Inbox>, config: Arc<ConfigStore>) 
             service.library(&inbox).await;
             service.refresh_gallery(&inbox).await;
         }
+        Command::ThemeHistory(id) => service.history(&inbox, id).await,
         Command::ThemeInstall(id) => service.install(&inbox, id).await,
         Command::ThemeRemove(id) => service.remove(&inbox, &config, id).await,
         Command::ThemeApply(id, scheme) => service.apply(&inbox, &config, id, scheme).await,
@@ -208,7 +221,8 @@ impl Service {
             .blocking(|s| {
                 let mut list = s.store.list();
                 for entry in &mut list {
-                    if let Ok(loaded) = s.store.load(&entry.id) {
+                    let key = entry.install_id();
+                    if let Ok(loaded) = s.store.load(&key) {
                         entry.thumbnail = library_thumbnail(&s.previews_dir, &loaded);
                     }
                 }
@@ -299,16 +313,27 @@ impl Service {
                     let Some(entry) = queue.lock().unwrap().pop() else {
                         return;
                     };
-                    if me.previews.lock().unwrap().contains_key(&entry.id) {
+                    let version_key = entry.install_key();
+                    if me.previews.lock().unwrap().contains_key(&version_key) {
                         continue;
                     }
                     let Some(gallery) = &me.gallery else { return };
                     match gallery.preview(&entry).await {
                         Ok(Some(path)) => {
-                            me.previews
-                                .lock()
-                                .unwrap()
-                                .insert(entry.id.clone(), path.clone());
+                            {
+                                let mut guard = me.previews.lock().unwrap();
+                                guard.insert(version_key.clone(), path.clone());
+                                guard
+                                    .entry(entry.id.clone())
+                                    .or_insert_with(|| path.clone());
+                            }
+                            push(
+                                &inbox,
+                                ThemeUpdate::Preview {
+                                    id: version_key,
+                                    path: path.clone(),
+                                },
+                            );
                             push(&inbox, ThemeUpdate::Preview { id: entry.id, path });
                         }
                         Ok(None) => {}
@@ -323,55 +348,139 @@ impl Service {
         self.previews_running.store(false, Ordering::Release);
     }
 
+    async fn history(self: &Arc<Self>, inbox: &Arc<Inbox>, id: String) {
+        let Some(gallery) = &self.gallery else {
+            return;
+        };
+        let head = self
+            .index
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.id == id)
+            .cloned();
+        let Some(head) = head else {
+            return;
+        };
+        match gallery.history(&head).await {
+            Ok(entries) => {
+                self.histories
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), entries.clone());
+                push(
+                    inbox,
+                    ThemeUpdate::History {
+                        id,
+                        entries: entries.clone(),
+                    },
+                );
+                for entry in entries {
+                    let version_key = entry.install_key();
+                    if self.previews.lock().unwrap().contains_key(&version_key) {
+                        continue;
+                    }
+                    if let Ok(Some(path)) = gallery.preview(&entry).await {
+                        self.previews
+                            .lock()
+                            .unwrap()
+                            .insert(version_key.clone(), path.clone());
+                        push(
+                            inbox,
+                            ThemeUpdate::Preview {
+                                id: version_key,
+                                path,
+                            },
+                        );
+                    }
+                }
+            }
+            Err(err) => tracing::warn!(%id, "theme version history failed: {err:#}"),
+        }
+    }
+
+    fn find_catalogue_entry(&self, selector: &str) -> Option<IndexEntry> {
+        if let Some((id, Some(ver))) = super::store::split_install_key(selector) {
+            if let Some(found) = self
+                .histories
+                .lock()
+                .unwrap()
+                .get(id)
+                .and_then(|rows| rows.iter().find(|e| e.version == ver).cloned())
+            {
+                return Some(found);
+            }
+            if let Some(found) = self
+                .index
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| e.id == id && e.version == ver)
+                .cloned()
+            {
+                return Some(found);
+            }
+            return None;
+        }
+        self.index
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.id == selector)
+            .cloned()
+    }
+
     async fn install(self: &Arc<Self>, inbox: &Arc<Inbox>, id: String) {
         if !self.busy.lock().unwrap().insert(id.clone()) {
             return;
         }
         let result = self.install_inner(inbox, &id).await;
         self.busy.lock().unwrap().remove(&id);
-        let job = match result {
-            Ok(verified) => Job::Done { verified },
+        let (job_key, job) = match result {
+            Ok((resolved_key, verified)) => (resolved_key, Job::Done { verified }),
             Err(err) => {
                 tracing::warn!(%id, "theme install failed: {err:#}");
-                Job::Failed {
-                    message: format!("{err:#}"),
-                }
+                (
+                    id,
+                    Job::Failed {
+                        message: format!("{err:#}"),
+                    },
+                )
             }
         };
-        push(inbox, ThemeUpdate::Job { id, job });
+        push(inbox, ThemeUpdate::Job { id: job_key, job });
         self.library(inbox).await;
     }
 
-    async fn install_inner(self: &Arc<Self>, inbox: &Arc<Inbox>, id: &str) -> anyhow::Result<bool> {
+    async fn install_inner(
+        self: &Arc<Self>,
+        inbox: &Arc<Inbox>,
+        selector: &str,
+    ) -> anyhow::Result<(String, bool)> {
         let gallery = self
             .gallery
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("The theme gallery is not available"))?;
-        let entry = self
-            .index
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|e| e.id == id)
-            .cloned()
-            .ok_or_else(|| {
-                anyhow::anyhow!("{id} is not in the catalogue; refresh and try again")
-            })?;
+        let selected = self.find_catalogue_entry(selector).ok_or_else(|| {
+            anyhow::anyhow!("{selector} is not in the catalogue; refresh and try again")
+        })?;
+        let job_key = selected.install_key();
         let job = |job| ThemeUpdate::Job {
-            id: id.to_string(),
+            id: job_key.clone(),
             job,
         };
         push(
             inbox,
             job(Job::Downloading {
                 read: 0,
-                total: entry.bytes,
+                total: selected.bytes,
             }),
         );
+        let entry = gallery.resolve_download(&selected).await?;
         let mut last = Instant::now();
         let declared = entry.bytes;
         let progress_inbox = inbox.clone();
-        let progress_id = id.to_string();
+        let progress_id = job_key.clone();
         let started = Instant::now();
         let (bytes, verified) = gallery
             .download(&entry, move |read, total| {
@@ -391,28 +500,44 @@ impl Service {
             })
             .await?;
         tracing::info!(
-            %id,
+            id = %entry.id,
+            version = %entry.version,
             bytes = bytes.len(),
             verified,
             ms = started.elapsed().as_millis() as u64,
             "theme downloaded"
         );
         push(inbox, job(Job::Verifying));
-        let expected = id.to_string();
+        let expected_id = entry.id.clone();
+        let expected_ver = entry.version.clone();
+        let published_sha = verified.then(|| entry.sha256.clone()).flatten();
+        let package_sha = {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(&bytes))
+        };
         let pack = self
             .blocking(move |_| -> anyhow::Result<_> {
                 let pack = unpack(&bytes)?;
                 anyhow::ensure!(
-                    pack.manifest.id == expected,
-                    "the package holds {} instead of {expected}",
+                    pack.manifest.id == expected_id,
+                    "the package holds {} instead of {expected_id}",
                     pack.manifest.id
+                );
+                anyhow::ensure!(
+                    pack.manifest.version == expected_ver,
+                    "the package holds version {} instead of {expected_ver}",
+                    pack.manifest.version
                 );
                 Ok(pack)
             })
             .await??;
         push(inbox, job(Job::Installing));
-        self.blocking(move |s| s.store.install(&pack)).await??;
-        Ok(verified)
+        self.blocking(move |s| {
+            s.store
+                .install_with_digest(&pack, Some(&package_sha), published_sha.as_deref())
+        })
+        .await??;
+        Ok((job_key, verified))
     }
 
     async fn import(self: &Arc<Self>, inbox: &Arc<Inbox>, path: PathBuf) {
@@ -424,10 +549,12 @@ impl Service {
             .blocking({
                 let path = path.clone();
                 move |s| -> anyhow::Result<String> {
+                    use sha2::Digest as _;
                     let bytes = read_bounded(&path, PACKAGE_BYTES)?;
+                    let sha = hex::encode(sha2::Sha256::digest(&bytes));
                     let pack = unpack(&bytes)?;
-                    s.store.install(&pack)?;
-                    Ok(pack.manifest.name.clone())
+                    s.store.install_with_digest(&pack, Some(&sha), None)?;
+                    Ok(format!("{} v{}", pack.manifest.name, pack.manifest.version))
                 }
             })
             .await
@@ -493,10 +620,12 @@ impl Service {
                     },
                 );
                 self.blocking(move |s| -> anyhow::Result<String> {
+                    use sha2::Digest as _;
+                    let sha = hex::encode(sha2::Sha256::digest(&bytes));
                     let pack = unpack(&bytes)?;
-                    let name = pack.manifest.name.clone();
-                    s.store.install(&pack)?;
-                    Ok(name)
+                    let label = format!("{} v{}", pack.manifest.name, pack.manifest.version);
+                    s.store.install_with_digest(&pack, Some(&sha), None)?;
+                    Ok(label)
                 })
                 .await
                 .and_then(|r| r)
@@ -552,12 +681,21 @@ impl Service {
         };
         match removed {
             Ok(()) => {
-                // The current theme went away: back to the default (or the
-                // built-in it was shadowing).
-                if super::apply::current_theme_id().as_deref() == Some(id.as_str()) {
+                let current_cfg = config.get().appearance.theme_id;
+                let removed_current = current_cfg == id
+                    || (!current_cfg.contains('@')
+                        && super::store::split_install_key(&id)
+                            .is_some_and(|(base_id, _)| base_id == current_cfg)
+                        && !self.store.is_installed(&current_cfg));
+                if removed_current {
                     let scheme = config.get().appearance.scheme;
-                    let fallback = if super::store::builtin(&id).is_some() {
-                        id.clone()
+                    let base_id = super::store::split_install_key(&id)
+                        .map(|(b, _)| b)
+                        .unwrap_or(id.as_str());
+                    let fallback = if self.store.is_installed(base_id)
+                        || super::store::builtin(base_id).is_some()
+                    {
+                        base_id.to_string()
                     } else {
                         super::DEFAULT_THEME_ID.to_string()
                     };
@@ -655,8 +793,13 @@ pub fn applied_from(
     manifest.palette(ColorScheme::Dark)?;
     let mut wanted: Vec<&str> = super::apply::DRAWN_SLOTS
         .iter()
-        .flat_map(|slot| [false, true].map(|dark| manifest.slot_asset(slot, dark)))
-        .flatten()
+        .flat_map(|slot| {
+            [false, true].into_iter().flat_map(move |dark| {
+                [false, true]
+                    .into_iter()
+                    .filter_map(move |reg| manifest.slot_asset_for_width(slot, dark, reg))
+            })
+        })
         .collect();
     wanted.extend(
         [false, true]

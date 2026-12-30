@@ -113,6 +113,12 @@ async fn collect(state: &AppState) -> Value {
     let mut child_sessions = Vec::new();
     let mut unavailable_providers = Vec::new();
     let mut unavailable_workspaces = Vec::new();
+    let superseded_bots = crate::orchestration::bots::store::superseded_bot_sessions(&state.db)
+        .await
+        .unwrap_or_default();
+    let superseded_attempts = crate::orchestration::superseded_attempt_sessions(&state.db)
+        .await
+        .unwrap_or_default();
     let results = futures::future::join_all(managers.iter().map(|manager| async {
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -127,15 +133,36 @@ async fn collect(state: &AppState) -> Value {
             continue;
         };
         crate::agents::routes::apply_session_parent_links(state, &mut rows).await;
-        child_sessions.extend(rows.iter().filter_map(|row| {
-            row.parent_id.as_ref().map(
-                |parent| json!({"asid": row.asid.0, "agentId": row.agent_id, "parentId": parent}),
-            )
-        }));
-        for row in rows
-            .into_iter()
-            .filter(|row| !row.deleted && row.parent_id.is_none())
-        {
+        for row in &rows {
+            let key = (row.agent_id.to_ascii_lowercase(), row.asid.0.clone());
+            if let Some(canonical_parent) = superseded_attempts.get(&key) {
+                child_sessions.push(json!({
+                    "asid": row.asid.0,
+                    "agentId": row.agent_id,
+                    "parentId": canonical_parent,
+                }));
+            } else if superseded_bots.contains(&key) {
+                child_sessions.push(json!({
+                    "asid": row.asid.0,
+                    "agentId": row.agent_id,
+                    "parentId": "",
+                }));
+            } else if let Some(parent) = row.parent_id.as_ref() {
+                child_sessions.push(json!({
+                    "asid": row.asid.0,
+                    "agentId": row.agent_id,
+                    "parentId": parent,
+                }));
+            }
+        }
+        for row in rows.into_iter().filter(|row| {
+            let key = (row.agent_id.to_ascii_lowercase(), row.asid.0.clone());
+            !row.deleted
+                && row.parent_id.is_none()
+                && !state.agent_runtime.is_ephemeral_session(&row.asid.0)
+                && !superseded_bots.contains(&key)
+                && !superseded_attempts.contains_key(&key)
+        }) {
             sessions.push(session_row(row));
         }
     }

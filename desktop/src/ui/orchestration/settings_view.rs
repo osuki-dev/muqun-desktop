@@ -236,7 +236,7 @@ fn remove_tier_pool_entry(s: &mut UiState, scope: PoolScope, tier: PoolTier, idx
     }
 }
 
-fn agent_supports_remote_peer_session(agent: &str) -> bool {
+pub(super) fn agent_supports_remote_peer_session(agent: &str) -> bool {
     matches!(
         agent.trim().to_ascii_lowercase().as_str(),
         "claude" | "grok" | "cursor" | "antigravity" | "copilot" | "qoder" | "fx"
@@ -437,7 +437,7 @@ fn tier_pool_add_menu(
             current: preview_model.as_ref(),
             allow_agent_default: true,
             agent_default_selected: false,
-            toggle_active_variant: false,
+            toggle_active_variant: true,
         },
         move |s, aid| {
             ensure_reviewer_catalog(s, &aid);

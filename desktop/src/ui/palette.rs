@@ -400,15 +400,25 @@ pub fn entries(s: &UiState) -> Vec<Entry> {
         agent: None,
     });
     for theme in s.theme_library.iter() {
+        let install_id = theme.install_id();
+        let current = crate::ui::settings::themes::is_library_entry_current(
+            &s.cfg.appearance.theme_id,
+            theme,
+            &s.theme_library,
+        );
+        let detail = match &theme.author {
+            Some(author) if !author.is_empty() => format!("v{} · {author}", theme.version),
+            _ => format!("v{}", theme.version),
+        };
         out.push(Entry {
             label: tr(language, &format!("Theme: {}", theme.name)),
-            detail: theme.author.clone().unwrap_or_default(),
-            hint: if theme.id == s.cfg.appearance.theme_id {
+            detail,
+            hint: if current {
                 tr(language, "Current")
             } else {
                 tr(language, "Theme")
             },
-            act: Act::Theme(theme.id.clone()),
+            act: Act::Theme(install_id),
             agent: None,
         });
     }

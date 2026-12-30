@@ -242,6 +242,16 @@ pub(crate) struct UpstreamMcpConfig {
     pub(crate) transport: UpstreamTransport,
 }
 
+pub(crate) const DEFAULT_MAX_PRESENT_FILE_MB: u64 = 512;
+
+fn default_max_present_file_mb() -> u64 {
+    DEFAULT_MAX_PRESENT_FILE_MB
+}
+
+fn is_default_max_present_file_mb(value: &u64) -> bool {
+    *value == DEFAULT_MAX_PRESENT_FILE_MB
+}
+
 /// `{"mcp": {"enabled": false}}` removes `/mcp` and `/api/mcp/tokens*`, stops
 /// the token sweeper and gives OpenCode no `MUQUN_MCP_*` environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +271,13 @@ pub(crate) struct McpConfig {
     /// completion reliability must be measured before changing the default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) opencode_codemode: bool,
+    /// Maximum file size in MiB allowed by `files.present` (`0` = no fixed ceiling).
+    /// Defaults to 512 MiB; omitted from a written Gateway config while at default.
+    #[serde(
+        default = "default_max_present_file_mb",
+        skip_serializing_if = "is_default_max_present_file_mb"
+    )]
+    pub(crate) max_present_file_mb: u64,
     /// Upstream MCP servers proxied through Muqun's unified MCP Hub.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) upstreams: Vec<UpstreamMcpConfig>,
@@ -276,6 +293,7 @@ impl Default for McpConfig {
             enabled: true,
             inject_into_agents: true,
             opencode_codemode: false,
+            max_present_file_mb: DEFAULT_MAX_PRESENT_FILE_MB,
             upstreams: Vec::new(),
         }
     }

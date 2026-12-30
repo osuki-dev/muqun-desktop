@@ -34,6 +34,8 @@ pub const THEME_INDEX_MAX_BYTES: usize = 512 * 1024;
 pub const PREVIEW_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const INDEX_TIMEOUT: Duration = Duration::from_secs(10);
 pub const INDEX_TTL: Duration = Duration::from_secs(60 * 60);
+/// Per-theme version archive index (`dist/versions/<id>/index.json`) TTL: 60 s.
+pub const HISTORY_TTL: Duration = Duration::from_secs(60);
 /// The App allows 30 s; a 25 MiB package on a slow link needs longer.
 pub const PACKAGE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(15);
@@ -58,6 +60,27 @@ pub struct IndexEntry {
     pub assets: Option<i64>,
     /// Relative to the base, e.g. `dist/previews/<id>.webp`.
     pub preview: Option<String>,
+    /// Optional publication timestamp (`publishedAt`) from the shared catalogue.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "publishedAt"
+    )]
+    pub published_at: Option<String>,
+    /// Optional modification/release timestamp (`updatedAt`) from the shared catalogue.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "updatedAt")]
+    pub updated_at: Option<String>,
+    /// Optional relative path to this theme's immutable version archive index,
+    /// e.g. `dist/versions/<id>/index.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
+}
+
+impl IndexEntry {
+    /// Distinct versioned installation key (`"<id>@<version>"`).
+    pub fn install_key(&self) -> String {
+        super::store::install_key(&self.id, &self.version)
+    }
 }
 
 fn unreadable() -> anyhow::Error {
@@ -134,6 +157,9 @@ pub fn parse_theme_index(text: &str) -> anyhow::Result<Vec<IndexEntry>> {
                 .filter(|a| a.fract() == 0.0 && a.is_finite())
                 .map(|a| a as i64),
             preview: text(row, "preview", 2048),
+            published_at: text(row, "publishedAt", 64),
+            updated_at: text(row, "updatedAt", 64),
+            history: text(row, "history", 512),
         });
     }
     Ok(entries)
@@ -210,6 +236,95 @@ pub fn theme_package_url(entry: &IndexEntry, base: &str) -> anyhow::Result<Url> 
 pub fn theme_preview_url(entry: &IndexEntry, base: &str) -> Option<Url> {
     let url = public_theme_url(entry.preview.as_deref()?, Some(base)).ok()?;
     url.as_str().starts_with(base).then_some(url)
+}
+
+fn is_canonical_semver(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    s.len() <= 32
+        && parts.len() == 3
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p == &"0" || !p.starts_with('0'))
+        })
+}
+
+/// Validated URL for `entry.history` (`dist/versions/<id>/index.json`), confined
+/// to `base` and never following arbitrary paths or chained history documents.
+pub fn theme_history_url(entry: &IndexEntry, base: &str) -> anyhow::Result<Option<Url>> {
+    let Some(rel) = entry.history.as_deref() else {
+        return Ok(None);
+    };
+    let expected = format!("dist/versions/{}/index.json", entry.id);
+    anyhow::ensure!(
+        super::pack::is_identifier(&entry.id) && rel == expected,
+        "Theme version history is not on the catalogue"
+    );
+    let url = public_theme_url(rel, Some(base))?;
+    anyhow::ensure!(
+        url.as_str().starts_with(base),
+        "Theme version history is not on the catalogue"
+    );
+    Ok(Some(url))
+}
+
+/// Parse and validate `dist/versions/<entry_id>/index.json`, ensuring every row
+/// names an immutable `dist/versions/<entry_id>/<version>/theme.muqun-theme`
+/// release with canonical semver, no duplicate versions, and no nested `history`.
+pub fn parse_theme_history(entry_id: &str, text: &str) -> anyhow::Result<Vec<IndexEntry>> {
+    anyhow::ensure!(
+        super::pack::is_identifier(entry_id),
+        "Theme version history is not on the catalogue"
+    );
+    let raw: serde_json::Value = serde_json::from_str(text).map_err(|_| unreadable())?;
+    let raw_len = raw
+        .get("themes")
+        .and_then(|t| t.as_array())
+        .map(Vec::len)
+        .ok_or_else(unreadable)?;
+    let mut versions = parse_theme_index(text)?;
+    anyhow::ensure!(
+        versions.len() == raw_len,
+        "Theme version history contains an invalid release"
+    );
+    anyhow::ensure!(!versions.is_empty(), "Theme version history is empty");
+    let mut seen = std::collections::HashSet::new();
+    for version in &versions {
+        let prefix = format!("dist/versions/{entry_id}/{}/", version.version);
+        let valid_preview = version.preview.as_deref().is_none_or(|p| {
+            ["png", "webp", "jpg", "jpeg"]
+                .iter()
+                .any(|ext| p == format!("{prefix}preview.{ext}"))
+        });
+        anyhow::ensure!(
+            version.id == entry_id
+                && is_canonical_semver(&version.version)
+                && seen.insert(version.version.clone())
+                && version.package == format!("{prefix}theme.muqun-theme")
+                && version.history.is_none()
+                && valid_preview,
+            "Theme version history contains an invalid release"
+        );
+    }
+    versions.sort_by(|a, b| {
+        super::store::semver_tuple(&b.version).cmp(&super::store::semver_tuple(&a.version))
+    });
+    Ok(versions)
+}
+
+/// Pin `entry` (`id + version`) to its exact validated release row inside `releases`
+/// (never `releases[0]`).
+pub fn resolve_release_from_history(
+    entry: &IndexEntry,
+    releases: &[IndexEntry],
+) -> anyhow::Result<IndexEntry> {
+    releases
+        .iter()
+        .find(|cand| cand.id == entry.id && cand.version == entry.version)
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!("The selected theme version is not available in its history")
+        })
 }
 
 /// `Ok(true)` when `expected` is given and matches; `Ok(false)` when the
@@ -422,6 +537,89 @@ impl Gallery {
         let bytes = read_body(response, THEME_INDEX_MAX_BYTES, |_, _| {}).await?;
         let text = String::from_utf8(bytes).map_err(|_| unreadable())?;
         Ok(Some((text, etag)))
+    }
+
+    /// Fetch historical version entries for `entry` (`dist/versions/<id>/index.json`),
+    /// cached on disk for [`HISTORY_TTL`] (60 s) with ETag revalidation, validated
+    /// to immutable per-version paths and sorted by semver descending.
+    pub async fn history(&self, entry: &IndexEntry) -> anyhow::Result<Vec<IndexEntry>> {
+        let Some(url) = theme_history_url(entry, &self.base)? else {
+            return Ok(vec![entry.clone()]);
+        };
+        let cache_file = self.cache_dir.join(format!("history-{}.json", entry.id));
+        let meta_file = self
+            .cache_dir
+            .join(format!("history-{}.meta.json", entry.id));
+        let cached: Option<(Vec<IndexEntry>, CacheMeta)> =
+            std::fs::read_to_string(&cache_file).ok().and_then(|txt| {
+                let parsed = parse_theme_history(&entry.id, &txt).ok()?;
+                let meta = std::fs::read(&meta_file)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+                Some((parsed, meta))
+            });
+        if let Some((entries, meta)) = &cached {
+            if now_secs().saturating_sub(meta.fetched_at) < HISTORY_TTL.as_secs() {
+                return Ok(entries.clone());
+            }
+        }
+        let etag = cached.as_ref().and_then(|(_, m)| m.etag.clone());
+        let mut req = self.client.get(url).timeout(INDEX_TIMEOUT);
+        if let Some(ref tag) = etag {
+            req = req.header(IF_NONE_MATCH, tag);
+        }
+        match req.send().await.map_err(network) {
+            Ok(resp) if resp.status() == StatusCode::NOT_MODIFIED && etag.is_some() => {
+                let (entries, mut meta) = cached.ok_or_else(unreadable)?;
+                meta.fetched_at = now_secs();
+                if let Ok(json) = serde_json::to_vec(&meta) {
+                    let _ = write_atomic(&meta_file, &json);
+                }
+                Ok(entries)
+            }
+            Ok(resp) if resp.status() == StatusCode::OK => {
+                let new_etag = resp
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let bytes = read_body(resp, THEME_INDEX_MAX_BYTES, |_, _| {}).await?;
+                let text = String::from_utf8(bytes).map_err(|_| unreadable())?;
+                let validated = parse_theme_history(&entry.id, &text)?;
+                let _ = write_atomic(&cache_file, text.as_bytes());
+                if let Ok(json) = serde_json::to_vec(&CacheMeta {
+                    etag: new_etag,
+                    fetched_at: now_secs(),
+                }) {
+                    let _ = write_atomic(&meta_file, &json);
+                }
+                Ok(validated)
+            }
+            Ok(resp) => match cached {
+                Some((entries, _)) => Ok(entries),
+                None => anyhow::bail!(
+                    "The theme version history is not available right now (HTTP {})",
+                    resp.status().as_u16()
+                ),
+            },
+            Err(err) => match cached {
+                Some((entries, _)) => Ok(entries),
+                None => Err(err),
+            },
+        }
+    }
+
+    /// Resolve a catalogue selection to its immutable archived release
+    /// (`dist/versions/<id>/<version>/theme.muqun-theme`) instead of `history[0]`
+    /// or the cacheable flat alias (`dist/<id>.muqun-theme`). Legacy entries
+    /// without `history` (and already-selected history entries) return as-is.
+    pub async fn resolve_download(&self, entry: &IndexEntry) -> anyhow::Result<IndexEntry> {
+        if entry.history.is_none() {
+            return Ok(entry.clone());
+        }
+        let releases = self.history(entry).await?;
+        resolve_release_from_history(entry, &releases)
     }
 
     /// Download a public HTTPS `.muqun-theme` link (Settings / paste import).
@@ -685,5 +883,88 @@ mod tests {
         );
         let decoded = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (THUMB_W, THUMB_H));
+    }
+
+    #[test]
+    fn newest_first_index_order_and_published_at_are_preserved_verbatim() {
+        let text = r#"{"format":"muqun-themes-index","themes":[
+            {"id":"vermilion-loop","name":"Vermilion Loop","version":"1.0.0","package":"dist/vermilion-loop.muqun-theme","bytes":100,"publishedAt":"2026-12-29T13:19:50+08:00"},
+            {"id":"neon-relay","name":"Neon Relay","version":"1.0.0","package":"dist/neon-relay.muqun-theme","bytes":120,"publishedAt":"2026-12-29T13:20:27+08:00"},
+            {"id":"acacia-afterglow","name":"Acacia Afterglow","version":"1.0.0","package":"dist/acacia-afterglow.muqun-theme","bytes":90,"publishedAt":"2026-08-01T10:00:00Z"}
+        ]}"#;
+        let entries = parse_theme_index(text).unwrap();
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["vermilion-loop", "neon-relay", "acacia-afterglow"],
+            "gallery must preserve catalogue chronology instead of re-sorting alphabetically"
+        );
+        assert_eq!(
+            entries[0].published_at.as_deref(),
+            Some("2026-12-29T13:19:50+08:00")
+        );
+    }
+
+    #[test]
+    fn history_validates_immutable_paths_and_pins_exact_selected_version() {
+        let head = parse_theme_index(
+            r#"{"format":"muqun-themes-index","themes":[
+                {"id":"loop","name":"Loop","version":"2.0.0","package":"dist/loop.muqun-theme",
+                 "bytes":200,"history":"dist/versions/loop/index.json"}
+            ]}"#,
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(
+            theme_history_url(&head, THEME_GALLERY_BASE)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "https://muqun.dev/api/themes/dist/versions/loop/index.json"
+        );
+        let mut arbitrary_history = head.clone();
+        arbitrary_history.history = Some("dist/versions/other/index.json".into());
+        assert!(theme_history_url(&arbitrary_history, THEME_GALLERY_BASE).is_err());
+
+        let history_doc = r#"{"format":"muqun-themes-index","themes":[
+            {"id":"loop","name":"Loop","version":"1.0.0","package":"dist/versions/loop/1.0.0/theme.muqun-theme","preview":"dist/versions/loop/1.0.0/preview.webp","bytes":180},
+            {"id":"loop","name":"Loop","version":"3.0.0","package":"dist/versions/loop/3.0.0/theme.muqun-theme","preview":"dist/versions/loop/3.0.0/preview.png","bytes":220},
+            {"id":"loop","name":"Loop","version":"2.0.0","package":"dist/versions/loop/2.0.0/theme.muqun-theme","preview":"dist/versions/loop/2.0.0/preview.webp","bytes":200}
+        ]}"#;
+        let releases = parse_theme_history("loop", history_doc).unwrap();
+        let versions: Vec<&str> = releases.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, ["3.0.0", "2.0.0", "1.0.0"]);
+
+        // Default catalogue download resolves exact head version (2.0.0), never history[0] (3.0.0)
+        // or the flat 1h cached alias dist/loop.muqun-theme.
+        let resolved = resolve_release_from_history(&head, &releases).unwrap();
+        assert_eq!(resolved.version, "2.0.0");
+        assert_eq!(
+            theme_package_url(&resolved, THEME_GALLERY_BASE)
+                .unwrap()
+                .as_str(),
+            "https://muqun.dev/api/themes/dist/versions/loop/2.0.0/theme.muqun-theme"
+        );
+        assert!(resolved.history.is_none());
+
+        let mut missing = head.clone();
+        missing.version = "2.5.0".into();
+        assert!(resolve_release_from_history(&missing, &releases).is_err());
+
+        for bad_doc in [
+            // Nested history chain forbidden
+            r#"{"format":"muqun-themes-index","themes":[{"id":"loop","name":"Loop","version":"2.0.0","package":"dist/versions/loop/2.0.0/theme.muqun-theme","history":"dist/versions/loop/index.json","bytes":200}]}"#,
+            // Flat alias inside history forbidden
+            r#"{"format":"muqun-themes-index","themes":[{"id":"loop","name":"Loop","version":"2.0.0","package":"dist/loop.muqun-theme","bytes":200}]}"#,
+            // Leading-zero semver forbidden
+            r#"{"format":"muqun-themes-index","themes":[{"id":"loop","name":"Loop","version":"02.0.0","package":"dist/versions/loop/02.0.0/theme.muqun-theme","bytes":200}]}"#,
+            // Mismatched theme id forbidden
+            r#"{"format":"muqun-themes-index","themes":[{"id":"other","name":"Loop","version":"2.0.0","package":"dist/versions/other/2.0.0/theme.muqun-theme","bytes":200}]}"#,
+        ] {
+            assert!(
+                parse_theme_history("loop", bad_doc).is_err(),
+                "expected invalid history to fail: {bad_doc}"
+            );
+        }
     }
 }

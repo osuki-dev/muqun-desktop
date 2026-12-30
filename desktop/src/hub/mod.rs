@@ -43,6 +43,19 @@ pub const TIMELINE_GROUPS_CAPABILITY: &str = "agent_timeline_groups_v1";
 /// sessions (`/api/orchestrations/bots/{id}/{open,dispatch}`).
 pub const BOT_SESSIONS_CAPABILITY: &str = "agent_orchestration_bot_sessions_v1";
 
+/// Capability advertised by Gateways implementing custom Named Bot avatars
+/// (`/api/orchestrations/bots/{id}/avatar*`).
+pub const BOT_AVATARS_CAPABILITY: &str = "agent_orchestration_bot_avatars_v1";
+
+/// Capability advertised by Gateways implementing flexible Named Bot modes
+/// (`default_shepherd`, `persona_asids`, `POST /api/orchestrations/bots/{id}/start`,
+/// and `Start.bot_id` Shepherd Lead support).
+pub const BOT_MODES_CAPABILITY: &str = "agent_orchestration_bot_modes_v1";
+
+/// Capability advertised by Gateways implementing strict handover target
+/// pinning (`Start.strict_preferred_coordinator` and `Start.machine`).
+pub const STRICT_HANDOVER_CAPABILITY: &str = "agent_orchestration_strict_handover_v1";
+
 /// Copyable shell command shown when a Gateway must be upgraded manually once.
 pub const REMOTE_GATEWAY_MANUAL_UPGRADE_CMD: &str = "curl -fsSL https://muqun.dev/gateway.sh | sh";
 
@@ -166,13 +179,16 @@ pub struct PresentedAsset {
 }
 
 /// One file read over a remote Gateway (`/api/agent-sessions/{asid}/file-asset`
-/// + `/api/assets/{id}/content`).
+/// + `/api/assets/{id}/content` or `/download`).
 #[derive(Debug, Clone)]
 pub struct RemoteFile {
     pub name: String,
     pub mime: Option<String>,
     pub size: Option<u64>,
     pub bytes: Vec<u8>,
+    /// Pre-cached local temporary file when streamed in bounded Range chunks,
+    /// avoiding holding >=200 MB PDFs, videos, or archives in memory.
+    pub cached_path: Option<std::path::PathBuf>,
 }
 
 /// What one linked computer answered about a file path, asked with this
@@ -185,7 +201,7 @@ pub enum FileProbe {
     /// No such file there, or none it shares (hidden, a symlink, outside
     /// home and temp): the gateway answers both alike.
     Missing,
-    /// Larger than the gateway hands over (25 MiB).
+    /// Larger than the gateway's configured `files.present` size limit.
     TooLarge,
     /// Its file reader was busy or slow: worth another try.
     Busy,
@@ -1555,6 +1571,17 @@ pub trait SessionHub: Send + Sync {
         _limit: Option<u64>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, FileProbe>> + Send + 'a>>
     {
+        Box::pin(async { Err(FileProbe::NotPaired) })
+    }
+    /// Stream `asset` from a linked peer computer (`peer_id`) in bounded HTTP
+    /// Range chunks directly to a local temporary file.
+    fn read_peer_asset_file<'a>(
+        &'a self,
+        _peer_id: &'a str,
+        _asset: &'a PresentedAsset,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<RemoteFile, FileProbe>> + Send + 'a>,
+    > {
         Box::pin(async { Err(FileProbe::NotPaired) })
     }
     /// List Muqun's built-in MCP server and external upstream MCP servers

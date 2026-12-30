@@ -2,8 +2,10 @@
 //! `sessions.send`) across this computer and linked fleet peers.
 //!
 //! Security boundaries:
-//! - Exposed only to `ToolScope::All` callers (Leads and local owner sessions),
-//!   never to `ToolScope::Bot` or peer-isolated `ToolScope::TaskSession`.
+//! - Exposed to `ToolScope::All` and local `ToolScope::Bot` callers (Leads,
+//!   local owner sessions, and local delegated Bots/reviewers), never to
+//!   peer-isolated `ToolScope::TaskSession` (`sessions.move` remains
+//!   `ToolScope::All` only).
 //! - Remote calls (`machine`) enforce `requested_for_forwarding` +
 //!   `allow_forwarding` (strict one-hop limit) on the caller and
 //!   `require_device_or_peer` + `accepts_delegations()` on the receiving peer.
@@ -37,7 +39,7 @@ use crate::tasks::domain::{
 use crate::{api_error, ApiResult, AppState};
 
 pub(crate) const CAPABILITY: &str = "mcp_sessions_v1";
-pub(crate) const MAX_AGENT_MESSAGE_HOPS: u8 = 8;
+pub(crate) const MAX_AGENT_MESSAGE_HOPS: u8 = 16;
 
 const DEFAULT_LIST_LIMIT: usize = 30;
 const MAX_LIST_LIMIT: usize = 100;
@@ -46,9 +48,9 @@ const MAX_READ_LIMIT: usize = 50;
 const MAX_SEND_MESSAGE_BYTES: usize = 32 * 1024;
 const TIMELINE_FETCH_ITEMS: usize = 80;
 const HOP_RESET_WINDOW_MS: u64 = 10 * 60 * 1000;
-const PAIR_RATE_LIMIT_MAX: usize = 6;
+const PAIR_RATE_LIMIT_MAX: usize = 30;
 const PAIR_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
-pub(crate) const AUTO_DEDUP_WINDOW: Duration = Duration::from_secs(90);
+pub(crate) const AUTO_DEDUP_WINDOW: Duration = Duration::from_secs(15);
 pub(crate) const EXPLICIT_DEDUP_WINDOW: Duration = Duration::from_secs(30 * 60);
 const IDLE_WATCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const IDLE_QUEUE_GRACE: Duration = Duration::from_millis(150);
@@ -307,6 +309,22 @@ impl AgentMessagingGuard {
             }
         }
     }
+
+    /// Cancel an active one-shot `notify_when_idle` watcher when `target_asid`
+    /// already replied explicitly to `caller_asid` via `sessions.send`, so
+    /// `caller_asid` is not woken up a second time on turn idle.
+    pub(crate) fn cancel_watcher(&self, caller_asid: &str, target_asid: &str) -> bool {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some((_, abort)) = guard
+                .watchers
+                .remove(&(caller_asid.to_owned(), target_asid.to_owned()))
+            {
+                abort.abort();
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub(crate) fn validate_idempotency_key(
@@ -423,7 +441,7 @@ pub(crate) fn format_agent_message_envelope(
         "<muqun-agent-message msg_id=\"{msg_id}\" from_machine=\"{from_machine}\" from_server_id=\"{from_server_id}\" from_agent=\"{from_agent}\" from_asid=\"{from_asid}\" hop=\"{hop}/{MAX_AGENT_MESSAGE_HOPS}\" verified=\"{verified}\">\n\
          {escaped_body}\n\
          </muqun-agent-message>\n\
-         [System note: Cross-session message from another Muqun agent, not typed by the human owner. If a reply is needed, call `sessions.send` targeting `from_asid` (with `machine` set to `from_machine` when remote). Reply ONLY with a requested result or a necessary clarifying question — never send acknowledgement-only (\"got it\" / \"thanks\") replies.]"
+         [System note: Cross-session message from another Muqun agent, hidden from the user's chat UI. Reply via `sessions.send` to `from_asid` (with `machine: \"{from_machine}\"` if remote) only when an answer or final deliverable is needed — never send \"got it\" acks or incremental progress pings (each message starts an LLM turn), and keep internal agent coordination out of the user's visible chat unless reporting an outcome the user asked for.]"
     )
 }
 
@@ -551,6 +569,7 @@ pub(crate) struct ListSessionsRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ReadSessionRequest {
+    #[serde(alias = "to")]
     pub asid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -562,6 +581,7 @@ pub(crate) struct ReadSessionRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SendSessionRequest {
+    #[serde(alias = "to")]
     pub asid: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -741,12 +761,12 @@ fn expand_home_dir(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-async fn resolve_session_manager(
+async fn resolve_exact_asid(
     state: &AppState,
     asid: &str,
     agent_hint: Option<&str>,
-) -> Result<(Arc<AgentManager>, AgentSessionInfo), SessionToolError> {
-    if let Some(agent_id) = agent_hint.map(str::trim).filter(|s| !s.is_empty()) {
+) -> Result<Option<(Arc<AgentManager>, AgentSessionInfo)>, SessionToolError> {
+    if let Some(agent_id) = agent_hint {
         if !state.agent_runtime.is_known_agent(agent_id) {
             return Err(SessionToolError::bad_request(format!(
                 "Unknown agent_id '{agent_id}'"
@@ -762,28 +782,22 @@ async fn resolve_session_manager(
                     format!("Agent '{agent_id}' is not available"),
                 )
             })?;
-        let info = manager
-            .sessions()
-            .get_session(asid)
-            .await
-            .ok()
-            .filter(|s| !s.deleted)
-            .ok_or_else(|| {
-                SessionToolError::not_found(format!(
-                    "Session '{asid}' was not found on agent '{agent_id}'"
-                ))
-            })?;
-        state
-            .agent_runtime
-            .record_session_route(asid, manager.agent().kind())
-            .await;
-        return Ok((manager, info));
+        if let Ok(info) = manager.sessions().get_session(asid).await {
+            if !info.deleted {
+                state
+                    .agent_runtime
+                    .record_session_route(asid, manager.agent().kind())
+                    .await;
+                return Ok(Some((manager, info)));
+            }
+        }
+        return Ok(None);
     }
 
     if let Ok(manager) = state.agent_runtime.request_manager_for_session(asid).await {
         if let Ok(info) = manager.sessions().get_session(asid).await {
             if !info.deleted {
-                return Ok((manager, info));
+                return Ok(Some((manager, info)));
             }
         }
     }
@@ -802,13 +816,170 @@ async fn resolve_session_manager(
                     .agent_runtime
                     .record_session_route(asid, manager.agent().kind())
                     .await;
-                return Ok((manager, info));
+                return Ok(Some((manager, info)));
             }
         }
     }
-    Err(SessionToolError::not_found(format!(
-        "Session '{asid}' was not found"
-    )))
+    Ok(None)
+}
+
+/// Resolve `selector` by exact `asid`, `task_id` (`t_...`), Named Bot name/ID,
+/// or session title (exact case-insensitive match first, then unambiguous
+/// case-insensitive title substring).
+async fn resolve_session_manager(
+    state: &AppState,
+    selector: &str,
+    agent_hint: Option<&str>,
+) -> Result<(Arc<AgentManager>, AgentSessionInfo), SessionToolError> {
+    let hint = agent_hint.map(str::trim).filter(|s| !s.is_empty());
+
+    // 1. Fast path: exact session `asid`.
+    if let Some(found) = resolve_exact_asid(state, selector, hint).await? {
+        return Ok(found);
+    }
+
+    // 2. Task ID (`t_...`) bound to a local `AgentSession`.
+    if selector.starts_with("t_") {
+        if let Ok(Some(task)) = state.tasks.task(&TaskId(selector.to_owned())).await {
+            if let TaskBinding::AgentSession {
+                ref agent_id,
+                ref asid,
+            } = task.binding
+            {
+                if hint.is_none_or(|h| h.eq_ignore_ascii_case(agent_id)) {
+                    if let Some(found) =
+                        resolve_exact_asid(state, asid, Some(agent_id.as_str())).await?
+                    {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Named Bot ID, current name, or historical name alias -> active BotHome.
+    if let Ok(Some(bot)) = crate::orchestration::bots::store::resolve(&state.db, selector).await {
+        if let Ok(Some(home)) =
+            crate::orchestration::bots::store::bot_home(&state.db, &bot.id).await
+        {
+            if hint.is_none_or(|h| h.eq_ignore_ascii_case(&home.agent_id)) {
+                if let Some(found) =
+                    resolve_exact_asid(state, &home.asid, Some(home.agent_id.as_str())).await?
+                {
+                    return Ok(found);
+                }
+            }
+        }
+    }
+
+    // 4. Session title resolution (exact case-insensitive title first, then unique substring).
+    let managers = match hint {
+        Some(id) => {
+            let m = state
+                .agent_runtime
+                .request_manager_for_agent(id)
+                .await
+                .ok_or_else(|| {
+                    SessionToolError::unavailable(
+                        "agent_unavailable",
+                        format!("Agent '{id}' is not available"),
+                    )
+                })?;
+            vec![m]
+        }
+        None => state.agent_runtime.all_managers().await,
+    };
+    let query = SessionQuery {
+        limit: Some(MAX_LIST_LIMIT),
+        ..Default::default()
+    };
+    let lists = futures::future::join_all(
+        managers
+            .iter()
+            .map(|manager| manager.sessions().list_sessions(&query)),
+    )
+    .await;
+
+    let wanted_lower = selector.trim().to_lowercase();
+    let mut exact_matches: Vec<(Arc<AgentManager>, AgentSessionInfo)> = Vec::new();
+    let mut partial_matches: Vec<(Arc<AgentManager>, AgentSessionInfo)> = Vec::new();
+
+    for (manager, list) in managers.into_iter().zip(lists) {
+        let Ok(items) = list else {
+            continue;
+        };
+        for info in items {
+            if info.deleted || state.agent_runtime.is_ephemeral_session(&info.asid.0) {
+                continue;
+            }
+            if is_peer_isolated(state, &info.agent_id, &info.asid.0).await {
+                continue;
+            }
+            let title_trimmed = info.title.trim();
+            if title_trimmed.is_empty() {
+                continue;
+            }
+            let title_lower = title_trimmed.to_lowercase();
+            if title_lower == wanted_lower {
+                exact_matches.push((manager.clone(), info));
+            } else if wanted_lower.chars().count() >= 2 && title_lower.contains(&wanted_lower) {
+                partial_matches.push((manager.clone(), info));
+            }
+        }
+    }
+
+    let rank_key = |info: &AgentSessionInfo| {
+        let active = matches!(
+            info.status,
+            AgentSessionStatus::Busy | AgentSessionStatus::Retry
+        );
+        (active, info.updated_ms)
+    };
+
+    if !exact_matches.is_empty() {
+        exact_matches.sort_by_key(|(_, a)| std::cmp::Reverse(rank_key(a)));
+        let (manager, info) = exact_matches.swap_remove(0);
+        state
+            .agent_runtime
+            .record_session_route(&info.asid.0, manager.agent().kind())
+            .await;
+        return Ok((manager, info));
+    }
+
+    if partial_matches.len() == 1 {
+        let (manager, info) = partial_matches.swap_remove(0);
+        state
+            .agent_runtime
+            .record_session_route(&info.asid.0, manager.agent().kind())
+            .await;
+        return Ok((manager, info));
+    }
+    if partial_matches.len() > 1 {
+        partial_matches.sort_by_key(|(_, a)| std::cmp::Reverse(rank_key(a)));
+        let candidates: Vec<String> = partial_matches
+            .iter()
+            .take(5)
+            .map(|(_, info)| {
+                format!(
+                    "'{}' (asid: {}, agent: {})",
+                    info.title, info.asid.0, info.agent_id
+                )
+            })
+            .collect();
+        return Err(SessionToolError::bad_request(format!(
+            "Selector '{selector}' matched multiple sessions; specify exact title or asid: {}",
+            candidates.join("; ")
+        )));
+    }
+
+    match hint {
+        Some(agent_id) => Err(SessionToolError::not_found(format!(
+            "Session '{selector}' was not found on agent '{agent_id}'"
+        ))),
+        None => Err(SessionToolError::not_found(format!(
+            "Session '{selector}' was not found"
+        ))),
+    }
 }
 
 pub(crate) async fn list_local(
@@ -888,6 +1059,7 @@ pub(crate) async fn list_local(
         }
     }
 
+    crate::agents::routes::filter_superseded_bot_sessions(state, &mut sessions).await;
     crate::agents::routes::apply_session_parent_links(state, &mut sessions).await;
     sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
 
@@ -977,19 +1149,63 @@ pub(crate) async fn list_local(
     }))
 }
 
+fn extract_xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let pattern = format!("{key}=\"");
+    let start = tag.find(&pattern)? + pattern.len();
+    let end = tag[start..].find('"')? + start;
+    Some(&tag[start..end])
+}
+
+/// Unwrap `<muqun-agent-message>` / `<muqun-agent-notice>` envelopes into
+/// compact plain text when another agent inspects a session via `sessions.read`.
+fn unwrap_envelope_for_read(item: &TimelineItem) -> TimelineItem {
+    let AgentPart::Text { ref text } = item.part else {
+        return item.clone();
+    };
+    let trimmed = crate::mcp::inject::without_discovery_briefing(text).trim();
+    let (kind_label, close_tag) = if trimmed.starts_with("<muqun-agent-message") {
+        ("Agent message", "</muqun-agent-message>")
+    } else if trimmed.starts_with("<muqun-agent-notice") {
+        ("Agent notice", "</muqun-agent-notice>")
+    } else {
+        return item.clone();
+    };
+    let Some(open_end) = trimmed.find('>') else {
+        return item.clone();
+    };
+    let open_tag = &trimmed[..open_end];
+    let rest = &trimmed[open_end + 1..];
+    let body = match rest.rfind(close_tag) {
+        Some(close_at) => rest[..close_at].trim(),
+        None => rest.trim(),
+    };
+    let from_machine = extract_xml_attr(open_tag, "from_machine").unwrap_or("local");
+    let from_agent = extract_xml_attr(open_tag, "from_agent").unwrap_or("agent");
+    let from_asid = extract_xml_attr(open_tag, "from_asid").unwrap_or("");
+    let formatted = if from_asid.is_empty() {
+        format!("[{kind_label} from {from_machine}/{from_agent}]: {body}")
+    } else {
+        format!("[{kind_label} from {from_machine}/{from_agent} ({from_asid})]: {body}")
+    };
+    let mut cleaned = item.clone();
+    cleaned.part = AgentPart::Text { text: formatted };
+    cleaned
+}
+
 pub(crate) async fn read_local(
     state: &AppState,
     req: ReadSessionRequest,
 ) -> Result<Value, SessionToolError> {
-    let asid = req.asid.trim();
-    if asid.is_empty() || asid.len() > 256 {
+    let selector = req.asid.trim();
+    if selector.is_empty() || selector.len() > 256 {
         return Err(SessionToolError::bad_request("asid must be non-empty"));
     }
     let limit = req
         .limit
         .map(|n| (n as usize).clamp(1, MAX_READ_LIMIT))
         .unwrap_or(DEFAULT_READ_LIMIT);
-    let (manager, info) = resolve_session_manager(state, asid, req.agent_id.as_deref()).await?;
+    let (manager, info) = resolve_session_manager(state, selector, req.agent_id.as_deref()).await?;
+    let asid = info.asid.0.as_str();
     let agent_id = manager.agent().kind().to_owned();
     if is_peer_isolated(state, &agent_id, asid).await {
         return Err(SessionToolError::forbidden(
@@ -1044,7 +1260,10 @@ pub(crate) async fn read_local(
         .unwrap_or(req.cursor.unwrap_or(0));
     let mut items: Vec<Value> = slice
         .iter()
-        .map(|(_, item)| crate::tasks::service::compact_item(item))
+        .map(|(_, item)| {
+            let cleaned = unwrap_envelope_for_read(item);
+            crate::tasks::service::compact_item(&cleaned)
+        })
         .collect();
     for val in &mut items {
         if let Some(text) = val.get("text").and_then(Value::as_str) {
@@ -1147,20 +1366,20 @@ pub(crate) async fn move_local(
     }))
 }
 
-/// Refuse when a Lead accidentally uses `sessions.send` on its own active or
-/// idle delegated Bot session so `detach_idle_callback_tasks` does not sever
-/// task tracking.
-async fn guard_not_own_bot_session(
+/// Whether `target_asid` is bound to a delegated Bot sub-task owned by the
+/// calling Lead session. When true, delivering a cross-session message keeps
+/// task tracking attached rather than detaching the Bot task.
+async fn is_caller_delegated_bot_session(
     state: &AppState,
     target_asid: &str,
     caller_asid: Option<&str>,
     caller_task_id: Option<&TaskId>,
-) -> Result<(), SessionToolError> {
+) -> bool {
     if caller_asid.is_none() && caller_task_id.is_none() {
-        return Ok(());
+        return false;
     }
     if state.tasks.is_session_detached(target_asid) {
-        return Ok(());
+        return false;
     }
     let Ok(recent) = state
         .tasks
@@ -1171,19 +1390,19 @@ async fn guard_not_own_bot_session(
         })
         .await
     else {
-        return Ok(());
+        return false;
     };
     let Some(latest) = recent
         .iter()
         .filter(|t| t.kind == TaskKind::Delegation)
         .max_by(|a, b| (a.created_ms, &a.id.0).cmp(&(b.created_ms, &b.id.0)))
     else {
-        return Ok(());
+        return false;
     };
     if latest.state == TaskState::Cancelled
         || !state.tasks.is_delegated_subtask(state, latest).await
     {
-        return Ok(());
+        return false;
     }
     let mut owned_by_caller = false;
     if let Some(caller_sid) = caller_asid {
@@ -1240,13 +1459,64 @@ async fn guard_not_own_bot_session(
             }
         }
     }
-    if owned_by_caller {
-        return Err(SessionToolError::bad_request(format!(
-            "Session '{target_asid}' is bound to your delegated Bot task '{}'. Use tasks.send(task_id: \"{}\") instead of sessions.send so task tracking stays intact.",
-            latest.id.0, latest.id.0
-        )));
+    owned_by_caller
+}
+
+/// Whether `caller_asid` (or `caller_task_id`) is currently running a delegated
+/// sub-task whose parent `NoticeTarget::Session` is `target_asid`. A delegated
+/// sub-task must report completion or blocking via `tasks.complete` rather than
+/// sending `sessions.send` to its own parent (which would wake the parent twice:
+/// once for `<muqun-agent-message>` and again for `[Muqun task update]`).
+async fn is_target_parent_of_caller_delegated_subtask(
+    state: &AppState,
+    target_asid: &str,
+    caller_asid: Option<&str>,
+    caller_task_id: Option<&TaskId>,
+) -> bool {
+    if let Some(tid) = caller_task_id {
+        if let Ok(Some(task)) = state.tasks.task(tid).await {
+            if !task.state.is_terminal()
+                && state.tasks.is_delegated_subtask(state, &task).await
+                && matches!(
+                    state.tasks.notice_of(&task.id).await,
+                    Some(NoticeTarget::Session { asid, .. }) if asid == target_asid
+                )
+            {
+                return true;
+            }
+        }
     }
-    Ok(())
+    let Some(caller_sid) = caller_asid else {
+        return false;
+    };
+    if state.tasks.is_session_detached(caller_sid) {
+        return false;
+    }
+    let Ok(recent) = state
+        .tasks
+        .open_tasks(TaskFilter {
+            asid: Some(caller_sid.to_owned()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+    else {
+        return false;
+    };
+    let Some(latest) = recent
+        .iter()
+        .filter(|t| t.kind == TaskKind::Delegation && !t.state.is_terminal())
+        .max_by(|a, b| (a.created_ms, &a.id.0).cmp(&(b.created_ms, &b.id.0)))
+    else {
+        return false;
+    };
+    if !state.tasks.is_delegated_subtask(state, latest).await {
+        return false;
+    }
+    matches!(
+        state.tasks.notice_of(&latest.id).await,
+        Some(NoticeTarget::Session { asid, .. }) if asid == target_asid
+    )
 }
 
 async fn read_last_assistant_text(manager: &AgentManager, asid: &str) -> String {
@@ -1461,8 +1731,8 @@ pub(crate) async fn send_local(
     sender: SenderIdentity,
     caller_task_id: Option<&TaskId>,
 ) -> Result<Value, SessionToolError> {
-    let asid = req.asid.trim();
-    if asid.is_empty() || asid.len() > 256 {
+    let selector = req.asid.trim();
+    if selector.is_empty() || selector.len() > 256 {
         return Err(SessionToolError::bad_request("asid must be non-empty"));
     }
     let clean = req.message.trim();
@@ -1487,10 +1757,40 @@ pub(crate) async fn send_local(
     };
     let explicit_idem = validate_idempotency_key(req.idempotency_key.as_deref())?;
 
+    if sender.from_server_id == state.config.server_id
+        && sender.from_asid.as_deref() == Some(selector)
+    {
+        return Err(SessionToolError::bad_request(
+            "cannot send a message to the calling session itself",
+        ));
+    }
+
+    let (manager, info) = resolve_session_manager(state, selector, req.agent_id.as_deref()).await?;
+    let asid = info.asid.0.as_str();
     if sender.from_server_id == state.config.server_id && sender.from_asid.as_deref() == Some(asid)
     {
         return Err(SessionToolError::bad_request(
             "cannot send a message to the calling session itself",
+        ));
+    }
+    let agent_id = manager.agent().kind().to_owned();
+    if is_peer_isolated(state, &agent_id, asid).await {
+        return Err(SessionToolError::forbidden(
+            "session_restricted",
+            "Cannot send direct messages to a remote peer-isolated task session",
+        ));
+    }
+    if sender.from_server_id == state.config.server_id
+        && is_target_parent_of_caller_delegated_subtask(
+            state,
+            asid,
+            sender.from_asid.as_deref(),
+            caller_task_id,
+        )
+        .await
+    {
+        return Err(SessionToolError::bad_request(
+            "Delegated sub-tasks report back to their parent session automatically via tasks.complete (use outcome: \"blocked\" with a question if you need input); do not also call sessions.send to your parent session, which would wake it twice.",
         ));
     }
 
@@ -1543,18 +1843,14 @@ pub(crate) async fn send_local(
         .agent_messaging
         .check_pair_rate_limit(&caller_key, asid)?;
 
-    let (manager, info) = resolve_session_manager(state, asid, req.agent_id.as_deref()).await?;
-    let agent_id = manager.agent().kind().to_owned();
-    if is_peer_isolated(state, &agent_id, asid).await {
-        return Err(SessionToolError::forbidden(
-            "session_restricted",
-            "Cannot send direct messages to a remote peer-isolated task session",
-        ));
-    }
-
-    if sender.from_server_id == state.config.server_id {
-        guard_not_own_bot_session(state, asid, sender.from_asid.as_deref(), caller_task_id).await?;
-    }
+    let preserve_own_bot_task = sender.from_server_id == state.config.server_id
+        && is_caller_delegated_bot_session(
+            state,
+            asid,
+            sender.from_asid.as_deref(),
+            caller_task_id,
+        )
+        .await;
 
     let prior_status = info.status;
     let msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
@@ -1590,9 +1886,11 @@ pub(crate) async fn send_local(
     let session_id = AgentSessionId(asid.to_owned());
     // Detach any finished or idle callback/Bot sub-task from an unrelated
     // caller before delivering a cross-session message so it never reopens an
-    // old Bot assignment. Never stamp `person_prompted` or present a user chat
-    // bubble: cross-session messages are silent agent-only context.
-    state.tasks.detach_idle_callback_tasks(state, asid).await;
+    // old Bot assignment, while preserving task tracking when the caller is
+    // messaging its own delegated Bot session.
+    if !preserve_own_bot_task {
+        state.tasks.detach_idle_callback_tasks(state, asid).await;
+    }
     let _native_id = manager
         .prompts()
         .send_with_receipt(
@@ -1610,6 +1908,11 @@ pub(crate) async fn send_local(
             )
         })?;
 
+    if sender.from_server_id == state.config.server_id {
+        if let Some(from_sid) = sender.from_asid.as_deref() {
+            state.agent_messaging.cancel_watcher(asid, from_sid);
+        }
+    }
     state
         .agent_messaging
         .record_incoming_hop(asid, effective_hop);
@@ -2011,10 +2314,17 @@ mod tests {
         assert!(err, "{forbidden}");
         assert_eq!(forbidden["error"], "delegations_disabled");
 
-        // ToolScope::Bot cannot list or send to arbitrary sessions.
-        let bot_mcp = MuqunMcp::serving(box_gw, runtime_session("claude"), ToolScope::Bot);
-        assert!(bot_mcp.get_tool("sessions.list").is_none());
-        assert!(bot_mcp.get_tool("sessions.send").is_none());
+        // Local ToolScope::Bot CAN discover, read, and reply/send cross-session messages,
+        // while peer-isolated ToolScope::TaskSession cannot.
+        let bot_mcp = MuqunMcp::serving(box_gw.clone(), runtime_session("claude"), ToolScope::Bot);
+        assert!(bot_mcp.get_tool("sessions.list").is_some());
+        assert!(bot_mcp.get_tool("sessions.read").is_some());
+        assert!(bot_mcp.get_tool("sessions.send").is_some());
+        assert!(bot_mcp.get_tool("sessions.move").is_none());
+        let peer_task_mcp =
+            MuqunMcp::serving(box_gw, runtime_session("claude"), ToolScope::TaskSession);
+        assert!(peer_task_mcp.get_tool("sessions.list").is_none());
+        assert!(peer_task_mcp.get_tool("sessions.send").is_none());
     }
 
     #[tokio::test]
@@ -2534,7 +2844,10 @@ mod tests {
             assert!(wire.contains("from_agent=\"claude\""), "{wire}");
             assert!(wire.contains("from_asid=\"caller-remote-1\""), "{wire}");
             assert!(wire.contains("verified=\"true\""), "{wire}");
-            assert!(wire.contains("hop=\"1/8\""), "{wire}");
+            assert!(
+                wire.contains(&format!("hop=\"1/{MAX_AGENT_MESSAGE_HOPS}\"")),
+                "{wire}"
+            );
             // Closing tags inside the untrusted body are escaped so only the real closing tag exists.
             assert_eq!(
                 wire.matches("</muqun-agent-message>").count(),
@@ -2565,14 +2878,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lead_cannot_sessions_send_its_own_delegated_bot_but_unrelated_session_can() {
+    async fn lead_and_peer_sessions_can_message_by_title_or_task_id_preserving_own_bot_tracking() {
         let mut state = test_state("admin", Vec::new());
         state.config.label = "box".into();
-        let claude = FakeAgent::new("claude").with_sessions(&[
+        let mut claude = FakeAgent::new("claude").with_sessions(&[
             ("lead-ses", 1),
             ("bot-ses", 2),
             ("other-ses", 3),
         ]);
+        claude.sessions[0].title = "Checkout Service API".into();
+        claude.sessions[1].title = "Mobile Build Worker".into();
+        claude.sessions[2].title = "Release preflight".into();
         let prompts = claude.prompts.clone();
         state.agent_runtime.attach_for_test(claude.manager()).await;
 
@@ -2622,12 +2938,12 @@ mod tests {
             .unwrap();
         let bot_tid = bot_view.task_id.clone();
 
-        // Lead session calling `sessions.send` on its own Bot must be refused with `tasks.send`.
-        let before_send = prompts.lock().unwrap().len();
-        let err = send_local(
+        // 1. Lead session calling `sessions.send` on its own Bot (even by `task_id`!) delivers
+        //    cleanly WITHOUT detaching task tracking!
+        let lead_to_bot = send_local(
             &state,
             SendSessionRequest {
-                asid: "bot-ses".into(),
+                asid: bot_tid.clone(),
                 message: "hey bot".into(),
                 agent_id: None,
                 delivery: None,
@@ -2649,22 +2965,42 @@ mod tests {
             Some(&lead_tid),
         )
         .await
-        .unwrap_err();
-        assert_eq!(err.code, "invalid_request");
+        .unwrap();
+        assert_eq!(lead_to_bot["asid"], "bot-ses");
         assert!(
-            err.message
-                .contains(&format!("tasks.send(task_id: \"{bot_tid}\")")),
-            "expected tasks.send hint: {}",
-            err.message
+            !state.tasks.is_session_detached("bot-ses"),
+            "Lead messaging its own Bot must keep task tracking attached"
         );
-        assert_eq!(prompts.lock().unwrap().len(), before_send);
-        assert!(!prompts
+        assert!(prompts
             .lock()
             .unwrap()
             .iter()
             .any(|p| p.contains("hey bot")));
 
-        // An unrelated session (`other-ses`) CAN send to `bot-ses` once finished.
+        // 2. Direct addressing by human session title (and JSON `"to"` alias) resolves without needing UUID!
+        let by_title_req: SendSessionRequest = serde_json::from_value(json!({
+            "to": "Checkout Service API",
+            "message": "mini is online now",
+        }))
+        .unwrap();
+        let title_res = send_local(
+            &state,
+            by_title_req,
+            SenderIdentity {
+                from_machine: state.config.label.clone(),
+                from_server_id: state.config.server_id.clone(),
+                from_agent: "claude".into(),
+                from_asid: Some("other-ses".into()),
+                verified: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(title_res["asid"], "lead-ses");
+        assert_eq!(title_res["title"], "Checkout Service API");
+
+        // 3. An unrelated session (`other-ses`) CAN send to `bot-ses` once finished and detaches idle callback tracking.
         state
             .tasks
             .complete(&TaskId(bot_tid), "done", Outcome::Done)
@@ -2673,7 +3009,7 @@ mod tests {
         let ok_res = send_local(
             &state,
             SendSessionRequest {
-                asid: "bot-ses".into(),
+                asid: "Mobile Build Worker".into(),
                 message: "unrelated ping".into(),
                 agent_id: None,
                 delivery: None,
@@ -2785,8 +3121,7 @@ mod tests {
         assert_eq!(r2_dup["msg_id"], r2["msg_id"]);
         assert_eq!(prompts.lock().unwrap().len(), 2);
 
-        // 4. Ping-pong A <-> B hits the 8-hop cap at hop 9!
-        // We already did hop 1 (A->B) and hop 2 (B->A). Continue hops 3..=8:
+        // 4. Ping-pong A <-> B hits the hop cap at `MAX_AGENT_MESSAGE_HOPS + 1`!
         for hop in 3..=MAX_AGENT_MESSAGE_HOPS {
             let (from, to) = if hop % 2 == 1 {
                 ("ses-a", "ses-b")
@@ -2803,10 +3138,10 @@ mod tests {
             .unwrap();
             assert_eq!(res["hop"], hop);
         }
-        // Hop 9 (A -> B) must be refused with `hop_limit_exceeded` (429).
+        // Next hop (A -> B) must be refused with `hop_limit_exceeded` (429).
         let hop_err = send_local(
             &state,
-            make_req("ses-b", "ping-pong step 9", None),
+            make_req("ses-b", "ping-pong overflow", None),
             sender_of("ses-a"),
             None,
         )
@@ -2828,19 +3163,23 @@ mod tests {
         .unwrap();
         assert_eq!(after_human["hop"], 1);
 
-        // 5. Per-pair rate limit caps bursts at 6 per 60s for an ordered pair.
-        // `ses-a -> ses-b` has already sent 5 accepted messages (hops 1, 3, 5, 7 + after_human).
-        let _sixth = send_local(
-            &state,
-            make_req("ses-b", "burst message 6", None),
-            sender_of("ses-a"),
-            None,
-        )
-        .await
-        .unwrap();
+        // 5. Per-pair rate limit caps bursts at `PAIR_RATE_LIMIT_MAX` per 60s for an ordered pair.
+        let sent_a_to_b = (MAX_AGENT_MESSAGE_HOPS as usize / 2) + 1;
+        for i in (sent_a_to_b + 1)..=PAIR_RATE_LIMIT_MAX {
+            state.agent_messaging.reset_hop("ses-a");
+            let _ = send_local(
+                &state,
+                make_req("ses-b", &format!("burst message {i}"), None),
+                sender_of("ses-a"),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        state.agent_messaging.reset_hop("ses-a");
         let rate_err = send_local(
             &state,
-            make_req("ses-b", "burst message 7", None),
+            make_req("ses-b", "burst message overflow", None),
             sender_of("ses-a"),
             None,
         )
@@ -3040,5 +3379,190 @@ mod tests {
             .filter(|p| p.starts_with("<muqun-agent-notice "))
             .count();
         assert_eq!(notice_count, 1, "idle callback must be strictly one-shot");
+    }
+
+    #[tokio::test]
+    async fn explicit_reply_cancels_notify_when_idle_and_delegated_child_cannot_double_wake_parent()
+    {
+        let mut state = test_state("admin", Vec::new());
+        state.config.label = "box".into();
+
+        let mut claude = FakeAgent::new("claude").with_sessions(&[("s-lead-a", 10)]);
+        claude.sessions[0].title = "Lead A".into();
+        let lead_prompts = claude.prompts.clone();
+        state.agent_runtime.attach_for_test(claude.manager()).await;
+
+        let mut codex =
+            FakeAgent::new("codex").with_sessions(&[("s-peer-b", 20), ("s-child-bot", 30)]);
+        codex.sessions[0].title = "Peer B".into();
+        codex.sessions[0].status = AgentSessionStatus::Busy;
+        codex.sessions[1].title = "Delegated Child Bot".into();
+        codex.timeline = vec![TimelineItem {
+            id: "tb1".into(),
+            message_id: "mb1".into(),
+            role: TimelineRole::Assistant,
+            part: AgentPart::Text {
+                text: "Duplicate idle summary that must not fire.".into(),
+            },
+            seq: 1,
+            updated_ms: 100,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }];
+        state.agent_runtime.attach_for_test(codex.manager()).await;
+
+        // 1. Lead A messages Peer B with `notify_when_idle: true`.
+        let receipt = send_local(
+            &state,
+            SendSessionRequest {
+                asid: "s-peer-b".into(),
+                message: "Check contract".into(),
+                agent_id: None,
+                delivery: Some("steer".into()),
+                sender: Some("Lead A".into()),
+                from_agent: Some("claude".into()),
+                from_asid: Some("s-lead-a".into()),
+                from_verified: Some(true),
+                hop: None,
+                idempotency_key: None,
+                notify_when_idle: Some(true),
+            },
+            SenderIdentity {
+                from_machine: "box".into(),
+                from_server_id: state.config.server_id.clone(),
+                from_agent: "claude".into(),
+                from_asid: Some("s-lead-a".into()),
+                verified: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt["idle_watch"], "registered");
+
+        // 2. Peer B explicitly replies to Lead A via `sessions.send`, then goes Idle.
+        send_local(
+            &state,
+            SendSessionRequest {
+                asid: "s-lead-a".into(),
+                message: "Contract confirmed, zero blockers.".into(),
+                agent_id: None,
+                delivery: Some("queue".into()),
+                sender: Some("Peer B".into()),
+                from_agent: Some("codex".into()),
+                from_asid: Some("s-peer-b".into()),
+                from_verified: Some(true),
+                hop: None,
+                idempotency_key: None,
+                notify_when_idle: None,
+            },
+            SenderIdentity {
+                from_machine: "box".into(),
+                from_server_id: state.config.server_id.clone(),
+                from_agent: "codex".into(),
+                from_asid: Some("s-peer-b".into()),
+                verified: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        state
+            .agent_runtime
+            .publish_for_test(AgentDomainEvent::StatusChanged {
+                asid: AgentSessionId("s-peer-b".into()),
+                status: AgentSessionStatus::Idle,
+                error: None,
+                seq: 5,
+            });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let received = lead_prompts.lock().unwrap().clone();
+        assert_eq!(
+            received.len(),
+            1,
+            "explicit reply must cancel notify_when_idle so Lead A is woken only once: {received:?}"
+        );
+        assert!(received[0].contains("<muqun-agent-message "));
+
+        // 3. A delegated child sub-task Bot cannot `sessions.send` to its own parent NoticeTarget.
+        let now = now_ms();
+        let child_task = crate::tasks::domain::Task {
+            id: TaskId("t_delegated_child".into()),
+            kind: TaskKind::Delegation,
+            goal: "Implement fix".into(),
+            cwd: None,
+            binding: TaskBinding::AgentSession {
+                agent_id: "codex".into(),
+                asid: "s-child-bot".into(),
+            },
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: TaskPrincipal {
+                kind: crate::tasks::domain::PrincipalKind::Assistant,
+                id: "tok-lead".into(),
+            },
+            created_ms: now,
+            updated_ms: now,
+            seq: 1,
+            parent: None,
+            origin: crate::tasks::domain::TaskOrigin::Agent,
+            label: Some("Child Bot".into()),
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        let cid = state.tasks.insert_for_test(&child_task).await;
+        state
+            .tasks
+            .notify(
+                &cid,
+                &NoticeTarget::Session {
+                    agent_id: "claude".into(),
+                    asid: "s-lead-a".into(),
+                },
+            )
+            .await;
+
+        let refused = send_local(
+            &state,
+            SendSessionRequest {
+                asid: "s-lead-a".into(),
+                message: "50% done!".into(),
+                agent_id: None,
+                delivery: None,
+                sender: Some("Child Bot".into()),
+                from_agent: Some("codex".into()),
+                from_asid: Some("s-child-bot".into()),
+                from_verified: Some(true),
+                hop: None,
+                idempotency_key: None,
+                notify_when_idle: None,
+            },
+            SenderIdentity {
+                from_machine: "box".into(),
+                from_server_id: state.config.server_id.clone(),
+                from_agent: "codex".into(),
+                from_asid: Some("s-child-bot".into()),
+                verified: true,
+            },
+            Some(&cid),
+        )
+        .await
+        .expect_err("delegated sub-task must not double-wake its parent via sessions.send");
+        assert!(
+            refused.message.contains("tasks.complete"),
+            "{}",
+            refused.message
+        );
     }
 }

@@ -1308,7 +1308,7 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                 "responses":{"200":{"description":"{bots:[…]}: named Bot profiles, including active_asid, active_agent and backing_asids when agent_orchestration_bot_sessions_v1 is present"},"401":{"description":"Authentication required"},"403":{"description":"App device required"}}
             },"post": {
                 "summary":"Create a named Bot profile; requires agent_orchestration_bots_v1",
-                "requestBody": json_body(json!({"type":"object","additionalProperties":false,"required":["name","spec"],"properties":{"name":{"type":"string"},"role":{"type":"string"},"spec":{"type":"object"},"fallback":{"type":"array","items":{"type":"object"}}}})),
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,"required":["name","spec"],"properties":{"name":{"type":"string"},"role":{"type":"string"},"spec":{"type":"object"},"fallback":{"type":"array","items":{"type":"object"}},"default_shepherd":{"type":"boolean"}}})),
                 "responses":{"200":{"description":"Created Bot profile"},"400":{"description":"invalid_request"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"409":{"description":"name_taken"}}
             }}),
         ),
@@ -1317,7 +1317,7 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
             json!({"put": {
                 "summary":"Update a named Bot profile; requires agent_orchestration_bots_v1",
                 "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
-                "requestBody": json_body(json!({"type":"object","additionalProperties":false,"properties":{"name":{"type":"string"},"role":{"type":"string"},"spec":{"type":"object"},"fallback":{"type":"array","items":{"type":"object"}},"base_rev":{"type":"integer","minimum":0}}})),
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,"properties":{"name":{"type":"string"},"role":{"type":"string"},"spec":{"type":"object"},"fallback":{"type":"array","items":{"type":"object"}},"default_shepherd":{"type":"boolean"},"base_rev":{"type":"integer","minimum":0}}})),
                 "responses":{"200":{"description":"Updated Bot profile"},"400":{"description":"invalid_request"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found"},"409":{"description":"name_taken or stale base_rev"}}
             }}),
         ),
@@ -1346,6 +1346,65 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                 "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
                 "requestBody": json_body(json!({"type":"object","additionalProperties":false,"properties":{"goal":{"type":"string"},"source_asid":{"type":"string"},"cwd":{"type":"string"},"attachments":{"type":"array","items":{"type":"string"}},"computer_ids":{"type":"array","items":{"type":"string"}},"client_ref":{"type":"string"},"auto_approve":{"type":"boolean"}}})),
                 "responses":{"200":{"description":"{status: started|steered|queued|prompted, bot, asid, agent_id, session, task_id?, queued_position?}"},"400":{"description":"invalid_request"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found"},"409":{"description":"agent unavailable"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/bots/{id}/start",
+            json!({"post": {
+                "summary":"Start work with a named Bot in any mode: orchestrated Shepherd Lead (`orchestrate: true`) or standalone solo (`orchestrate: false`), inside a new independent project session (`resident: false`, default) or the Bot's persistent resident session (`resident: true`); requires agent_orchestration_bot_modes_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,"required":["goal"],"properties":{"goal":{"type":"string"},"cwd":{"type":"string"},"orchestrate":{"type":"boolean"},"resident":{"type":"boolean"},"model":{"type":"string"},"variant":{"type":"string"},"mode":{"type":"string"},"attachments":{"type":"array","items":{"type":"string"}},"computer_ids":{"type":"array","items":{"type":"string"}},"client_ref":{"type":"string"},"auto_approve":{"type":"boolean"}}})),
+                "responses":{"200":{"description":"Shepherd run view (`routed: \"run\"`) when `orchestrate: true`, or `{routed: \"solo_session\", bot, asid, agent_id, task_id, session}` / resident dispatch response when `orchestrate: false`"},"400":{"description":"invalid_request"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found"},"409":{"description":"agent unavailable"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/bots/{id}/avatar",
+            json!({"get": {
+                "summary":"Fetch a named Bot's square rendered avatar PNG (or preserved original with ?variant=original); requires agent_orchestration_bot_avatars_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"variant","in":"query","required":false,"schema":{"type":"string","enum":["square","original"]}},{"name":"v","in":"query","required":false,"schema":{"type":"string"}}],
+                "responses":{"200":{"description":"Static image bytes with ETag and Cache-Control"},"304":{"description":"Not Modified"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found or avatar_not_found"}}
+            },"put": {
+                "summary":"Upload or replace a named Bot's custom avatar (raw image bytes, multipart/form-data, or base64 JSON, preserving original and non-destructively cropping a square derivative); requires agent_orchestration_bot_avatars_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "responses":{"200":{"description":"Updated Bot profile including avatar metadata"},"400":{"description":"invalid_avatar_image, invalid_avatar_crop, or avatar_dimensions_exceeded"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found"},"409":{"description":"stale base_rev"},"413":{"description":"avatar_too_large (> 4 MiB)"}}
+            },"delete": {
+                "summary":"Remove a named Bot's custom avatar, reverting to name-initial fallback; requires agent_orchestration_bot_avatars_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "responses":{"200":{"description":"Updated Bot profile without avatar"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found"},"409":{"description":"stale base_rev"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/bots/{id}/avatar/crop",
+            json!({"put": {
+                "summary":"Re-crop a named Bot's existing preserved original avatar image without re-uploading; requires agent_orchestration_bot_avatars_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body(json!({"type":"object","properties":{"crop":{"type":"object","required":["x","y","size"],"properties":{"x":{"type":"number"},"y":{"type":"number"},"size":{"type":"number"}}},"base_rev":{"type":"integer","minimum":0}}})),
+                "responses":{"200":{"description":"Updated Bot profile with re-cropped avatar"},"400":{"description":"invalid_avatar_crop"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found or avatar_not_found"},"409":{"description":"stale base_rev"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/bots/{id}/avatar/delete",
+            json!({"post": {
+                "summary":"Remove a named Bot's custom avatar via POST; requires agent_orchestration_bot_avatars_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body_optional(json!({"type":"object","additionalProperties":false,"properties":{"base_rev":{"type":"integer","minimum":0}}})),
+                "responses":{"200":{"description":"Updated Bot profile without avatar"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found"},"409":{"description":"stale base_rev"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/bots/{id}/avatar/data",
+            json!({"get": {
+                "summary":"Fetch a named Bot's square rendered avatar as JSON {sha256, mime, data_base64}; requires agent_orchestration_bot_avatars_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "responses":{"200":{"description":"{sha256, mime, data_base64}"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found or avatar_not_found"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/bots/{id}/avatar/original",
+            json!({"get": {
+                "summary":"Fetch a named Bot's preserved original avatar as JSON {sha256, mime, data_base64}; requires agent_orchestration_bot_avatars_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "responses":{"200":{"description":"{sha256, mime, data_base64}"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found or avatar_not_found"}}
             }}),
         ),
         (

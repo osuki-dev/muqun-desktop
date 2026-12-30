@@ -120,6 +120,16 @@ pub fn import_theme_file() {
     );
 }
 
+/// Settings → Agents → Bots → Choose avatar: comes back as [`UiAction::BotAvatarFilePicked`].
+pub fn choose_bot_avatar() {
+    pick_file(
+        "Choose Bot avatar",
+        Some(("Images", &["png", "jpg", "jpeg", "webp"])),
+        None,
+        |file| post(UiAction::BotAvatarFilePicked(file)),
+    );
+}
+
 /// The viewer's Save as…: ask where, then copy `source` there. The outcome
 /// comes back as [`UiAction::FileSaved`].
 pub fn save_copy(source: PathBuf) {

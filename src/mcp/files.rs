@@ -2,9 +2,10 @@
 //! Only the source computer differs; the App reads with that computer's pairing.
 use crate::{ApiResult, AppState};
 use axum::{
-    extract::{Path as RoutePath, State},
-    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
-    response::IntoResponse,
+    body::Body,
+    extract::{rejection::JsonRejection, Path as RoutePath, State},
+    http::{HeaderMap, StatusCode},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -13,15 +14,85 @@ use serde_json::{json, Value};
 
 pub(crate) const CAPABILITY: &str = "mcp_file_present_v1";
 pub const PEER_PREVIEW_CAPABILITY: &str = "peer_file_preview_v1";
+pub const PEER_RANGE_CAPABILITY: &str = "peer_file_range_v1";
+/// Maximum configured `mcp.max_present_file_mb` value accepted via settings API (64 GiB; `0` = unlimited).
+const MAX_CONFIGURABLE_PRESENT_MB: u64 = 64 * 1024;
 
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/mcp/files/present", post(present_route))
+        .route(
+            "/api/mcp/files/settings",
+            get(get_present_settings_route).put(put_present_settings_route),
+        )
         .route("/api/peers/{id}/files/present", post(peer_present_route))
         .route(
             "/api/peers/{id}/assets/{asset_id}/content",
             get(peer_asset_content_route),
         )
+        .route(
+            "/api/peers/{id}/assets/{asset_id}/download",
+            get(peer_asset_download_route),
+        )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PresentSettingsBody {
+    max_present_file_mb: u64,
+}
+
+fn require_owner(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    if crate::require_admin(&state.config, headers).is_ok() {
+        return Ok(());
+    }
+    crate::require_device(state, headers).map(|_| ())
+}
+
+async fn get_present_settings_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_owner(&state, &headers)?;
+    Ok(Json(json!({
+        "max_present_file_mb": state.max_present_file_mb(),
+        "max_present_file_bytes": state.max_present_file_bytes(),
+    })))
+}
+
+async fn put_present_settings_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<PresentSettingsBody>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    require_owner(&state, &headers)?;
+    let Json(body) = body.map_err(|_| {
+        crate::api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid request",
+        )
+    })?;
+    if body.max_present_file_mb > MAX_CONFIGURABLE_PRESENT_MB {
+        return Err(crate::api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_max_present_file_mb",
+            "max_present_file_mb must be between 0 (unlimited) and 65536 MiB",
+        ));
+    }
+    state
+        .set_max_present_file_mb(body.max_present_file_mb)
+        .map_err(|_| {
+            crate::api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_write_failed",
+                "failed to persist files.present size limit",
+            )
+        })?;
+    Ok(Json(json!({
+        "max_present_file_mb": state.max_present_file_mb(),
+        "max_present_file_bytes": state.max_present_file_bytes(),
+    })))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,9 +113,40 @@ async fn present_route(
     present(&state, body.path).await.map(Json)
 }
 
-fn map_peer_file_error(error: crate::fleet::peer_client::PeerError) -> (StatusCode, Json<Value>) {
+pub(crate) fn format_file_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB ({bytes} bytes)", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB ({bytes} bytes)", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+pub(crate) fn file_too_large_message(actual_bytes: u64, limit_bytes: u64) -> String {
+    let limit_mb = limit_bytes / (1024 * 1024);
+    if limit_mb * 1024 * 1024 == limit_bytes && limit_mb > 0 {
+        format!(
+            "File size is {}, which exceeds the {limit_mb} MiB ({limit_bytes} bytes) files.present limit (adjustable via mcp.max_present_file_mb in Gateway settings)",
+            format_file_size(actual_bytes),
+        )
+    } else {
+        format!(
+            "File size is {}, which exceeds the {} files.present limit (adjustable via mcp.max_present_file_mb in Gateway settings)",
+            format_file_size(actual_bytes),
+            format_file_size(limit_bytes),
+        )
+    }
+}
+
+fn map_peer_file_call_error(
+    call_error: crate::fleet::peer_client::PeerCallError,
+) -> (StatusCode, Json<Value>) {
     use crate::fleet::peer_client::PeerError;
-    match error {
+    let detail = call_error.detail;
+    match call_error.error {
         PeerError::Unauthorized => crate::api_error(
             StatusCode::FORBIDDEN,
             "peer_unauthorized",
@@ -53,7 +155,39 @@ fn map_peer_file_error(error: crate::fleet::peer_client::PeerError) -> (StatusCo
         PeerError::Refused { status: 413, .. } => crate::api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "file_too_large",
-            "File exceeds the 25 MiB limit",
+            detail
+                .as_deref()
+                .unwrap_or("File exceeds the peer computer's files.present size limit"),
+        ),
+        PeerError::Refused {
+            status: 412,
+            ref code,
+        } => crate::api_error(
+            StatusCode::PRECONDITION_FAILED,
+            code,
+            detail
+                .as_deref()
+                .unwrap_or("The file changed while reading; restart the download"),
+        ),
+        PeerError::Refused {
+            status: 415,
+            ref code,
+        } => crate::api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code,
+            detail
+                .as_deref()
+                .unwrap_or("This asset has no inline preview; use the download endpoint"),
+        ),
+        PeerError::Refused {
+            status: 416,
+            ref code,
+        } => crate::api_error(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            code,
+            detail
+                .as_deref()
+                .unwrap_or("Requested byte range is not satisfiable"),
         ),
         PeerError::Refused {
             status: 400 | 404, ..
@@ -61,11 +195,15 @@ fn map_peer_file_error(error: crate::fleet::peer_client::PeerError) -> (StatusCo
         PeerError::Refused {
             status: 401 | 403 | 426,
             code,
-        } => crate::api_error(StatusCode::FORBIDDEN, &code, "Peer refused file access"),
+        } => crate::api_error(
+            StatusCode::FORBIDDEN,
+            &code,
+            detail.as_deref().unwrap_or("Peer refused file access"),
+        ),
         PeerError::Refused { status, code } => crate::api_error(
             StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
             &code,
-            "Peer file request failed",
+            detail.as_deref().unwrap_or("Peer file request failed"),
         ),
         PeerError::Unreachable(_) | PeerError::NoAnswer(_) => crate::api_error(
             StatusCode::BAD_GATEWAY,
@@ -100,13 +238,13 @@ async fn peer_present_route(
         )
     })?;
     let value = client
-        .json(
+        .json_detailed(
             reqwest::Method::POST,
             "/api/mcp/files/present",
             Some(&json!({ "path": body.path })),
         )
         .await
-        .map_err(map_peer_file_error)?;
+        .map_err(map_peer_file_call_error)?;
     if value.get("server_id").and_then(Value::as_str) != Some(peer.server_id.as_str()) {
         return Err(crate::api_error(
             StatusCode::FORBIDDEN,
@@ -118,12 +256,33 @@ async fn peer_present_route(
 }
 
 /// Paired Desktop/App proxy for `GET /api/assets/{asset_id}/content` on a
-/// linked peer computer, bounded by `MAX_UPLOAD_BYTES` (25 MiB).
+/// linked peer computer, forwarding bounded `Range` and version validators.
 async fn peer_asset_content_route(
     State(state): State<AppState>,
     RoutePath((id, asset_id)): RoutePath<(String, String)>,
     headers: HeaderMap,
-) -> ApiResult<impl IntoResponse> {
+) -> ApiResult<Response> {
+    peer_asset_proxy_route(state, id, asset_id, headers, false).await
+}
+
+/// Paired Desktop/App proxy for `GET /api/assets/{asset_id}/download` on a
+/// linked peer computer, forwarding bounded `Range` and version validators so
+/// binary archives and >=200 MB PDFs stream in 1 MiB slices across peers.
+async fn peer_asset_download_route(
+    State(state): State<AppState>,
+    RoutePath((id, asset_id)): RoutePath<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    peer_asset_proxy_route(state, id, asset_id, headers, true).await
+}
+
+async fn peer_asset_proxy_route(
+    state: AppState,
+    id: String,
+    asset_id: String,
+    headers: HeaderMap,
+    download: bool,
+) -> ApiResult<Response> {
     crate::platform::http::require_device(&state, &headers)?;
     if asset_id.is_empty()
         || asset_id.len() > 256
@@ -147,23 +306,93 @@ async fn peer_asset_content_route(
             "Linked computer is unavailable",
         )
     })?;
-    let (bytes, content_type) = client
-        .get_bytes(
-            &format!("/api/assets/{asset_id}/content"),
-            crate::MAX_UPLOAD_BYTES,
+    let mut forwarded: Vec<(&str, &str)> = Vec::new();
+    for name in [
+        "range",
+        "if-match",
+        "if-none-match",
+        "if-range",
+        "x-muqun-file-version",
+    ] {
+        if let Some(val) = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 512)
+        {
+            forwarded.push((name, val));
+        }
+    }
+    let suffix = if download { "download" } else { "content" };
+    let per_response_ceiling = crate::platform::assets::MAX_ASSET_CONTENT_BYTES as usize;
+    let upstream = match client
+        .get_bytes_with_headers(
+            &format!("/api/assets/{asset_id}/{suffix}"),
+            &forwarded,
+            per_response_ceiling,
         )
         .await
-        .map_err(map_peer_file_error)?;
-    let mime = content_type.unwrap_or_else(|| "application/octet-stream".into());
-    Ok(([(CONTENT_TYPE, mime)], bytes))
+    {
+        Ok(resp) => resp,
+        Err(err)
+            if download
+                && matches!(
+                    err.error,
+                    crate::fleet::peer_client::PeerError::Refused { status: 404, .. }
+                ) =>
+        {
+            // Older peers that predate `/api/assets/{id}/download` for peer callers
+            // fall back to `/content` for previewable files.
+            client
+                .get_bytes_with_headers(
+                    &format!("/api/assets/{asset_id}/content"),
+                    &forwarded,
+                    per_response_ceiling,
+                )
+                .await
+                .map_err(map_peer_file_call_error)?
+        }
+        Err(err) => return Err(map_peer_file_call_error(err)),
+    };
+    let status = StatusCode::from_u16(upstream.status).unwrap_or(StatusCode::OK);
+    let mut builder = Response::builder().status(status);
+    let mime = upstream
+        .headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("application/octet-stream");
+    builder = builder
+        .header(axum::http::header::CONTENT_TYPE, mime)
+        .header("content-security-policy", "sandbox")
+        .header("cache-control", "private, no-store");
+    for passthrough in [
+        "accept-ranges",
+        "content-range",
+        "etag",
+        "x-muqun-file-version",
+        "content-disposition",
+        "x-asset-kind",
+    ] {
+        if let Some(val) = upstream.headers.get(passthrough) {
+            builder = builder.header(passthrough, val.as_str());
+        }
+    }
+    if status != StatusCode::NOT_MODIFIED {
+        builder = builder.header(axum::http::header::CONTENT_LENGTH, upstream.bytes.len());
+    }
+    builder.body(Body::from(upstream.bytes)).map_err(|_| {
+        crate::api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "peer_proxy_failed",
+            "Failed to build proxied peer file response",
+        )
+    })
 }
 
-/// Documented policy for `files.present`: regular file inside `$HOME` (or a
-/// `$HOME` symlink pointing onto a mounted volume such as `/Volumes/...`,
-/// `/mnt/...`, `/media/...`, or `/run/media/...`), no hidden path components,
-/// maximum 25 MiB, and never inside system directories or Gateway's private
-/// config/state directories.
-const MAX_PRESENT_FILE_BYTES: u64 = crate::MAX_UPLOAD_BYTES as u64;
+// Documented policy for `files.present`: regular file inside `$HOME` (or a
+// `$HOME` symlink pointing onto a mounted volume such as `/Volumes/...`,
+// `/mnt/...`, `/media/...`, or `/run/media/...`), no hidden path components,
+// bounded by `mcp.max_present_file_mb` (default 512 MiB; `0` = unlimited), and
+// never inside system directories or Gateway's private config/state directories.
 
 fn file_unavailable() -> (axum::http::StatusCode, Json<Value>) {
     crate::api_error(
@@ -232,6 +461,7 @@ fn has_hidden_component_within(path: &std::path::Path, fence: &std::path::Path) 
 fn validate_present_path(
     raw: &str,
     home: &std::path::Path,
+    max_present_bytes: Option<u64>,
 ) -> ApiResult<(std::path::PathBuf, std::path::PathBuf)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -291,12 +521,14 @@ fn validate_present_path(
     if !meta.is_file() {
         return Err(file_unavailable());
     }
-    if meta.len() > MAX_PRESENT_FILE_BYTES {
-        return Err(crate::api_error(
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "file_too_large",
-            "File exceeds the 25 MiB limit",
-        ));
+    if let Some(limit) = max_present_bytes {
+        if meta.len() > limit {
+            return Err(crate::api_error(
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                &file_too_large_message(meta.len(), limit),
+            ));
+        }
     }
     if crate::platform::assets::is_gateway_private_path(&canonical) {
         return Err(file_unavailable());
@@ -330,7 +562,7 @@ pub(crate) async fn present(state: &AppState, path: String) -> ApiResult<Value> 
             "Home directory unavailable",
         )
     })?;
-    let (validated, fence) = validate_present_path(&path, &root)?;
+    let (validated, fence) = validate_present_path(&path, &root, state.max_present_file_bytes())?;
     let asset = crate::agents::message_images::explicit_asset(
         state,
         validated.to_string_lossy().into_owned(),
@@ -769,7 +1001,9 @@ mod output_tests {
         let home_link = fake_home.path().join("Work");
         std::os::unix::fs::symlink(fake_home.path().join("projects"), &home_link).unwrap();
 
-        let (canon, fence) = validate_present_path("~/Work/shot.png", fake_home.path()).unwrap();
+        let (canon, fence) =
+            validate_present_path("~/Work/shot.png", fake_home.path(), Some(512 * 1024 * 1024))
+                .unwrap();
         assert_eq!(canon, inside.canonicalize().unwrap());
         assert_eq!(fence, fake_home.path().canonicalize().unwrap());
 
@@ -787,8 +1021,368 @@ mod output_tests {
         std::fs::write(&outside_file, b"nope").unwrap();
         let bad_link = fake_home.path().join("Escape");
         std::os::unix::fs::symlink(outside_dir.path(), &bad_link).unwrap();
-        let err = validate_present_path("~/Escape/secret.txt", fake_home.path()).unwrap_err();
+        let err = validate_present_path(
+            "~/Escape/secret.txt",
+            fake_home.path(),
+            Some(512 * 1024 * 1024),
+        )
+        .unwrap_err();
         assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
         assert_eq!(err.1["error"]["code"], "symlink_target_disallowed");
+    }
+
+    #[tokio::test]
+    async fn large_pdf_and_zip_handoffs_stream_ranges_and_report_size_and_limit_on_overflow() {
+        use axum::{body::Body, http::Request};
+        use std::io::{Seek, SeekFrom, Write};
+        use tower::ServiceExt;
+
+        let home = dirs::home_dir().expect("home directory");
+        let scratch = tempfile::Builder::new()
+            .prefix("muqun-large-pdf-")
+            .tempdir_in(&home)
+            .unwrap();
+
+        let pdf_len: u64 = 45 * 1024 * 1024;
+        let pdf_path = scratch.path().join("manual.pdf");
+        {
+            let mut f = std::fs::File::create(&pdf_path).unwrap();
+            f.write_all(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n").unwrap();
+            f.set_len(pdf_len).unwrap();
+            f.seek(SeekFrom::Start(pdf_len - 7)).unwrap();
+            f.write_all(b"\n%%EOF\n").unwrap();
+        }
+
+        let zip_bytes = b"PK\x03\x04\x14\x00\x00\x00\x08\x00archive-payload";
+        let zip_path = scratch.path().join("bundle.zip");
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+
+        let state = crate::test_state("admin", vec![crate::test_device("phone", "paired")]);
+        let app = crate::platform::assets::mount(mount(Router::new())).with_state(state.clone());
+
+        let pdf_presented = present(&state, pdf_path.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        let pdf_file = &pdf_presented["files"][0];
+        assert_eq!(pdf_file["mime"], "application/pdf");
+        assert_eq!(pdf_file["kind"], "pdf");
+        assert_eq!(pdf_file["previewable"], true);
+        assert_eq!(pdf_file["size"], pdf_len);
+        let pdf_id = pdf_file["id"].as_str().unwrap();
+
+        let zip_presented = present(&state, zip_path.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        let zip_file = &zip_presented["files"][0];
+        assert_eq!(zip_file["mime"], "application/zip");
+        assert_eq!(zip_file["kind"], "binary");
+        assert_eq!(zip_file["previewable"], false);
+        let zip_id = zip_file["id"].as_str().unwrap();
+
+        // Stream first and last 1 MiB slices of the 45 MiB PDF via Range.
+        let head_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/assets/{pdf_id}/content"))
+                    .header("authorization", "Bearer paired")
+                    .header("range", "bytes=0-1048575")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            head_resp.headers()["content-range"],
+            format!("bytes 0-1048575/{pdf_len}")
+        );
+        let version = head_resp.headers()["x-muqun-file-version"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let head_bytes = axum::body::to_bytes(head_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&head_bytes[..9], b"%PDF-1.7\n");
+
+        let tail_start = pdf_len - 1024 * 1024;
+        let tail_end = pdf_len - 1;
+        let tail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/assets/{pdf_id}/content"))
+                    .header("authorization", "Bearer paired")
+                    .header("range", format!("bytes={tail_start}-{tail_end}"))
+                    .header("x-muqun-file-version", &version)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tail_resp.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        let tail_bytes = axum::body::to_bytes(tail_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&tail_bytes[tail_bytes.len() - 7..], b"\n%%EOF\n");
+
+        // Binary ZIP streams cleanly over /download with application/zip MIME.
+        let zip_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/assets/{zip_id}/download"))
+                    .header("authorization", "Bearer paired")
+                    .header("range", format!("bytes=0-{}", zip_bytes.len() - 1))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zip_resp.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(zip_resp.headers()["content-type"], "application/zip");
+
+        // Lowering max_present_file_mb via settings API rejects 45 MiB with exact size + limit,
+        // while a peer gateway token is strictly forbidden from mutating settings.
+        let peer_state_check = crate::test_state(
+            "admin",
+            vec![crate::test_support::test_peer_device("peer", "peer-tok")],
+        );
+        let peer_settings_denied = mount(Router::new())
+            .with_state(peer_state_check)
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/mcp/files/settings")
+                    .header("authorization", "Bearer peer-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"max_present_file_mb":0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            peer_settings_denied.status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/mcp/files/settings")
+                    .header("authorization", "Bearer paired")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"max_present_file_mb":30}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), axum::http::StatusCode::OK);
+
+        let too_large = present(&state, pdf_path.to_string_lossy().into_owned())
+            .await
+            .unwrap_err();
+        assert_eq!(too_large.0, axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(too_large.1["error"]["code"], "file_too_large");
+        let msg = too_large.1["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("45.0 MiB (47185920 bytes)") && msg.contains("30 MiB (31457280 bytes)"),
+            "expected actual size and limit in message: {msg}"
+        );
+
+        // Setting 0 disables the software size ceiling.
+        state.set_max_present_file_mb(0).unwrap();
+        assert!(present(&state, pdf_path.to_string_lossy().into_owned())
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn peer_proxy_streams_large_pdf_and_zip_ranges_and_preserves_size_limit_message() {
+        use axum::{body::Body, http::Request};
+        use std::io::{Seek, SeekFrom, Write};
+        use tower::ServiceExt;
+
+        let home = dirs::home_dir().expect("home directory");
+        let scratch = tempfile::Builder::new()
+            .prefix("muqun-peer-large-pdf-")
+            .tempdir_in(&home)
+            .unwrap();
+
+        let pdf_len: u64 = 42 * 1024 * 1024;
+        let pdf_path = scratch.path().join("peer-manual.pdf");
+        {
+            let mut f = std::fs::File::create(&pdf_path).unwrap();
+            f.write_all(b"%PDF-1.7\npeer-manual").unwrap();
+            f.set_len(pdf_len).unwrap();
+            f.seek(SeekFrom::Start(pdf_len - 7)).unwrap();
+            f.write_all(b"\n%%EOF\n").unwrap();
+        }
+        let zip_path = scratch.path().join("peer-bundle.zip");
+        std::fs::write(&zip_path, b"PK\x03\x04\x14\x00\x00\x00\x08\x00peerzip").unwrap();
+
+        let peer_state = crate::test_support::named(
+            crate::test_state(
+                "peer-admin",
+                vec![crate::test_support::test_peer_device("box", "peer-secret")],
+            ),
+            "mini-srv",
+            "mini",
+        );
+        let peer_router =
+            crate::platform::assets::mount(mount(Router::new())).with_state(peer_state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, peer_router).await;
+        });
+
+        let local_state = crate::test_state("admin", vec![crate::test_device("desktop", "paired")]);
+        local_state
+            .peers
+            .store_for_test(crate::fleet::peers::Peer {
+                peer_id: "peer-mini".into(),
+                name: "mini".into(),
+                server_id: "mini-srv".into(),
+                url: format!("http://{peer_addr}"),
+                device_id: "box".into(),
+                token: "peer-secret".into(),
+                transport_key: None,
+                transport_min_version: 1,
+                added_ms: 1,
+                last_seen_ms: Some(1),
+                capabilities: Vec::new(),
+                manifest: None,
+                unauthorized: false,
+            })
+            .await;
+        let local_app = mount(Router::new()).with_state(local_state.clone());
+
+        let present_resp = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/peers/peer-mini/files/present")
+                    .header("authorization", "Bearer paired")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "path": pdf_path.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(present_resp.status(), axum::http::StatusCode::OK);
+        let present_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(present_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let pdf_id = present_json["files"][0]["id"].as_str().unwrap();
+
+        let range_resp = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/peers/peer-mini/assets/{pdf_id}/content"))
+                    .header("authorization", "Bearer paired")
+                    .header("range", "bytes=0-1048575")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range_resp.headers()["content-type"], "application/pdf");
+        assert_eq!(
+            range_resp.headers()["content-range"],
+            format!("bytes 0-1048575/{pdf_len}")
+        );
+        let chunk = axum::body::to_bytes(range_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&chunk[..20], b"%PDF-1.7\npeer-manual");
+
+        // Binary ZIP streams over `/api/peers/{id}/assets/{zip_id}/download`.
+        let zip_present = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/peers/peer-mini/files/present")
+                    .header("authorization", "Bearer paired")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "path": zip_path.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let zip_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(zip_present.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let zip_id = zip_json["files"][0]["id"].as_str().unwrap();
+        let zip_dl = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/peers/peer-mini/assets/{zip_id}/download"))
+                    .header("authorization", "Bearer paired")
+                    .header("range", "bytes=0-16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zip_dl.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(zip_dl.headers()["content-type"], "application/zip");
+
+        // Lower peer's limit to 20 MiB and verify exact size+limit error propagates through proxy.
+        peer_state.set_max_present_file_mb(20).unwrap();
+        let over_resp = local_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/peers/peer-mini/files/present")
+                    .header("authorization", "Bearer paired")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "path": pdf_path.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            over_resp.status(),
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let over_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(over_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let over_msg = over_json["error"]["message"].as_str().unwrap();
+        assert!(
+            over_msg.contains("42.0 MiB") && over_msg.contains("20 MiB"),
+            "expected peer size + limit details in {over_msg}"
+        );
+
+        peer_task.abort();
     }
 }

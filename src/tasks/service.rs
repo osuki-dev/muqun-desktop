@@ -207,6 +207,12 @@ struct Live {
     /// was actively running that have not yet started a follow-up turn, paired
     /// with the timestamp (`ms`) when the earliest pending queued send arrived.
     queued_sends: HashMap<TaskId, (u32, u64)>,
+    /// Recent `tasks.send(delivery: "steer")` timestamps (`ms`) accepted while
+    /// a task was running, allowing `reopen_session` to reopen a delegated
+    /// sub-task and restore its task instruction when an inbox-based adapter
+    /// (such as OpenCode) runs the steered message as an immediate follow-up
+    /// turn right after `tasks.complete`.
+    steered_sends: HashMap<TaskId, u64>,
     /// Agent sessions detached from prior delegated/Bot sub-tasks by a direct
     /// interactive user chat prompt (`detach_idle_callback_tasks`), cleared
     /// only when a task explicitly binds or sends to the session again.
@@ -220,9 +226,18 @@ struct Live {
     /// runtime cleanup (`driver::schedule_completed_subtask_cleanup`).
     cleanup_in_flight: HashSet<String>,
     /// Latest settled `task.seq` explicitly read/acknowledged by the parent
-    /// (`tasks.read` / `tasks.wait`); cleared whenever a task re-enters an open
-    /// working state (e.g. `tasks.send` rework).
+    /// (`tasks.read` / `tasks.wait` / delivered `[Muqun task update]`); cleared
+    /// whenever a task re-enters an open working state (e.g. `tasks.send` rework).
     result_read_by_parent: HashMap<TaskId, u64>,
+    /// Latest settled `task.seq` already piggybacked once onto an unrelated MCP
+    /// tool call in caller session `asid`, preventing duplicate token spend on
+    /// every subsequent mid-turn tool call while keeping explicit `tasks.read`
+    /// queries complete.
+    piggybacked_unread: HashMap<(String, TaskId), u64>,
+    /// Snapshot of a cancelled `AgentSession` delegation's assistant output at
+    /// the moment it was cancelled `(task_id, cancelled_seq)`, so subsequent
+    /// turns on a reused resident Bot session never leak into the cancelled task.
+    frozen_cancel_answers: HashMap<(TaskId, u64), Option<String>>,
     /// Latest `task.seq` for which a peer mirror's full completion detail
     /// (`answer`, `WorkResult`, `report`) has been hydrated and cached locally.
     peer_hydrated_seq: HashMap<TaskId, u64>,
@@ -233,6 +248,8 @@ struct Live {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct UnreadCompletedTask {
     pub task_id: String,
+    #[serde(skip)]
+    pub seq: u64,
     pub title: String,
     pub state: TaskState,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -539,7 +556,13 @@ impl std::fmt::Display for TaskError {
             Self::NotFound => write!(f, "task not found"),
             Self::NotYours => write!(f, "task belongs to someone else"),
             Self::UnknownMachine { wanted, .. } => write!(f, "unknown machine '{wanted}'"),
-            Self::MachineUnreachable(name) => write!(f, "{name} is not reachable"),
+            Self::MachineUnreachable(name) => {
+                if name.contains(' ') {
+                    write!(f, "{name}")
+                } else {
+                    write!(f, "{name} is not reachable")
+                }
+            }
             Self::DelegationsDisabled(name) => {
                 write!(f, "{name} takes no work from other computers")
             }
@@ -1044,6 +1067,7 @@ impl TaskService {
         // child reporting to another session) only reopens through `tasks.send`
         // or a new attempt, never from an unattributed direct chat message.
         if self.pending_queued_sends(&task.id) == 0
+            && !self.has_pending_steered_send(&task.id)
             && (self.is_session_detached(asid) || self.is_delegated_subtask(state, task).await)
         {
             return false;
@@ -1051,26 +1075,51 @@ impl TaskService {
         let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
             return false;
         };
-        let since_ms =
-            if task.updated_ms < self.started_ms && self.pending_queued_sends(&task.id) == 0 {
-                self.started_ms
-            } else {
-                task.updated_ms
-            };
+        let since_ms = if task.updated_ms < self.started_ms
+            && self.pending_queued_sends(&task.id) == 0
+            && !self.has_pending_steered_send(&task.id)
+        {
+            self.started_ms
+        } else {
+            task.updated_ms
+        };
         if !self.ran_since(&manager, asid, since_ms).await {
             return false;
         }
         // Reconciliation may discover a turn after its answer already arrived.
         // Filtering from observation time would discard that turn's completion.
-        let had_queued = self.take_queued_sends(&task.id) > 0;
+        let had_queued = self.take_queued_sends(&task.id) > 0 || self.take_steered_send(&task.id);
         if had_queued {
-            self.reopen_clearing_round(
-                task,
-                Some("queued tasks.send message started follow-up turn".into()),
-                Some(started_ms),
-            )
-            .await
-            .is_ok()
+            let reopened = self
+                .reopen_clearing_round(
+                    task,
+                    Some("queued tasks.send message started follow-up turn".into()),
+                    Some(started_ms),
+                )
+                .await;
+            let Ok(reopened) = reopened else {
+                return false;
+            };
+            if crate::mcp::inject::enabled(&state.config)
+                && manager.agent().takes_session_instructions()
+            {
+                let fleet = fleet_line(state, &reopened).await;
+                let mut instruction = crate::mcp::inject::task_sentence(fleet.as_deref());
+                if self.is_delegated_subtask(state, &reopened).await {
+                    instruction.push_str(
+                        "\n\nThis task was reopened for a follow-up round; call tasks.complete again (outcome \"done\" or \"blocked\") with an updated summary when this round is finished.",
+                    );
+                }
+                let _ = manager
+                    .agent()
+                    .set_session_instruction(
+                        asid,
+                        crate::mcp::inject::SESSION_INSTRUCTION_KEY,
+                        &instruction,
+                    )
+                    .await;
+            }
+            true
         } else {
             self.reopen(task, started_ms).await.is_ok()
         }
@@ -1533,7 +1582,42 @@ impl TaskService {
     pub(crate) fn clear_result_read_by_parent(&self, id: &TaskId) {
         if let Ok(mut live) = self.live.lock() {
             live.result_read_by_parent.remove(id);
+            live.piggybacked_unread.retain(|(_, tid), _| tid != id);
             live.peer_hydrated_seq.remove(id);
+        }
+    }
+
+    pub(crate) fn has_piggybacked_unread(&self, asid: &str, id: &TaskId, seq: u64) -> bool {
+        self.live.lock().ok().and_then(|live| {
+            live.piggybacked_unread
+                .get(&(asid.to_owned(), id.clone()))
+                .copied()
+        }) == Some(seq)
+    }
+
+    pub(crate) fn mark_piggybacked_unread(&self, asid: &str, id: &TaskId, seq: u64) {
+        if let Ok(mut live) = self.live.lock() {
+            if live.piggybacked_unread.len() >= 4096 {
+                live.piggybacked_unread.clear();
+            }
+            live.piggybacked_unread
+                .insert((asid.to_owned(), id.clone()), seq);
+        }
+    }
+
+    pub(crate) fn frozen_cancel_answer(&self, id: &TaskId, seq: u64) -> Option<Option<String>> {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.frozen_cancel_answers.get(&(id.clone(), seq)).cloned())
+    }
+
+    fn record_frozen_cancel_answer(&self, id: &TaskId, seq: u64, answer: Option<String>) {
+        if let Ok(mut live) = self.live.lock() {
+            if live.frozen_cancel_answers.len() >= 2048 {
+                live.frozen_cancel_answers.clear();
+            }
+            live.frozen_cancel_answers.insert((id.clone(), seq), answer);
         }
     }
 
@@ -1984,6 +2068,35 @@ impl TaskService {
         }
     }
 
+    pub(crate) fn note_steered_send(&self, task_id: &TaskId) {
+        let at_ms = now_ms();
+        if let Ok(mut live) = self.live.lock() {
+            if live.steered_sends.len() >= 512 {
+                let cutoff = at_ms.saturating_sub(120_000);
+                live.steered_sends.retain(|_, ts| *ts >= cutoff);
+            }
+            live.steered_sends.insert(task_id.clone(), at_ms);
+        }
+    }
+
+    pub(crate) fn has_pending_steered_send(&self, task_id: &TaskId) -> bool {
+        let cutoff = now_ms().saturating_sub(120_000);
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.steered_sends.get(task_id).copied())
+            .is_some_and(|ts| ts >= cutoff)
+    }
+
+    pub(crate) fn take_steered_send(&self, task_id: &TaskId) -> bool {
+        let cutoff = now_ms().saturating_sub(120_000);
+        self.live
+            .lock()
+            .ok()
+            .and_then(|mut live| live.steered_sends.remove(task_id))
+            .is_some_and(|ts| ts >= cutoff)
+    }
+
     pub(crate) async fn save_report(&self, id: &TaskId, content: &str) -> Result<(), TaskError> {
         const MAX_REPORT_BYTES: usize = 256 * 1024;
         let trimmed = content.trim();
@@ -2166,15 +2279,6 @@ impl TaskService {
         state: &AppState,
         task_id: &TaskId,
     ) {
-        let Some((_, first_queued_ms)) = self
-            .live
-            .lock()
-            .ok()
-            .and_then(|live| live.queued_sends.get(task_id).copied())
-            .filter(|(n, _)| *n > 0)
-        else {
-            return;
-        };
         let Ok(Some(task)) = self.store.get(task_id).await else {
             return;
         };
@@ -2184,12 +2288,24 @@ impl TaskService {
         let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
             return;
         };
-        if manager
+        let inbox_non_empty = manager
             .agent()
             .get_inbox(asid)
             .await
-            .is_ok_and(|items| !items.is_empty())
-        {
+            .is_ok_and(|items| !items.is_empty());
+        let recorded = self
+            .live
+            .lock()
+            .ok()
+            .and_then(|live| live.queued_sends.get(task_id).copied())
+            .filter(|(n, _)| *n > 0);
+        let Some((_, first_queued_ms)) = recorded else {
+            if inbox_non_empty {
+                self.note_queued_send(task_id);
+            }
+            return;
+        };
+        if inbox_non_empty {
             return;
         }
         let items = manager
@@ -3388,8 +3504,10 @@ impl TaskService {
             }
             let live_activity = session_activity_json(
                 state,
+                Some(&task.id),
                 &task.binding,
                 task.state,
+                task.cwd.as_deref(),
                 task.reopened_ms.unwrap_or(task.created_ms),
             )
             .await;
@@ -3413,6 +3531,24 @@ impl TaskService {
             }
             if let Some(failover) = self.task_failover_json(&task.id).await {
                 view["failover"] = failover;
+            }
+            if let Some((source, reason)) = self.cancellation_provenance(&task).await {
+                view["cancel_source"] = json!(source);
+                view["cancel_reason"] = json!(reason);
+            }
+            if matches!(
+                task.state,
+                TaskState::Cancelled | TaskState::IdleUnconfirmed | TaskState::Failed
+            ) {
+                if let Some(ws) = workspace_progress_json(
+                    task.cwd.as_deref(),
+                    task.reopened_ms.unwrap_or(task.created_ms),
+                    false,
+                )
+                .await
+                {
+                    view["workspace_changes"] = ws;
+                }
             }
             if REPORTED_STATES.contains(&task.state) {
                 let is_review_task = self
@@ -3575,18 +3711,50 @@ impl TaskService {
         by: &TaskPrincipal,
         id: &TaskId,
     ) -> Result<(TaskView, Result<(), String>), TaskError> {
+        self.cancel_stopping_with_reason(state, by, id, None).await
+    }
+
+    pub(crate) async fn cancel_stopping_with_reason(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        id: &TaskId,
+        override_reason: Option<(&str, &str)>,
+    ) -> Result<(TaskView, Result<(), String>), TaskError> {
         let task = self.owned(by, id).await?;
-        self.cancel_authorized_stopping(state, by, task).await
+        self.cancel_authorized_stopping(state, by, task, override_reason, None)
+            .await
     }
 
     /// Cancel a task whose caller authorization has already been verified.
+    #[allow(dead_code)]
     pub(crate) async fn cancel_authorized(
         &self,
         state: &AppState,
         by: &TaskPrincipal,
         task: Task,
     ) -> Result<TaskView, TaskError> {
-        Ok(self.cancel_authorized_stopping(state, by, task).await?.0)
+        Ok(self
+            .cancel_authorized_stopping(state, by, task, None, None)
+            .await?
+            .0)
+    }
+
+    /// Cancel a verified task and suppress self-cancellation notices for
+    /// `suppress_notice_for` immediately upon state transition (before
+    /// `stop_work` runs) so the background notice ticker never wakes the
+    /// session that issued `tasks.cancel` itself.
+    pub(crate) async fn cancel_authorized_with_caller(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        task: Task,
+        suppress_notice_for: Option<&NoticeTarget>,
+    ) -> Result<TaskView, TaskError> {
+        Ok(self
+            .cancel_authorized_stopping(state, by, task, None, suppress_notice_for)
+            .await?
+            .0)
     }
 
     async fn cancel_authorized_stopping(
@@ -3594,6 +3762,8 @@ impl TaskService {
         state: &AppState,
         by: &TaskPrincipal,
         task: Task,
+        override_reason: Option<(&str, &str)>,
+        suppress_notice_for: Option<&NoticeTarget>,
     ) -> Result<(TaskView, Result<(), String>), TaskError> {
         if task.kind == TaskKind::Command {
             if let Some(ref name) = task.label {
@@ -3603,9 +3773,13 @@ impl TaskService {
         if task.state.is_terminal() {
             return Ok((self.ended_as_seen(state, by, &task).await, Ok(())));
         }
+        let suppress_self_notice = match suppress_notice_for {
+            Some(caller) => self.notice_of(&task.id).await.as_ref() == Some(caller),
+            None => false,
+        };
         // The stored state is the truth: marked first, so an agent that
         // never answers the interrupt cannot keep the task open.
-        let (cancel_source, cancel_note) = match by.kind {
+        let (cancel_source, cancel_note) = override_reason.unwrap_or(match by.kind {
             PrincipalKind::Assistant => (
                 "assistant_cancel",
                 "it was cancelled by the parent assistant (tasks.cancel).",
@@ -3615,6 +3789,13 @@ impl TaskService {
                 "it was cancelled by the requesting computer.",
             ),
             PrincipalKind::Device => ("user_cancel", "it was cancelled by the user."),
+        });
+        let pre_cancel_answer = if task.kind == TaskKind::Delegation
+            && matches!(task.binding, TaskBinding::AgentSession { .. })
+        {
+            Some(task_timeline_answer(state, &task, None).await)
+        } else {
+            None
         };
         let cancel_change = TaskChange {
             note: Some(cancel_note.to_owned()),
@@ -3623,6 +3804,12 @@ impl TaskService {
         };
         let cancelled = match self.store().transition(&task.id, cancel_change).await {
             Ok(cancelled) => {
+                if let Some(frozen) = pre_cancel_answer {
+                    self.record_frozen_cancel_answer(&cancelled.id, cancelled.seq, frozen);
+                }
+                if suppress_self_notice {
+                    self.told_task(&cancelled).await;
+                }
                 self.pay_revocations(state).await;
                 cancelled
             }
@@ -4151,6 +4338,17 @@ impl TaskService {
                             append_resume_notice = true;
                         }
                     }
+                    let prior_session_busy =
+                        manager
+                            .sessions()
+                            .get_session(asid)
+                            .await
+                            .is_ok_and(|info| {
+                                matches!(
+                                    info.status,
+                                    AgentSessionStatus::Busy | AgentSessionStatus::Retry
+                                )
+                            });
                     let wire_prompt = if append_resume_notice {
                         format!(
                             "{clean}\n\n[Muqun task resumed: call tasks.complete (outcome \"done\" or \"blocked\") with an updated summary when this round is finished.]"
@@ -4171,6 +4369,25 @@ impl TaskService {
                         .map_err(TaskError::from)?;
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
                     self.on_turn_sent(&task.id).await;
+                    let effective_delivery_state = if task.state == TaskState::Waiting {
+                        "started_new_turn"
+                    } else {
+                        let inbox_non_empty = manager
+                            .agent()
+                            .get_inbox(asid)
+                            .await
+                            .is_ok_and(|items| !items.is_empty());
+                        let (_, supports_steering) =
+                            state.agent_runtime.delivery_features(agent_id).await;
+                        if delivery_mode == "queue"
+                            || inbox_non_empty
+                            || (prior_session_busy && !supports_steering)
+                        {
+                            "queued_after_turn"
+                        } else {
+                            delivery_state
+                        }
+                    };
                     let updated = if task.state == TaskState::Waiting {
                         let mut fresh = change(TaskState::Working);
                         fresh.clear_round = true;
@@ -4196,26 +4413,40 @@ impl TaskService {
                     self.note_progress(
                         state,
                         &updated.id,
-                        &format!("Message accepted for delivery ({delivery_mode})"),
+                        &format!(
+                            "Message accepted for delivery ({delivery_mode} -> {effective_delivery_state})"
+                        ),
                     )
                     .await;
-                    if delivery_state == "queued_after_turn" {
+                    if effective_delivery_state == "queued_after_turn" {
                         self.note_queued_send(&updated.id);
-                    } else if delivery_state == "started_new_turn" {
+                    } else if effective_delivery_state == "steered_active_turn" {
+                        self.note_steered_send(&updated.id);
+                    } else if effective_delivery_state == "started_new_turn" {
                         self.take_queued_sends(&updated.id);
+                        self.take_steered_send(&updated.id);
                     }
-                    Ok((self.present(&updated).await, delivery_state))
+                    Ok((self.present(&updated).await, effective_delivery_state))
                 } else {
                     // The session keeps the permission it was started with.
+                    // When resuming a Failed run task whose prior attempt was
+                    // permanently settled, open attempt `n + 1` in-place on
+                    // the same session and mint a fresh run credential.
+                    let resumed_attempt = if task.state == TaskState::Failed && attempt.is_none() {
+                        self.begin_inplace_resume_attempt(&task, agent_id, asid)
+                            .await?
+                    } else {
+                        None
+                    };
                     let was_terminal = task.state.is_terminal();
                     let sent_at_ms = now_ms();
-                    let reopened = if was_terminal {
+                    let reopened_res = if was_terminal {
                         self.reopen_clearing_round(
                             &task,
                             Some("resumed via tasks.send".into()),
                             Some(sent_at_ms),
                         )
-                        .await?
+                        .await
                     } else {
                         let mut fresh = change(TaskState::Working);
                         fresh.clear_round = true;
@@ -4226,9 +4457,100 @@ impl TaskService {
                             live.result_read_by_parent.remove(&task.id);
                             live.peer_hydrated_seq.remove(&task.id);
                         }
-                        self.store().transition(&task.id, fresh).await?
+                        self.store()
+                            .transition(&task.id, fresh)
+                            .await
+                            .map_err(TaskError::Store)
                     };
-                    self.reactivate_session_attempt(&reopened.id, asid).await;
+                    let reopened = match reopened_res {
+                        Ok(reopened) => reopened,
+                        Err(err) => {
+                            if let Some((next_n, _, _)) = resumed_attempt {
+                                self.abort_inplace_resume_attempt(
+                                    state,
+                                    &task.id,
+                                    next_n,
+                                    "reopen_failed",
+                                )
+                                .await;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if let Some((next_n, role, liveness)) = resumed_attempt {
+                        if liveness == crate::mcp::run_tokens::Liveness::Live {
+                            if manager.agent().scoped_session_credentials() {
+                                match super::attempts::mint_run_credential(
+                                    state,
+                                    &reopened.id,
+                                    next_n,
+                                    role,
+                                    manager.agent().kind(),
+                                )
+                                .await
+                                {
+                                    Ok(minted) => {
+                                        if let Err(err) = minted.record(state, asid).await {
+                                            self.abort_inplace_resume_attempt(
+                                                state,
+                                                &reopened.id,
+                                                next_n,
+                                                "credential_record_failed",
+                                            )
+                                            .await;
+                                            let _ = self
+                                                .move_to(
+                                                    &reopened.id,
+                                                    TaskChange {
+                                                        to: TaskState::Failed,
+                                                        source: "tasks_send".into(),
+                                                        note: Some(err.to_string()),
+                                                        ..Default::default()
+                                                    },
+                                                )
+                                                .await;
+                                            return Err(err);
+                                        }
+                                        let _ =
+                                            manager.agent().refresh_session_credentials(asid).await;
+                                    }
+                                    Err(err) => {
+                                        self.abort_inplace_resume_attempt(
+                                            state,
+                                            &reopened.id,
+                                            next_n,
+                                            "credential_mint_failed",
+                                        )
+                                        .await;
+                                        let _ = self
+                                            .move_to(
+                                                &reopened.id,
+                                                TaskChange {
+                                                    to: TaskState::Failed,
+                                                    source: "tasks_send".into(),
+                                                    note: Some(err.to_string()),
+                                                    ..Default::default()
+                                                },
+                                            )
+                                            .await;
+                                        return Err(err);
+                                    }
+                                }
+                            } else if manager.agent().adds_mcp_servers()
+                                && crate::mcp::inject::enabled(&state.config)
+                            {
+                                let _ = crate::mcp::inject::prepare_session_agent(
+                                    &state.config,
+                                    state.mcp_tokens.as_ref(),
+                                    manager.agent().as_ref(),
+                                    reopened.cwd.as_deref(),
+                                )
+                                .await;
+                            }
+                        }
+                    } else {
+                        self.reactivate_session_attempt(&reopened.id, asid).await;
+                    }
                     self.bind_session(asid, &reopened.id);
                     // Re-install the `muqun-task` session instruction that
                     // `drop_task_instruction` removed when the task first settled,
@@ -4294,14 +4616,62 @@ impl TaskService {
                     } else {
                         clean.to_owned()
                     };
-                    manager
+                    let mut send_result = manager
                         .prompts()
                         .send_prompt_with_display(&session_id, &wire_prompt, clean, &[], None)
-                        .await
-                        .map_err(TaskError::from)?;
+                        .await;
+                    if was_terminal
+                        && matches!(
+                            send_result,
+                            Err(crate::agents::ports::agent::AgentError::OpenRequired(_))
+                        )
+                    {
+                        // Reopening an already-settled task explicitly starts a new
+                        // turn after the failure was recorded; prepare the dormant
+                        // session once before delivering the follow-up prompt.
+                        send_result = match manager.agent().prepare_selected_session(asid).await {
+                            Ok(()) => {
+                                manager
+                                    .prompts()
+                                    .send_prompt_with_display(
+                                        &session_id,
+                                        &wire_prompt,
+                                        clean,
+                                        &[],
+                                        None,
+                                    )
+                                    .await
+                            }
+                            Err(prepare_err) => Err(prepare_err),
+                        };
+                    }
+                    if let Err(err) = send_result {
+                        if let Some((next_n, _, _)) = resumed_attempt {
+                            self.abort_inplace_resume_attempt(
+                                state,
+                                &reopened.id,
+                                next_n,
+                                "prompt_send_failed",
+                            )
+                            .await;
+                            let _ = self
+                                .move_to(
+                                    &reopened.id,
+                                    TaskChange {
+                                        to: TaskState::Failed,
+                                        source: "tasks_send".into(),
+                                        note: Some(err.to_string()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                        }
+                        return Err(TaskError::from(err));
+                    }
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
                     self.on_turn_sent(&task.id).await;
                     self.take_queued_sends(&reopened.id);
+                    self.take_steered_send(&reopened.id);
                     Ok((
                         self.present(&self.settle_if_finished(state, reopened).await)
                             .await,
@@ -4578,6 +4948,9 @@ impl TaskService {
 
     /// [`Self::present`] for a page of tasks, counted in one query.
     pub(super) async fn present_all(&self, tasks: &[Task]) -> anyhow::Result<Vec<TaskView>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
         let ids = tasks.iter().map(|task| task.id.clone()).collect();
         let counts = self.store.child_counts(ids).await?;
         Ok(tasks
@@ -5813,9 +6186,10 @@ impl TaskService {
         })
     }
 
-    /// Recorded provenance note on the task's latest cancellation transition,
-    /// so parent notices and readers can tell who cancelled a task and why.
-    pub(crate) async fn cancellation_note(&self, task: &Task) -> Option<String> {
+    /// Recorded provenance `(source, note)` on the task's latest cancellation
+    /// transition so parent notices and readers can tell who cancelled a task
+    /// and why (`user_cancel` vs `assistant_cancel` vs `run_closed`, etc.).
+    pub(crate) async fn cancellation_provenance(&self, task: &Task) -> Option<(String, String)> {
         if task.state != TaskState::Cancelled {
             return None;
         }
@@ -5825,25 +6199,37 @@ impl TaskService {
             if event.at_ms < since || event.to != TaskState::Cancelled {
                 return None;
             }
-            let note = event.note.as_deref().map(str::trim).unwrap_or_default();
-            if !note.is_empty() {
-                return Some(note.to_owned());
-            }
-            match event.source.as_str() {
-                "assistant_cancel" => {
-                    Some("it was cancelled by the parent assistant (tasks.cancel).".into())
+            let raw_note = event.note.as_deref().map(str::trim).unwrap_or_default();
+            let note = if !raw_note.is_empty() {
+                raw_note.to_owned()
+            } else {
+                match event.source.as_str() {
+                    "assistant_cancel" => {
+                        "it was cancelled by the parent assistant (tasks.cancel).".into()
+                    }
+                    "peer_cancel" => "it was cancelled by the requesting computer.".into(),
+                    "user_cancel" => "it was cancelled by the user.".into(),
+                    "run_closed" => {
+                        "it was stopped automatically when its parent orchestration run ended."
+                            .into()
+                    }
+                    "superseded" => {
+                        "it was cancelled because a newer task took over its session.".into()
+                    }
+                    FOLLOWER => {
+                        "it was cancelled because its agent session was interrupted.".into()
+                    }
+                    _ => "it was cancelled.".into(),
                 }
-                "peer_cancel" => Some("it was cancelled by the requesting computer.".into()),
-                "user_cancel" => Some("it was cancelled by the user.".into()),
-                "superseded" => {
-                    Some("it was cancelled because a newer task took over its session.".into())
-                }
-                FOLLOWER => {
-                    Some("it was cancelled because its agent session was interrupted.".into())
-                }
-                _ => None,
-            }
+            };
+            Some((event.source, note))
         })
+    }
+
+    pub(crate) async fn cancellation_note(&self, task: &Task) -> Option<String> {
+        self.cancellation_provenance(task)
+            .await
+            .map(|(_, note)| note)
     }
 
     /// Full un-squashed `summary` or blocked reason (with event timestamp)
@@ -6872,6 +7258,11 @@ pub(crate) async fn task_timeline_answer(
     task: &Task,
     completion_at_ms: Option<u64>,
 ) -> Option<String> {
+    if task.state == TaskState::Cancelled {
+        if let Some(frozen) = state.tasks.frozen_cancel_answer(&task.id, task.seq) {
+            return frozen;
+        }
+    }
     let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
         return None;
     };
@@ -6880,21 +7271,50 @@ pub(crate) async fn task_timeline_answer(
         None => state.agent_runtime.manager_for_agent(agent_id).await?,
     };
     let since_ms = task.reopened_ms.unwrap_or(task.created_ms);
+    let cancel_ceiling_ms = (task.state == TaskState::Cancelled).then_some(task.updated_ms);
     let items: Vec<_> = summary_timeline(&manager, asid, since_ms)
         .await
         .into_iter()
         .filter(|item| {
-            if task.reopened_ms.is_some() {
+            let after_start = if task.reopened_ms.is_some() {
                 item.updated_ms >= since_ms
             } else {
                 item.updated_ms == 0 || item.updated_ms >= since_ms
-            }
+            };
+            let before_cancel = match cancel_ceiling_ms {
+                Some(ceiling) if item.updated_ms > 0 => item.updated_ms <= ceiling,
+                _ => true,
+            };
+            after_start && before_cancel
         })
         .collect();
-    let slice = match items.iter().rposition(
-        |item| matches!(&item.part, AgentPart::Tool(call) if is_tasks_complete_tool(&call.name)),
-    ) {
-        Some(idx) => &items[idx + 1..],
+    let last_complete = items.iter().enumerate().rev().find_map(|(idx, item)| {
+        let AgentPart::Tool(call) = &item.part else {
+            return None;
+        };
+        (is_tasks_complete_tool(&call.name)
+            || crate::mcp::lineage::tool_call_names(call, "tasks.complete"))
+        .then_some((idx, call.state))
+    });
+    if completion_at_ms.is_none() {
+        if let Some((idx, crate::agents::domain::ToolCallStatus::Failed)) = last_complete {
+            let before = last_assistant_text(&items[..idx])
+                .map(|text| super::transcript::without_any_marker(&text));
+            let after = last_assistant_text(&items[idx + 1..])
+                .map(|text| super::transcript::without_any_marker(&text));
+            return match (
+                before.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                after.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(b), Some(a)) if !a.contains(b) => Some(format!("{b}\n\n{a}")),
+                (Some(b), None) => Some(b.to_owned()),
+                (_, Some(a)) => Some(a.to_owned()),
+                (None, None) => None,
+            };
+        }
+    }
+    let slice = match last_complete {
+        Some((idx, _)) => &items[idx + 1..],
         None => &items[..],
     };
     let filtered: Vec<TimelineItem> = slice
@@ -6907,6 +7327,44 @@ pub(crate) async fn task_timeline_answer(
         .collect();
     // Never the child's marker: a parent quoting it would complete itself.
     last_assistant_text(&filtered).map(|text| super::transcript::without_any_marker(&text))
+}
+
+/// Whether `task`'s bound session attempted `tasks.complete` during this round
+/// and the latest such tool call ended in `ToolCallStatus::Failed`.
+pub(crate) async fn task_had_failed_complete(state: &AppState, task: &Task) -> bool {
+    let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
+        return false;
+    };
+    let manager = match state.agent_runtime.manager_for_session(asid).await {
+        Some(mgr) => mgr,
+        None => {
+            let Some(mgr) = state.agent_runtime.manager_for_agent(agent_id).await else {
+                return false;
+            };
+            mgr
+        }
+    };
+    let since_ms = task.reopened_ms.unwrap_or(task.created_ms);
+    summary_timeline(&manager, asid, since_ms)
+        .await
+        .into_iter()
+        .filter(|item| {
+            if task.reopened_ms.is_some() {
+                item.updated_ms >= since_ms
+            } else {
+                item.updated_ms == 0 || item.updated_ms >= since_ms
+            }
+        })
+        .rev()
+        .find_map(|item| {
+            let AgentPart::Tool(call) = &item.part else {
+                return None;
+            };
+            (is_tasks_complete_tool(&call.name)
+                || crate::mcp::lineage::tool_call_names(call, "tasks.complete"))
+            .then_some(call.state == crate::agents::domain::ToolCallStatus::Failed)
+        })
+        .unwrap_or(false)
 }
 
 /// Read in-memory token spend, cost, and resolved model for a bound agent
@@ -7188,8 +7646,10 @@ async fn session_manager(
 /// tool calls or messages for 10+ minutes.
 pub(crate) async fn session_activity_json(
     state: &AppState,
+    task_id: Option<&TaskId>,
     binding: &TaskBinding,
     task_state: TaskState,
+    cwd: Option<&str>,
     fallback_ms: u64,
 ) -> Option<Value> {
     use crate::agents::ports::mirror::SessionMirrorPort as _;
@@ -7221,7 +7681,8 @@ pub(crate) async fn session_activity_json(
         }
         None => (None, None),
     };
-    if !OPEN_STATES.contains(&task_state) && last_tool_call_ms.is_none() {
+    let bg = task_owned_background_processes(state, task_id, binding, cwd, fallback_ms).await;
+    if !OPEN_STATES.contains(&task_state) && last_tool_call_ms.is_none() && bg.is_empty() {
         return None;
     }
     let anchor_ms = last_item_ms.unwrap_or(fallback_ms).max(fallback_ms);
@@ -7232,6 +7693,9 @@ pub(crate) async fn session_activity_json(
         "last_activity_ms": anchor_ms,
         "inactive_ms": inactive_ms,
     });
+    if !bg.is_empty() {
+        out["background_processes"] = json!(bg);
+    }
     if task_state == TaskState::Working && inactive_ms >= STALLED_WORKING_MS {
         out["stalled"] = json!(true);
         out["stalled_hint"] = json!(
@@ -7240,6 +7704,395 @@ pub(crate) async fn session_activity_json(
         );
     }
     Some(out)
+}
+
+/// Bounded Git inspection of `cwd` so Leads reading or cancelling a task can
+/// immediately see commits created since `since_ms` and uncommitted edits in
+/// the worktree (`always_include_zero == true` returns counts even when 0).
+pub(crate) async fn workspace_progress_json(
+    cwd: Option<&str>,
+    since_ms: u64,
+    always_include_zero: bool,
+) -> Option<Value> {
+    let dir = cwd.map(str::trim).filter(|s| !s.is_empty())?;
+    let path = std::path::Path::new(dir);
+    if !path.is_dir() {
+        return None;
+    }
+    let since_sec = since_ms / 1000;
+    let since_arg = format!("--since=@{since_sec}");
+    let run_git = |args: Vec<String>| {
+        let dir = dir.to_owned();
+        async move {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                tokio::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .output(),
+            )
+            .await
+            .ok()?
+            .ok()
+            .filter(|out| out.status.success())
+        }
+    };
+    let (count_out, log_out, status_out) = tokio::join!(
+        run_git(vec![
+            "rev-list".into(),
+            "--count".into(),
+            since_arg.clone(),
+            "HEAD".into(),
+        ]),
+        run_git(vec![
+            "log".into(),
+            since_arg,
+            "--format=%h%x09%s".into(),
+            "-n".into(),
+            "10".into(),
+        ]),
+        run_git(vec!["status".into(), "--porcelain".into(), "-uall".into(),])
+    );
+    let status_out = status_out?;
+    let commits: Vec<Value> = log_out
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let (hash, subject) = line.trim().split_once('\t')?;
+                    Some(json!({ "hash": hash, "subject": subject }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let total_commits = count_out
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or(commits.len())
+        .max(commits.len());
+    let dirty_lines: Vec<String> = String::from_utf8_lossy(&status_out.stdout)
+        .lines()
+        .filter(|line| line.len() >= 4)
+        .map(|line| line[3..].trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let dirty_count = dirty_lines.len();
+    if !always_include_zero && total_commits == 0 && dirty_count == 0 {
+        return None;
+    }
+    let sample: Vec<String> = dirty_lines.into_iter().take(20).collect();
+    Some(json!({
+        "commits_count": total_commits,
+        "commits_truncated": total_commits > commits.len(),
+        "commits_since_start": commits,
+        "uncommitted_files_count": dirty_count,
+        "uncommitted_files_truncated": dirty_count > sample.len(),
+        "uncommitted_files": sample,
+    }))
+}
+
+fn command_executable_basename(goal: &str) -> String {
+    let tokens: Vec<&str> = goal.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ';'));
+        if tok.is_empty() || (tok.contains('=') && !tok.starts_with('-')) {
+            i += 1;
+            continue;
+        }
+        match tok {
+            "env" | "nohup" | "time" => {
+                i += 1;
+                while i < tokens.len() && (tokens[i].starts_with('-') || tokens[i].contains('=')) {
+                    i += 1;
+                }
+            }
+            "nice" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    let needs_val = tokens[i] == "-n" || tokens[i] == "--adjustment";
+                    i += 1 + usize::from(needs_val);
+                }
+            }
+            "timeout" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    let needs_val = matches!(tokens[i], "-k" | "--kill-after" | "-s" | "--signal");
+                    i += 1 + usize::from(needs_val);
+                }
+                // Skip the duration positional token of `timeout` (e.g. `60`, `30s`, `5m`).
+                if i < tokens.len() {
+                    i += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    let first = tokens
+        .get(i)
+        .copied()
+        .or_else(|| tokens.first().copied())
+        .unwrap_or("command")
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ';'));
+    let base = std::path::Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first);
+    let clean: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | '.'))
+        .take(32)
+        .collect();
+    if clean.is_empty() {
+        "command".to_owned()
+    } else {
+        clean
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Provably task-owned background activity diagnostic:
+/// 1. Direct active `exec.run` child command tasks (`parent == task_id`).
+/// 2. On Linux, live same-UID OS processes inside an unshared `cwd` whose
+///    process ancestry or systemd cgroup belongs to this task's agent runtime.
+///
+/// Never reads `/proc/<pid>/cmdline` or `/proc/<pid>/environ`: exposes only
+/// executable basename (`comm`), `pid` (or `task_id`), and `elapsed_ms`.
+pub(crate) async fn task_owned_background_processes(
+    state: &AppState,
+    task_id: Option<&TaskId>,
+    binding: &TaskBinding,
+    cwd: Option<&str>,
+    since_ms: u64,
+) -> Vec<Value> {
+    let now = now_ms();
+    let mut out = Vec::new();
+    let open = state
+        .tasks
+        .open_tasks(TaskFilter::default())
+        .await
+        .unwrap_or_default();
+
+    if let Some(tid) = task_id {
+        for cmd in &open {
+            if out.len() >= 6 {
+                return out;
+            }
+            if cmd.kind == TaskKind::Command && cmd.parent.as_ref() == Some(tid) {
+                let exe = command_executable_basename(&cmd.goal);
+                out.push(json!({
+                    "task_id": cmd.id.0,
+                    "command": exe,
+                    "elapsed_ms": now.saturating_sub(cmd.created_ms),
+                }));
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (binding, cwd, since_ms);
+        out
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let TaskBinding::AgentSession { agent_id, asid } = binding else {
+            return out;
+        };
+        let Some(raw_cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+            return out;
+        };
+        let Ok(canon_cwd) = std::fs::canonicalize(raw_cwd) else {
+            return out;
+        };
+
+        // Exclude shared worktrees: if another open task or another active/recent
+        // session operates in an overlapping directory, OS processes by `cwd`
+        // cannot be uniquely attributed to this session.
+        for other in &open {
+            if Some(&other.id) == task_id || (task_id.is_some() && other.parent.as_ref() == task_id)
+            {
+                continue;
+            }
+            if let TaskBinding::AgentSession {
+                asid: ref other_asid,
+                ..
+            } = other.binding
+            {
+                if other_asid == asid {
+                    continue;
+                }
+            }
+            if let Some(other_dir) = other
+                .cwd
+                .as_deref()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+            {
+                if paths_overlap(&canon_cwd, &other_dir) {
+                    return out;
+                }
+            }
+        }
+        for mgr in state.agent_runtime.all_managers().await {
+            for snap in mgr.mirror().pending_snapshots().await {
+                if snap.info.asid.0 == *asid {
+                    continue;
+                }
+                if !is_running(snap.info.status) && snap.info.updated_ms < since_ms {
+                    continue;
+                }
+                if let Some(other_dir) = snap
+                    .info
+                    .directory
+                    .as_deref()
+                    .and_then(|p| std::fs::canonicalize(p).ok())
+                {
+                    if paths_overlap(&canon_cwd, &other_dir) {
+                        return out;
+                    }
+                }
+            }
+        }
+
+        let Ok(self_meta) = std::fs::metadata("/proc/self") else {
+            return out;
+        };
+        let my_uid = self_meta.uid();
+        let my_pid = std::process::id();
+        let self_cgroup = std::fs::read_to_string("/proc/self/cgroup")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let agent_scope_needle = format!("muqun-agent-{}-", agent_id.to_ascii_lowercase());
+        let uptime_ms = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .map(|secs| (secs * 1000.0) as u64);
+        let Some(uptime_ms) = uptime_ms else {
+            return out;
+        };
+        let boot_ms = now.saturating_sub(uptime_ms);
+        let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return out;
+        };
+
+        // First pass: collect same-UID `ppid` ancestry and candidate processes in `canon_cwd`.
+        let mut ppid_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut candidates: Vec<(u32, u64, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            let proc_dir = entry.path();
+            let Ok(meta) = std::fs::metadata(&proc_dir) else {
+                continue;
+            };
+            if meta.uid() != my_uid {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) else {
+                continue;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+            if fields.first().is_none_or(|st| *st == "Z" || *st == "X") {
+                continue;
+            }
+            if let Some(ppid) = fields.get(1).and_then(|v| v.parse::<u32>().ok()) {
+                ppid_map.insert(pid, ppid);
+            }
+            if pid == my_pid {
+                continue;
+            }
+            let Ok(proc_cwd) = std::fs::read_link(proc_dir.join("cwd")) else {
+                continue;
+            };
+            if !proc_cwd.starts_with(&canon_cwd) {
+                continue;
+            }
+            let Some(start_ticks) = fields.get(19).and_then(|v| v.parse::<u64>().ok()) else {
+                continue;
+            };
+            let proc_start_ms = boot_ms.saturating_add(start_ticks.saturating_mul(1000) / clk_tck);
+            if proc_start_ms.saturating_add(2000) < since_ms {
+                continue;
+            }
+            let cgroup = std::fs::read_to_string(proc_dir.join("cgroup"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            candidates.push((pid, proc_start_ms, cgroup));
+        }
+
+        const AGENT_BINS: &[&str] = &[
+            "muqun-gateway",
+            "muqun-desktop",
+            "herdr-core",
+            "opencode",
+            "claude",
+            "codex",
+            "pi",
+        ];
+        let is_gateway_descendant = |mut cur: u32| -> bool {
+            for _ in 0..32 {
+                let Some(&parent) = ppid_map.get(&cur) else {
+                    return false;
+                };
+                if parent == my_pid {
+                    return true;
+                }
+                if parent <= 1 || parent == cur {
+                    return false;
+                }
+                cur = parent;
+            }
+            false
+        };
+
+        for (pid, proc_start_ms, cgroup) in candidates {
+            if out.len() >= 6 {
+                break;
+            }
+            let in_terminal_holder = cgroup.contains("hc-serve-") || cgroup.contains("hc-hold-");
+            let same_gateway_cgroup =
+                !self_cgroup.is_empty() && cgroup == self_cgroup && !in_terminal_holder;
+            let in_agent_daemon_scope = cgroup.contains(&agent_scope_needle);
+            if !is_gateway_descendant(pid) && !same_gateway_cgroup && !in_agent_daemon_scope {
+                continue;
+            }
+            let Ok(comm_raw) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
+                continue;
+            };
+            let comm = comm_raw.trim();
+            if comm.is_empty() || AGENT_BINS.iter().any(|b| comm.eq_ignore_ascii_case(b)) {
+                continue;
+            }
+            out.push(json!({
+                "pid": pid,
+                "command": comm,
+                "elapsed_ms": now.saturating_sub(proc_start_ms),
+            }));
+        }
+        out
+    }
 }
 
 /// The text of the last assistant message: its text parts, in order.
@@ -9654,5 +10507,53 @@ mod tests {
             fallback_permission_summary("exec", Some("bash"), "run it?"),
             "run it?"
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_progress_counts_all_commits_past_sample_cap_and_strips_command_arguments() {
+        assert_eq!(
+            command_executable_basename(
+                "SECRET_TOKEN=topsecret /usr/local/bin/pytest --password mypass tests/auth.py"
+            ),
+            "pytest"
+        );
+        assert_eq!(
+            command_executable_basename("timeout 60 cargo test -- --nocapture"),
+            "cargo"
+        );
+
+        let dir = crate::test_state_dir().join(format!("ws-prog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "qa@example.invalid"]);
+        run(&["config", "user.name", "QA"]);
+        for idx in 0..12 {
+            std::fs::write(dir.join("log.txt"), format!("step {idx}\n")).unwrap();
+            run(&["add", "log.txt"]);
+            run(&["commit", "-q", "-m", &format!("commit {idx}")]);
+        }
+        std::fs::write(dir.join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let progress = workspace_progress_json(dir.to_str(), 1_000, false)
+            .await
+            .expect("expected workspace progress");
+        assert_eq!(progress["commits_count"], serde_json::json!(12));
+        assert_eq!(progress["commits_truncated"], serde_json::json!(true));
+        assert_eq!(
+            progress["commits_since_start"].as_array().unwrap().len(),
+            10
+        );
+        assert_eq!(progress["uncommitted_files_count"], serde_json::json!(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

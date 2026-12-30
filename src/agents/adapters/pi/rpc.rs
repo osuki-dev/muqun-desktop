@@ -1261,18 +1261,26 @@ impl PiHost {
         self.children.lock().ok()?.remove(asid)
     }
 
-    /// Explicit credential refresh may replace only this idle child. The same
-    /// activity guard as retirement protects turns, leased calls and jobs.
+    /// Explicit credential refresh may replace only this idle child once any
+    /// active turn, compaction, queued prompt, or leased RPC operation has
+    /// settled (allowing sessions that previously ran tools or emitted startup
+    /// extension status updates such as `setStatus`).
     pub(super) fn take_idle(&self, asid: &str) -> Result<Option<Arc<PiChild>>, AgentError> {
         let mut children = self
             .children
             .lock()
             .map_err(|_| AgentError::NotAvailable("pi child registry unavailable".into()))?;
         if let Some(child) = children.get(asid) {
-            if child.is_alive() && !child.retire_if_idle(Duration::ZERO, None) {
-                return Err(AgentError::NotAvailable(
-                    "Pi session is active; credentials were not reloaded".into(),
-                ));
+            if child.is_alive() {
+                match child.retire_for_move() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(AgentError::NotAvailable(
+                            "Pi session is active; credentials were not reloaded".into(),
+                        ));
+                    }
+                    Err(why) => return Err(AgentError::NotAvailable(why.into())),
+                }
             }
         }
         Ok(children.remove(asid))

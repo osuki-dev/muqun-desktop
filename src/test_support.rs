@@ -193,9 +193,13 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
         presence,
     ));
     let live_label = Arc::new(std::sync::RwLock::new(config.label.clone()));
+    let live_max_present_file_mb = Arc::new(std::sync::atomic::AtomicU64::new(
+        config.mcp.max_present_file_mb,
+    ));
     AppState {
         config,
         live_label,
+        live_max_present_file_mb,
         system_op_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         pending_pairing: Arc::new(Mutex::new(None)),
         pairing_requests: Arc::new(Mutex::new(VecDeque::new())),
@@ -1337,6 +1341,13 @@ pub(crate) struct FakeAgent {
     /// Specific session ids for which `session_mcp_connected` reports `true`
     /// even when the shared runtime `mcp` is `None`.
     pub session_mcp_asids: Vec<String>,
+    /// Whether `try_steer_active_turn` accepts live mid-turn notice steering.
+    pub supports_live_steering: bool,
+    /// Per-session queued prompts returned by `get_inbox`.
+    pub inboxes: Arc<Mutex<HashMap<String, Vec<serde_json::Value>>>>,
+    /// Sessions whose next `send_prompt` returns `AgentError::OpenRequired`
+    /// until `prepare_selected_session` clears them.
+    pub open_required_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// How a [`FakeAgent`] refuses a prompt.
@@ -1465,7 +1476,15 @@ impl FakeAgent {
             interrupts_hang: Arc::default(),
             no_session_instructions: false,
             session_mcp_asids: Vec::new(),
+            supports_live_steering: false,
+            inboxes: Arc::default(),
+            open_required_sessions: Arc::default(),
         }
+    }
+
+    pub fn with_live_steering(mut self) -> Self {
+        self.supports_live_steering = true;
+        self
     }
 
     /// An agent that keeps no per-session instruction.
@@ -1830,6 +1849,7 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         id: &'a str,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
         Box::pin(async move {
+            self.open_required_sessions.lock().unwrap().remove(id);
             if let Some(log) = &self.preparation_log {
                 log.lock().unwrap().push((true, id.into()));
             }
@@ -1864,11 +1884,23 @@ impl agents::ports::agent::AgentPort for FakeAgent {
 
     fn send_prompt<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
         text: &'a str,
         attachments: &'a [String],
         delivery: Option<&'a str>,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
+        if self
+            .open_required_sessions
+            .lock()
+            .unwrap()
+            .contains(session_id)
+        {
+            return Box::pin(async {
+                Err(agents::ports::agent::AgentError::OpenRequired(
+                    "The conversation's agent process ended unexpectedly; open the conversation again before sending; delivery was not retried".into(),
+                ))
+            });
+        }
         self.record("send_prompt");
         self.deliveries
             .lock()
@@ -1883,6 +1915,24 @@ impl agents::ports::agent::AgentPort for FakeAgent {
             match &self.dispatch_error {
                 Some(error) => Err(error.error()),
                 None => Ok(()),
+            }
+        })
+    }
+    fn try_steer_active_turn<'a>(
+        &'a self,
+        _session_id: &'a str,
+        text: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, bool> {
+        if !self.supports_live_steering {
+            return Box::pin(async { Ok(false) });
+        }
+        self.record("try_steer_active_turn");
+        self.deliveries.lock().unwrap().push(Some("steer".into()));
+        self.prompts.lock().unwrap().push(text.to_owned());
+        Box::pin(async move {
+            match &self.dispatch_error {
+                Some(error) => Err(error.error()),
+                None => Ok(true),
             }
         })
     }
@@ -2025,6 +2075,20 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         _session_id: &'a str,
     ) -> agents::ports::agent::AgentFuture<'a, Vec<agents::domain::FormRequest>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    fn get_inbox<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, Vec<serde_json::Value>> {
+        let items = self.inboxes.lock().unwrap().get(session_id).cloned();
+        Box::pin(async move {
+            match items {
+                Some(items) => Ok(items),
+                None => Err(agents::ports::agent::AgentError::Unsupported(
+                    "get_inbox".into(),
+                )),
+            }
+        })
     }
     fn get_timeline<'a>(
         &'a self,

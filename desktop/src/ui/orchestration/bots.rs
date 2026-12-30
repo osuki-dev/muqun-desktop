@@ -17,6 +17,87 @@ pub struct MaoBotSpec {
     pub machine: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MaoAvatarCrop {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+}
+
+impl Eq for MaoAvatarCrop {}
+
+impl MaoAvatarCrop {
+    pub fn centered(width: u32, height: u32) -> Self {
+        let w = width.max(1) as f32;
+        let h = height.max(1) as f32;
+        let short = width.min(height).max(1) as f32;
+        Self {
+            x: ((w - short) * 0.5 / w).clamp(0.0, 1.0),
+            y: ((h - short) * 0.5 / h).clamp(0.0, 1.0),
+            size: 1.0,
+        }
+    }
+
+    pub fn clamped(self, width: u32, height: u32) -> Self {
+        let w = width.max(1) as f32;
+        let h = height.max(1) as f32;
+        let short = width.min(height).max(1) as f32;
+        let size = if self.size.is_finite() && self.size > 0.0 {
+            self.size.clamp(0.1, 1.0)
+        } else {
+            1.0
+        };
+        let side = (size * short).clamp(1.0, short);
+        let max_x = ((w - side) / w).max(0.0);
+        let max_y = ((h - side) / h).max(0.0);
+        Self {
+            x: if self.x.is_finite() {
+                self.x.clamp(0.0, max_x)
+            } else {
+                0.0
+            },
+            y: if self.y.is_finite() {
+                self.y.clamp(0.0, max_y)
+            } else {
+                0.0
+            },
+            size,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct MaoBotAvatar {
+    pub sha256: String,
+    pub original_sha256: String,
+    pub mime: String,
+    pub original_mime: String,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub crop: MaoAvatarCrop,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingAvatar {
+    pub preset_id: Option<String>,
+    pub original_bytes: Arc<[u8]>,
+    pub width: u32,
+    pub height: u32,
+    pub crop: MaoAvatarCrop,
+    pub preview_png: Arc<[u8]>,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropAnchor {
+    Top,
+    Center,
+    Bottom,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 pub struct MaoBot {
@@ -25,6 +106,8 @@ pub struct MaoBot {
     pub role: String,
     pub spec: MaoBotSpec,
     pub fallback: Vec<MaoBotSpec>,
+    #[serde(default)]
+    pub default_shepherd: bool,
     pub rev: u64,
     pub updated_ms: u64,
     #[serde(default)]
@@ -33,6 +116,10 @@ pub struct MaoBot {
     pub active_agent: Option<String>,
     #[serde(default)]
     pub backing_asids: Vec<String>,
+    #[serde(default)]
+    pub persona_asids: Vec<String>,
+    #[serde(default)]
+    pub avatar: Option<MaoBotAvatar>,
 }
 
 /// What a run or a piece of work records about the Bot doing it.
@@ -69,6 +156,24 @@ pub enum BotTicket {
     Open {
         id: String,
         in_tile: bool,
+    },
+    AvatarRead {
+        sha256: String,
+    },
+    AvatarOriginalRead {
+        id: String,
+        original_sha256: String,
+    },
+    AvatarWrite {
+        id: String,
+    },
+    AvatarDelete {
+        id: String,
+    },
+    StartSolo {
+        pending_asid: String,
+        token: u64,
+        goal: String,
     },
     Dispatch {
         id: String,
@@ -115,6 +220,12 @@ pub struct Draft {
     pub role: TextEdit,
     pub spec: Option<MaoBotSpec>,
     pub fallback: Vec<MaoBotSpec>,
+    pub default_shepherd: bool,
+    pub existing_avatar: Option<MaoBotAvatar>,
+    pub existing_crop_preview: Option<Arc<[u8]>>,
+    pub pending_avatar: Option<PendingAvatar>,
+    pub crop_dirty: bool,
+    pub remove_avatar: bool,
     pub error: Option<DraftError>,
     pub saving: bool,
     /// The save request in flight: only its answer settles this draft.
@@ -143,6 +254,17 @@ pub struct Bots {
     pub next_batch_id: u64,
     /// In-flight `@Bot` composer send batches awaiting gateway acceptance.
     pub pending_batches: HashMap<u64, PendingBotDispatchBatch>,
+    /// Decoded square avatar PNG bytes keyed by `avatar.sha256`.
+    pub avatar_cache: HashMap<String, Arc<[u8]>>,
+    /// Decoded original avatar bytes `(w, h, bytes)` keyed by `original_sha256`.
+    pub avatar_originals: HashMap<String, (u32, u32, Arc<[u8]>)>,
+    /// Avatar `sha256` keys that failed to load (fall back to name initial).
+    pub avatar_failed: HashSet<String>,
+    /// Verified entries from the shared remote 20-avatar companion catalog.
+    pub catalog_avatars: Vec<super::bot_presets::LoadedCatalogAvatar>,
+    pub catalog_loading: bool,
+    pub catalog_failed: bool,
+    pub catalog_loaded: bool,
 }
 
 pub(super) const MAX_NAME_CHARS: usize = 40;
@@ -297,7 +419,8 @@ pub(crate) fn is_bot_backing_session(s: &UiState, computer: &str, asid: &str) ->
     })
 }
 
-/// Look up the named Bot whose active or backing session is `asid` on `computer`.
+/// Look up the named Bot whose active, backing, or independent persona session
+/// is `asid` on `computer`.
 pub(crate) fn bot_for_asid<'a>(s: &'a UiState, computer: &str, asid: &str) -> Option<&'a MaoBot> {
     if asid.is_empty() {
         return None;
@@ -309,6 +432,11 @@ pub(crate) fn bot_for_asid<'a>(s: &'a UiState, computer: &str, asid: &str) -> Op
             listed(s, computer)
                 .iter()
                 .find(|bot| bot.backing_asids.iter().any(|b| b == asid))
+        })
+        .or_else(|| {
+            listed(s, computer)
+                .iter()
+                .find(|bot| bot.persona_asids.iter().any(|p| p == asid))
         })
 }
 
@@ -357,13 +485,20 @@ pub(crate) fn on_frame(s: &mut UiState, computer: &str, change: &serde_json::Val
             if bots.deleted.contains(&(key.clone(), bot.id.clone())) {
                 return;
             }
-            match bots.by_computer.entry(key).or_default() {
+            let av_fetch = bot
+                .avatar
+                .as_ref()
+                .map(|av| (bot.id.clone(), av.sha256.clone()));
+            match bots.by_computer.entry(key.clone()).or_default() {
                 Listing::Listed(list) => match list.iter_mut().find(|b| b.id == bot.id) {
                     Some(held) if held.rev <= bot.rev => *held = bot,
                     Some(_) => {}
                     None => list.push(bot),
                 },
                 slot => *slot = Listing::Listed(vec![bot]),
+            }
+            if let Some((bot_id, sha)) = av_fetch {
+                ensure_avatar_loaded(s, &key, &bot_id, &sha);
             }
         }
         Some("deleted") => {
@@ -396,7 +531,7 @@ pub(crate) fn open_bot(
     in_tile: bool,
 ) {
     let key = crate::config::normalize_active_computer(computer);
-    if let Some(bot) = listed(s, &key).iter().find(|b| b.id == bot_id) {
+    if let Some(bot) = listed(s, &key).iter().find(|b| b.id == bot_id).cloned() {
         let same_agent = bot
             .active_agent
             .as_deref()
@@ -404,6 +539,9 @@ pub(crate) fn open_bot(
         if same_agent {
             if let Some(asid) = bot.active_asid.as_deref().filter(|id| !id.is_empty()) {
                 if s.session_on_computer(&key, asid).is_some() {
+                    if bot.default_shepherd && !s.cfg.ui.mao.session_overrides.contains_key(asid) {
+                        s.orchestration.enabled_sessions.insert(asid.to_string());
+                    }
                     let asid = asid.to_string();
                     if in_tile {
                         s.open_in_tile_on(&key, &asid);
@@ -655,12 +793,17 @@ fn upsert(s: &mut UiState, computer: &str, bot: MaoBot) {
         return;
     };
     let id = bot.id.clone();
+    let av_sha = bot.avatar.as_ref().map(|av| av.sha256.clone());
     match list.iter_mut().find(|b| b.id == bot.id) {
         Some(held) if held.rev <= bot.rev => *held = bot,
         Some(_) => {}
         None => list.push(bot),
     }
-    bots.applied.insert((computer.to_string(), id), stamp);
+    bots.applied
+        .insert((computer.to_string(), id.clone()), stamp);
+    if let Some(sha) = av_sha {
+        ensure_avatar_loaded(s, computer, &id, &sha);
+    }
 }
 
 /// A read answer merged into what is held: a Bot held at a newer `rev`
@@ -687,8 +830,19 @@ fn take_read(s: &mut UiState, computer: &str, ticket: u64, fresh: Vec<MaoBot>) {
             list.push(h);
         }
     }
+    let to_fetch: Vec<(String, String)> = list
+        .iter()
+        .filter_map(|b| {
+            b.avatar
+                .as_ref()
+                .map(|av| (b.id.clone(), av.sha256.clone()))
+        })
+        .collect();
     bots.by_computer
         .insert(computer.to_string(), Listing::Listed(list));
+    for (bot_id, sha) in to_fetch {
+        ensure_avatar_loaded(s, computer, &bot_id, &sha);
+    }
     if computer == shown_computer(s) {
         orphan_draft(s);
     }
@@ -767,19 +921,34 @@ fn on_saved(
     computer: &str,
     ticket: u64,
     id: Option<&str>,
+    allow_avatar_chain: bool,
     result: &Result<serde_json::Value, OrchestrationError>,
 ) {
     let (error, stored) = match result {
         Ok(answer) => match answer.get("conflict") {
             Some(body) => conflict(s, body),
             None => {
-                if let Some(bot) = parse_bot(answer) {
+                let parsed = parse_bot(answer);
+                let saved_id_and_rev = parsed.as_ref().map(|b| (b.id.clone(), b.rev));
+                if let Some(bot) = parsed {
                     if id.is_none_or(|id| is_listed(s, computer, id)) {
                         upsert(s, computer, bot);
                     }
                 }
                 let mine = s.orchestration.bots.draft.as_ref().and_then(|d| d.ticket);
                 if mine == Some(ticket) {
+                    if allow_avatar_chain {
+                        if let Some((saved_id, saved_rev)) = saved_id_and_rev {
+                            if dispatch_draft_avatar_mutation(
+                                s,
+                                computer,
+                                &saved_id,
+                                Some(saved_rev),
+                            ) {
+                                return;
+                            }
+                        }
+                    }
                     close_draft(s);
                 }
                 return;
@@ -886,14 +1055,80 @@ pub(super) fn on_answer(
                 }
             }
         }
-        BotTicket::Create => on_saved(s, &computer, ticket, None, result),
-        BotTicket::Update { id } => on_saved(s, &computer, ticket, Some(&id), result),
+        BotTicket::Create => on_saved(s, &computer, ticket, None, true, result),
+        BotTicket::Update { id } => on_saved(s, &computer, ticket, Some(&id), true, result),
         BotTicket::Delete { id } => on_deleted(s, &computer, &id, result),
+        BotTicket::AvatarWrite { id } | BotTicket::AvatarDelete { id } => {
+            on_saved(s, &computer, ticket, Some(&id), false, result);
+        }
+        BotTicket::AvatarRead { sha256 } => {
+            use base64::Engine as _;
+            let decoded = result
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("data_base64")?.as_str())
+                .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                .filter(|bytes| image::guess_format(bytes).is_ok());
+            match decoded {
+                Some(bytes) => {
+                    if s.orchestration.bots.avatar_cache.len() >= 128 {
+                        s.orchestration.bots.avatar_cache.clear();
+                    }
+                    s.orchestration
+                        .bots
+                        .avatar_cache
+                        .insert(sha256, Arc::from(bytes));
+                }
+                None => {
+                    s.orchestration.bots.avatar_failed.insert(sha256);
+                }
+            }
+        }
+        BotTicket::AvatarOriginalRead {
+            id,
+            original_sha256,
+        } => {
+            use base64::Engine as _;
+            let decoded = result
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("data_base64")?.as_str())
+                .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                .and_then(|bytes| {
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    Some((img.width(), img.height(), Arc::<[u8]>::from(bytes)))
+                });
+            if let Some((w, h, bytes)) = decoded {
+                if s.orchestration.bots.avatar_originals.len() >= 32 {
+                    s.orchestration.bots.avatar_originals.clear();
+                }
+                s.orchestration
+                    .bots
+                    .avatar_originals
+                    .insert(original_sha256.clone(), (w, h, bytes.clone()));
+                if let Some(draft) = s.orchestration.bots.draft.as_mut() {
+                    if draft.id.as_deref() == Some(id.as_str()) && draft.pending_avatar.is_none() {
+                        if let Some(av) = draft.existing_avatar.as_ref() {
+                            if av.original_sha256 == original_sha256 {
+                                draft.existing_crop_preview =
+                                    render_square_preview(&bytes, av.crop);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         BotTicket::Open { id: _, in_tile } => match result {
             Ok(answer) => {
-                if let Some(bot) = answer.get("bot").and_then(parse_bot) {
-                    upsert(s, &computer, bot);
-                }
+                let default_shepherd = answer
+                    .get("bot")
+                    .and_then(parse_bot)
+                    .map(|bot| {
+                        let ds = bot.default_shepherd;
+                        upsert(s, &computer, bot);
+                        ds
+                    })
+                    .unwrap_or(false);
                 if let Some(session) = answer.get("session").and_then(|v| {
                     serde_json::from_value::<muqun_gateway::agents::AgentSessionInfo>(v.clone())
                         .ok()
@@ -905,6 +1140,9 @@ pub(super) fn on_answer(
                     .and_then(|v| v.as_str())
                     .filter(|id| !id.is_empty())
                 {
+                    if default_shepherd && !s.cfg.ui.mao.session_overrides.contains_key(asid) {
+                        s.orchestration.enabled_sessions.insert(asid.to_string());
+                    }
                     if in_tile {
                         s.open_in_tile_on(&computer, asid);
                     } else {
@@ -913,6 +1151,60 @@ pub(super) fn on_answer(
                 }
             }
             Err(err) => {
+                let reason = (!err.uncertain).then(|| clean_line(&err.message, MAX_REFUSAL_CHARS));
+                s.notify(
+                    ToastLevel::Error,
+                    tr(s.cfg.general.language, "Could not open Bot"),
+                    reason,
+                );
+            }
+        },
+        BotTicket::StartSolo {
+            pending_asid,
+            token,
+            goal,
+        } => match result {
+            Ok(answer) => {
+                if let Some(bot) = answer.get("bot").and_then(parse_bot) {
+                    upsert(s, &computer, bot);
+                }
+                let dir = answer
+                    .pointer("/session/directory")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                if let Some(session) = answer.get("session").and_then(|v| {
+                    serde_json::from_value::<muqun_gateway::agents::AgentSessionInfo>(v.clone())
+                        .ok()
+                }) {
+                    s.merge_sessions_on(&computer, vec![session]);
+                }
+                if let Some(real_asid) = answer
+                    .get("asid")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                {
+                    let agent_id = answer
+                        .get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&s.start_agent)
+                        .to_string();
+                    super::gateway::adopt_gateway_solo_session(
+                        s,
+                        &computer,
+                        &pending_asid,
+                        token,
+                        real_asid,
+                        &agent_id,
+                        dir,
+                        Some(&goal),
+                    );
+                }
+            }
+            Err(err) => {
+                s.echo_submitted(token, false);
+                if s.pending_start.as_ref().is_some_and(|(_, t)| *t == token) {
+                    s.cleanup_pending_start();
+                }
                 let reason = (!err.uncertain).then(|| clean_line(&err.message, MAX_REFUSAL_CHARS));
                 s.notify(
                     ToastLevel::Error,
@@ -982,6 +1274,37 @@ pub(super) fn on_answer(
 fn open_draft(s: &mut UiState, draft: Draft) {
     s.orchestration.bots.draft = Some(draft);
     s.orchestration.bots.spare = TextEdit::default();
+    ensure_avatar_catalog_loaded(s, false);
+}
+
+pub(super) fn ensure_avatar_catalog_loaded(s: &mut UiState, force: bool) {
+    if s.orchestration.bots.catalog_loading {
+        return;
+    }
+    if s.orchestration.bots.catalog_loaded && !force {
+        return;
+    }
+    s.orchestration.bots.catalog_loading = true;
+    s.orchestration.bots.catalog_failed = false;
+    s.send(Command::LoadBotAvatarCatalog);
+}
+
+pub(crate) fn on_avatar_catalog_loaded(
+    s: &mut UiState,
+    result: Result<Vec<super::bot_presets::LoadedCatalogAvatar>, String>,
+) {
+    s.orchestration.bots.catalog_loading = false;
+    match result {
+        Ok(entries) => {
+            s.orchestration.bots.catalog_avatars = entries;
+            s.orchestration.bots.catalog_failed = false;
+            s.orchestration.bots.catalog_loaded = true;
+        }
+        Err(err) => {
+            tracing::debug!("bot avatar catalog load failed: {err}");
+            s.orchestration.bots.catalog_failed = true;
+        }
+    }
 }
 
 /// Open the editor for a new Bot.
@@ -995,6 +1318,12 @@ pub(super) fn begin_new(s: &mut UiState) {
             role: TextEdit::new(""),
             spec: None,
             fallback: Vec::new(),
+            default_shepherd: false,
+            existing_avatar: None,
+            existing_crop_preview: None,
+            pending_avatar: None,
+            crop_dirty: false,
+            remove_avatar: false,
             error: None,
             saving: false,
             ticket: None,
@@ -1004,9 +1333,27 @@ pub(super) fn begin_new(s: &mut UiState) {
 
 /// Open the editor on the shown computer's Bot `id`.
 pub(super) fn begin_edit(s: &mut UiState, id: &str) {
-    let Some(bot) = listed(s, &shown_computer(s)).iter().find(|b| b.id == id) else {
+    let shown = shown_computer(s);
+    let Some(bot) = listed(s, &shown).iter().find(|b| b.id == id).cloned() else {
         return;
     };
+    let existing_crop_preview = bot.avatar.as_ref().and_then(|av| {
+        s.orchestration
+            .bots
+            .avatar_originals
+            .get(&av.original_sha256)
+            .and_then(|(_, _, bytes)| render_square_preview(bytes, av.crop))
+    });
+    let orig_fetch = bot
+        .avatar
+        .as_ref()
+        .filter(|av| {
+            !s.orchestration
+                .bots
+                .avatar_originals
+                .contains_key(&av.original_sha256)
+        })
+        .map(|av| av.original_sha256.clone());
     let draft = Draft {
         id: Some(bot.id.clone()),
         base_rev: Some(bot.rev),
@@ -1014,11 +1361,30 @@ pub(super) fn begin_edit(s: &mut UiState, id: &str) {
         role: TextEdit::new(&bot.role),
         spec: Some(bot.spec.clone()),
         fallback: bot.fallback.clone(),
+        default_shepherd: bot.default_shepherd,
+        existing_avatar: bot.avatar,
+        existing_crop_preview,
+        pending_avatar: None,
+        crop_dirty: false,
+        remove_avatar: false,
         error: None,
         saving: false,
         ticket: None,
     };
     open_draft(s, draft);
+    if let Some(original_sha256) = orig_fetch {
+        send_call(
+            s,
+            &shown,
+            BotTicket::AvatarOriginalRead {
+                id: id.to_string(),
+                original_sha256,
+            },
+            CallMethod::Get,
+            format!("bots/{id}/avatar/original"),
+            None,
+        );
+    }
 }
 
 /// Whether the draft can be sent: a name and a model within the limits, and
@@ -1040,12 +1406,39 @@ pub(super) fn save(s: &mut UiState) {
     if !can_save(draft) {
         return;
     }
+    let shown = shown_computer(s);
+    // When editing an existing Bot and ONLY the avatar changed, send the avatar
+    // mutation directly so `rev` advances cleanly in one round-trip.
+    if let Some(id) = draft.id.clone() {
+        let profile_unchanged =
+            listed(s, &shown)
+                .iter()
+                .find(|b| b.id == id)
+                .is_some_and(|stored| {
+                    sent_name(&draft.name.text) == stored.name
+                        && sent_role(&draft.role.text) == stored.role
+                        && draft.spec.as_ref() == Some(&stored.spec)
+                        && draft.fallback == stored.fallback
+                        && draft.default_shepherd == stored.default_shepherd
+                });
+        let has_avatar_change = draft.pending_avatar.is_some()
+            || (draft.remove_avatar && draft.existing_avatar.is_some())
+            || (draft.crop_dirty && draft.existing_avatar.is_some());
+        if profile_unchanged && has_avatar_change {
+            let base_rev = draft.base_rev;
+            let _ = dispatch_draft_avatar_mutation(s, &shown, &id, base_rev);
+            return;
+        }
+    }
     let mut body = serde_json::json!({
         "name": sent_name(&draft.name.text),
         "role": sent_role(&draft.role.text),
         "spec": draft.spec,
         "fallback": draft.fallback,
     });
+    if super::gateway::gateway_has_bot_modes(s, &shown) || draft.default_shepherd {
+        body["default_shepherd"] = serde_json::json!(draft.default_shepherd);
+    }
     let (kind, method, path) = match (draft.id.clone(), draft.base_rev) {
         (Some(id), base_rev) => {
             body["base_rev"] = serde_json::json!(base_rev);
@@ -1054,13 +1447,595 @@ pub(super) fn save(s: &mut UiState) {
         }
         (None, _) => (BotTicket::Create, CallMethod::Post, "bots".to_string()),
     };
-    let shown = shown_computer(s);
     let ticket = send_call(s, &shown, kind, method, path, Some(body));
     if let Some(draft) = s.orchestration.bots.draft.as_mut() {
         draft.saving = true;
         draft.ticket = Some(ticket);
         draft.error = None;
     }
+}
+
+fn dispatch_draft_avatar_mutation(
+    s: &mut UiState,
+    computer: &str,
+    bot_id: &str,
+    base_rev: Option<u64>,
+) -> bool {
+    let (action, ticket_kind, method, path, body) = {
+        let Some(draft) = s.orchestration.bots.draft.as_ref() else {
+            return false;
+        };
+        if let Some(pending) = draft.pending_avatar.as_ref() {
+            let mut body = serde_json::json!({
+                "data_base64": pending.data_base64,
+                "crop": pending.crop,
+            });
+            if let Some(rev) = base_rev {
+                body["base_rev"] = serde_json::json!(rev);
+            }
+            (
+                true,
+                BotTicket::AvatarWrite {
+                    id: bot_id.to_string(),
+                },
+                CallMethod::Put,
+                format!("bots/{bot_id}/avatar"),
+                Some(body),
+            )
+        } else if draft.remove_avatar && draft.existing_avatar.is_some() {
+            let mut body = serde_json::json!({});
+            if let Some(rev) = base_rev {
+                body["base_rev"] = serde_json::json!(rev);
+            }
+            (
+                true,
+                BotTicket::AvatarDelete {
+                    id: bot_id.to_string(),
+                },
+                CallMethod::Post,
+                format!("bots/{bot_id}/avatar/delete"),
+                Some(body),
+            )
+        } else if draft.crop_dirty {
+            let Some(av) = draft.existing_avatar.as_ref() else {
+                return false;
+            };
+            let mut body = serde_json::json!({
+                "crop": av.crop,
+            });
+            if let Some(rev) = base_rev {
+                body["base_rev"] = serde_json::json!(rev);
+            }
+            (
+                true,
+                BotTicket::AvatarWrite {
+                    id: bot_id.to_string(),
+                },
+                CallMethod::Put,
+                format!("bots/{bot_id}/avatar/crop"),
+                Some(body),
+            )
+        } else {
+            return false;
+        }
+    };
+    if !action {
+        return false;
+    }
+    let ticket = send_call(s, computer, ticket_kind, method, path, body);
+    if let Some(draft) = s.orchestration.bots.draft.as_mut() {
+        draft.id = Some(bot_id.to_string());
+        draft.base_rev = base_rev;
+        draft.saving = true;
+        draft.ticket = Some(ticket);
+        draft.error = None;
+    }
+    true
+}
+
+fn ensure_avatar_loaded(s: &mut UiState, computer: &str, bot_id: &str, sha256: &str) {
+    if sha256.is_empty()
+        || s.orchestration.bots.avatar_cache.contains_key(sha256)
+        || s.orchestration.bots.avatar_failed.contains(sha256)
+    {
+        return;
+    }
+    let in_flight = s.orchestration.bots.tickets.values().any(|(c, kind)| {
+        *c == computer && matches!(kind, BotTicket::AvatarRead { sha256: s_sha } if s_sha == sha256)
+    });
+    if in_flight {
+        return;
+    }
+    send_call(
+        s,
+        computer,
+        BotTicket::AvatarRead {
+            sha256: sha256.to_string(),
+        },
+        CallMethod::Get,
+        format!("bots/{bot_id}/avatar/data"),
+        None,
+    );
+}
+
+fn render_square_preview(bytes: &[u8], crop: MaoAvatarCrop) -> Option<Arc<[u8]>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let short = w.min(h);
+    let c = crop.clamped(w, h);
+    let side = ((c.size * short as f32).round() as u32).clamp(1, short);
+    let px_x = ((c.x * w as f32).round() as u32).min(w.saturating_sub(side));
+    let px_y = ((c.y * h as f32).round() as u32).min(h.saturating_sub(side));
+    let sub = img.crop_imm(px_x, px_y, side, side);
+    let scaled = if side > 256 {
+        sub.resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
+    } else {
+        sub
+    };
+    let mut out = Vec::new();
+    scaled
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(Arc::from(out))
+}
+
+/// Handle a local image file selected via `dialogs::choose_bot_avatar`.
+pub(crate) fn on_avatar_file_picked(s: &mut UiState, path: std::path::PathBuf) {
+    use base64::Engine as _;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+    if s.orchestration.bots.draft.is_none() {
+        return;
+    }
+    let lang = s.cfg.general.language;
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) => {
+            s.notify(
+                ToastLevel::Error,
+                tr(lang, "Could not read image"),
+                Some(clean_line(&err.to_string(), MAX_REFUSAL_CHARS)),
+            );
+            return;
+        }
+    };
+    if meta.len() > MAX_BYTES {
+        s.notify(
+            ToastLevel::Warning,
+            tr(lang, "Avatar image must be 4 MB or smaller"),
+            None,
+        );
+        return;
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        s.notify(ToastLevel::Error, tr(lang, "Could not read image"), None);
+        return;
+    };
+    let valid_fmt = matches!(
+        image::guess_format(&bytes),
+        Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+    );
+    let decoded = if valid_fmt {
+        image::load_from_memory(&bytes).ok()
+    } else {
+        None
+    };
+    let Some(img) = decoded else {
+        s.notify(
+            ToastLevel::Warning,
+            tr(lang, "Choose a static PNG, JPEG, or WebP image"),
+            None,
+        );
+        return;
+    };
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        s.notify(
+            ToastLevel::Warning,
+            tr(lang, "Image dimensions exceed 4096×4096"),
+            None,
+        );
+        return;
+    }
+    let crop = MaoAvatarCrop::centered(w, h);
+    let arc_orig: Arc<[u8]> = Arc::from(bytes.as_slice());
+    let Some(preview_png) = render_square_preview(&arc_orig, crop) else {
+        s.notify(ToastLevel::Error, tr(lang, "Could not read image"), None);
+        return;
+    };
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    if let Some(draft) = s.orchestration.bots.draft.as_mut() {
+        draft.pending_avatar = Some(PendingAvatar {
+            preset_id: None,
+            original_bytes: arc_orig,
+            width: w,
+            height: h,
+            crop,
+            preview_png,
+            data_base64,
+        });
+        draft.remove_avatar = false;
+        draft.error = None;
+    }
+}
+
+/// Select one of the shared companion presets (bundled 10 or verified remote 20)
+/// for the current Bot draft. Uploads normalized `<= 512×512` PNG bytes on Save
+/// so Bot identity syncs across Desktop and Mobile App independently of theme.
+pub(super) fn pick_preset_avatar(s: &mut UiState, preset_id: &str) {
+    use base64::Engine as _;
+    let normalized = if let Some(remote) = s
+        .orchestration
+        .bots
+        .catalog_avatars
+        .iter()
+        .find(|item| item.entry.id == preset_id)
+    {
+        Some((
+            remote.normalized_png.clone(),
+            remote.normalized_width,
+            remote.normalized_height,
+        ))
+    } else {
+        super::bot_presets::preset_by_id(preset_id).map(|p| {
+            (
+                p.normalized_png.clone(),
+                p.normalized_width,
+                p.normalized_height,
+            )
+        })
+    };
+    let Some((png_bytes, width, height)) = normalized else {
+        return;
+    };
+    let crop = MaoAvatarCrop::centered(width, height);
+    let preview_png = render_square_preview(&png_bytes, crop).unwrap_or_else(|| png_bytes.clone());
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes[..]);
+    if let Some(draft) = s.orchestration.bots.draft.as_mut() {
+        draft.pending_avatar = Some(PendingAvatar {
+            preset_id: Some(preset_id.to_string()),
+            original_bytes: png_bytes,
+            width,
+            height,
+            crop,
+            preview_png,
+            data_base64,
+        });
+        draft.remove_avatar = false;
+        draft.error = None;
+    }
+}
+
+pub(super) fn active_draft_preset_id<'a>(s: &'a UiState, draft: &'a Draft) -> Option<&'a str> {
+    if let Some(pending) = draft.pending_avatar.as_ref() {
+        return pending.preset_id.as_deref();
+    }
+    if !draft.remove_avatar {
+        if let Some(existing) = draft.existing_avatar.as_ref() {
+            let sha = existing.original_sha256.as_str();
+            if !sha.is_empty() {
+                if let Some(remote) = s
+                    .orchestration
+                    .bots
+                    .catalog_avatars
+                    .iter()
+                    .find(|item| item.entry.sha256 == sha || item.normalized_sha256 == sha)
+                {
+                    return Some(remote.entry.id.as_str());
+                }
+                if let Some(bundled) = super::bot_presets::preset_by_original_sha256(sha) {
+                    return Some(bundled.id);
+                }
+            }
+            return None;
+        }
+    }
+    draft
+        .id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| super::bot_presets::default_preset_for_bot_id(id).id)
+}
+
+pub(super) fn avatar_choice_circle(
+    s: &UiState,
+    k: &Kit,
+    bytes: &Arc<[u8]>,
+    fallback_label: &str,
+    size: f32,
+    selected: bool,
+) -> El {
+    let border_w = if selected { 2.0 } else { 1.0 };
+    let border_c = if selected {
+        k.c.bg_accent
+    } else {
+        k.c.border_weak
+    };
+    if let Some(images) = s.images.as_ref() {
+        let img = crate::ui::art::image(images, bytes);
+        if img.size().is_some() {
+            return el()
+                .size(size, size)
+                .radius(size * 0.5)
+                .clip_rounded(size * 0.5)
+                .border(border_w, border_c)
+                .pixels_fit(img.pixels(), rune::SurfaceFit::Fill);
+        }
+    }
+    circular_image_or_initial(s, k, None, fallback_label, size)
+}
+
+pub(super) fn set_draft_crop_anchor(s: &mut UiState, anchor: CropAnchor) {
+    let orig_lookup = s
+        .orchestration
+        .bots
+        .draft
+        .as_ref()
+        .and_then(|d| d.existing_avatar.as_ref())
+        .and_then(|av| {
+            s.orchestration
+                .bots
+                .avatar_originals
+                .get(&av.original_sha256)
+                .cloned()
+        });
+    let Some(draft) = s.orchestration.bots.draft.as_mut() else {
+        return;
+    };
+    let apply_anchor = |crop: MaoAvatarCrop, w: u32, h: u32| -> MaoAvatarCrop {
+        let wf = w.max(1) as f32;
+        let hf = h.max(1) as f32;
+        let short = w.min(h).max(1) as f32;
+        let side = (crop.size.clamp(0.1, 1.0) * short).clamp(1.0, short);
+        let max_x = ((wf - side) / wf).max(0.0);
+        let max_y = ((hf - side) / hf).max(0.0);
+        let factor = match anchor {
+            CropAnchor::Top => 0.0,
+            CropAnchor::Center => 0.5,
+            CropAnchor::Bottom => 1.0,
+        };
+        MaoAvatarCrop {
+            x: max_x * factor,
+            y: max_y * factor,
+            size: crop.size.clamp(0.1, 1.0),
+        }
+        .clamped(w, h)
+    };
+    if let Some(pending) = draft.pending_avatar.as_mut() {
+        let next = apply_anchor(pending.crop, pending.width, pending.height);
+        if let Some(preview) = render_square_preview(&pending.original_bytes, next) {
+            pending.crop = next;
+            pending.preview_png = preview;
+        }
+    } else if !draft.remove_avatar {
+        if let Some(av) = draft.existing_avatar.as_mut() {
+            let next = apply_anchor(av.crop, av.original_width, av.original_height);
+            av.crop = next;
+            draft.crop_dirty = true;
+            if let Some((_, _, bytes)) = orig_lookup {
+                draft.existing_crop_preview = render_square_preview(&bytes, next);
+            }
+        }
+    }
+}
+
+pub(super) fn zoom_draft_crop(s: &mut UiState, delta_size: f32) {
+    let orig_lookup = s
+        .orchestration
+        .bots
+        .draft
+        .as_ref()
+        .and_then(|d| d.existing_avatar.as_ref())
+        .and_then(|av| {
+            s.orchestration
+                .bots
+                .avatar_originals
+                .get(&av.original_sha256)
+                .cloned()
+        });
+    let Some(draft) = s.orchestration.bots.draft.as_mut() else {
+        return;
+    };
+    let apply_zoom = |crop: MaoAvatarCrop, w: u32, h: u32| -> MaoAvatarCrop {
+        let wf = w.max(1) as f32;
+        let hf = h.max(1) as f32;
+        let short = w.min(h).max(1) as f32;
+        let old_side = (crop.size.clamp(0.15, 1.0) * short).clamp(1.0, short);
+        let cx = crop.x * wf + old_side * 0.5;
+        let cy = crop.y * hf + old_side * 0.5;
+        let new_size = (crop.size + delta_size).clamp(0.25, 1.0);
+        let new_side = (new_size * short).clamp(1.0, short);
+        MaoAvatarCrop {
+            x: (cx - new_side * 0.5) / wf,
+            y: (cy - new_side * 0.5) / hf,
+            size: new_size,
+        }
+        .clamped(w, h)
+    };
+    if let Some(pending) = draft.pending_avatar.as_mut() {
+        let next = apply_zoom(pending.crop, pending.width, pending.height);
+        if let Some(preview) = render_square_preview(&pending.original_bytes, next) {
+            pending.crop = next;
+            pending.preview_png = preview;
+        }
+    } else if !draft.remove_avatar {
+        if let Some(av) = draft.existing_avatar.as_mut() {
+            let next = apply_zoom(av.crop, av.original_width, av.original_height);
+            av.crop = next;
+            draft.crop_dirty = true;
+            if let Some((_, _, bytes)) = orig_lookup {
+                draft.existing_crop_preview = render_square_preview(&bytes, next);
+            }
+        }
+    }
+}
+
+pub(super) fn remove_draft_avatar(s: &mut UiState) {
+    if let Some(draft) = s.orchestration.bots.draft.as_mut() {
+        draft.pending_avatar = None;
+        draft.existing_crop_preview = None;
+        draft.crop_dirty = false;
+        draft.remove_avatar = draft.existing_avatar.is_some();
+    }
+}
+
+/// Deterministic Bot name initial fallback (uppercase ASCII or first grapheme).
+pub(crate) fn bot_name_initial(name: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let trimmed = name.trim();
+    let Some(first) = trimmed.graphemes(true).find(|g| !g.trim().is_empty()) else {
+        return "?".to_string();
+    };
+    if first.chars().all(|c| c.is_ascii_alphabetic()) {
+        first.to_ascii_uppercase()
+    } else {
+        first.to_string()
+    }
+}
+
+fn circular_image_or_initial(
+    s: &UiState,
+    k: &Kit,
+    bytes: Option<&Arc<[u8]>>,
+    name: &str,
+    size: f32,
+) -> El {
+    if let (Some(images), Some(bytes)) = (s.images.as_ref(), bytes) {
+        let img = crate::ui::art::image(images, bytes);
+        if img.size().is_some() {
+            return el()
+                .size(size, size)
+                .radius(size * 0.5)
+                .clip_rounded(size * 0.5)
+                .border(1.0, k.c.border_weak)
+                .pixels_fit(img.pixels(), rune::SurfaceFit::Fill);
+        }
+    }
+    let font = if size >= 36.0 {
+        k.ty.ui_medium
+    } else if size >= 22.0 {
+        k.ty.small_medium
+    } else {
+        k.ty.caption()
+    };
+    el().size(size, size)
+        .radius(size * 0.5)
+        .fill(k.c.bg_accent.alpha(0.16))
+        .border(1.0, k.c.bg_accent.alpha(0.32))
+        .center()
+        .child(
+            text(bot_name_initial(name))
+                .font(font)
+                .color(k.c.text_accent)
+                .single_line(),
+        )
+}
+
+/// Render a Named Bot's circular avatar (`size × size`): custom uploaded
+/// avatar when cached, else the shared deterministic companion preset
+/// (`defaultBotAvatar(bot.id)`), falling back to the Bot's name initial when
+/// headless or empty.
+pub(crate) fn bot_avatar_circle(s: &UiState, k: &Kit, bot: &MaoBot, size: f32) -> El {
+    let cached = bot
+        .avatar
+        .as_ref()
+        .and_then(|av| s.orchestration.bots.avatar_cache.get(&av.sha256))
+        .or_else(|| {
+            (!bot.id.is_empty())
+                .then(|| &super::bot_presets::default_preset_for_bot_id(&bot.id).webp)
+        });
+    circular_image_or_initial(s, k, cached, &bot.name, size)
+}
+
+/// Render the live circular avatar preview inside the Bot editor.
+pub(super) fn draft_avatar_preview(s: &UiState, k: &Kit, draft: &Draft, size: f32) -> El {
+    let bytes = if let Some(pending) = draft.pending_avatar.as_ref() {
+        Some(&pending.preview_png)
+    } else if !draft.remove_avatar {
+        draft
+            .existing_crop_preview
+            .as_ref()
+            .or_else(|| {
+                draft
+                    .existing_avatar
+                    .as_ref()
+                    .and_then(|av| s.orchestration.bots.avatar_cache.get(&av.sha256))
+            })
+            .or_else(|| {
+                draft
+                    .id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .map(|id| &super::bot_presets::default_preset_for_bot_id(id).webp)
+            })
+    } else {
+        draft
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| &super::bot_presets::default_preset_for_bot_id(id).webp)
+    };
+    let label = if draft.name.text.trim().is_empty() {
+        "B"
+    } else {
+        draft.name.text.as_str()
+    };
+    circular_image_or_initial(s, k, bytes, label, size)
+}
+
+/// Start a new independent project Solo session led by Named Bot `bot_id` via
+/// `POST /api/orchestrations/bots/{id}/start` (`resident: false, orchestrate: false`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_solo_project_bot_session(
+    s: &mut UiState,
+    computer: &str,
+    bot_id: &str,
+    pending_asid: &str,
+    token: u64,
+    goal: &str,
+    cwd: &str,
+    model: Option<&ModelRef>,
+    mode: Option<&str>,
+    attachments: &[String],
+    computer_ids: &[String],
+) -> bool {
+    let key = crate::config::normalize_active_computer(computer);
+    if !super::gateway::gateway_has_bot_modes(s, &key) || goal.trim().is_empty() {
+        return false;
+    }
+    let mut body = serde_json::json!({
+        "goal": goal,
+        "cwd": cwd,
+        "resident": false,
+        "orchestrate": false,
+        "attachments": attachments,
+        "computer_ids": computer_ids,
+    });
+    if let Some(m) = model {
+        body["model"] = serde_json::json!(super::gateway::format_gateway_model_id(m));
+        if let Some(v) = m.variant.as_deref().filter(|v| !v.is_empty()) {
+            body["variant"] = serde_json::json!(v);
+        }
+    }
+    if let Some(mode) = mode.filter(|m| !m.is_empty()) {
+        body["mode"] = serde_json::json!(mode);
+    }
+    send_call(
+        s,
+        &key,
+        BotTicket::StartSolo {
+            pending_asid: pending_asid.to_string(),
+            token,
+            goal: goal.to_string(),
+        },
+        CallMethod::Post,
+        format!("bots/{bot_id}/start"),
+        Some(body),
+    );
+    true
 }
 
 /// Delete the shown computer's Bot `id`, on the revision shown.
@@ -1097,7 +2072,7 @@ pub(super) fn cancel(s: &mut UiState) {
 }
 
 /// A Bot's model as a pool entry, for the model picker and its labels.
-pub(super) fn spec_role(spec: &MaoBotSpec) -> Option<MaoRoleConfig> {
+pub(crate) fn spec_role(spec: &MaoBotSpec) -> Option<MaoRoleConfig> {
     let value = serde_json::to_value(spec).ok()?;
     parse_role_slice_json(std::slice::from_ref(&value)).pop()
 }
@@ -1699,5 +2674,335 @@ mod tests {
             b2.as_ref().unwrap()["cwd"],
             serde_json::json!("/work/codex-project")
         );
+    }
+
+    fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([(x * 31) as u8, (y * 17) as u8, 200, 255])
+        });
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn bot_name_initial_handles_ascii_cjk_and_blank() {
+        assert_eq!(bot_name_initial("  ada "), "A");
+        assert_eq!(bot_name_initial("夜猫管家"), "夜");
+        assert_eq!(bot_name_initial("   "), "?");
+    }
+
+    #[test]
+    fn listed_bot_with_avatar_fetches_data_once_and_marks_failed_on_error() {
+        use base64::Engine as _;
+
+        let (mut s, mut rx) = state();
+        let avatar_json = json!({
+            "sha256": "sha_derived_1",
+            "original_sha256": "sha_orig_1",
+            "mime": "image/png",
+            "original_mime": "image/png",
+            "original_width": 64,
+            "original_height": 96,
+            "crop": {"x": 0.0, "y": 0.16, "size": 1.0},
+            "url": "/api/orchestrations/bots/b_1/avatar"
+        });
+        let mut bot = ada(1, "Reviews Rust.");
+        bot["avatar"] = avatar_json;
+
+        on_feed(&mut s, "local");
+        let [(_, read_ticket, _)]: [Sent; 1] = sent(&mut rx).try_into().unwrap();
+        answer(&mut s, read_ticket, Ok(json!({ "bots": [bot.clone()] })));
+
+        let [(
+            comp,
+            av_ticket,
+            OrchestrationRequest::Call {
+                method: CallMethod::Get,
+                path,
+                ..
+            },
+        )]: [Sent; 1] = sent(&mut rx).try_into().unwrap()
+        else {
+            panic!("expected automatic avatar/data read");
+        };
+        assert_eq!(
+            (comp.as_str(), path.as_str()),
+            ("local", "bots/b_1/avatar/data")
+        );
+
+        let png = tiny_png(32, 32);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        answer(&mut s, av_ticket, Ok(json!({ "data_base64": b64 })));
+        assert!(s
+            .orchestration
+            .bots
+            .avatar_cache
+            .contains_key("sha_derived_1"));
+
+        // A failing avatar SHA is recorded in `avatar_failed` so subsequent frames do not loop.
+        let mut bad = ada(2, "Reviews Rust.");
+        bad["id"] = json!("b_2");
+        bad["name"] = json!("Rex");
+        bad["avatar"] = json!({
+            "sha256": "sha_broken",
+            "original_sha256": "sha_orig_broken",
+            "mime": "image/png",
+            "original_mime": "image/png",
+            "original_width": 32,
+            "original_height": 32,
+            "crop": {"x": 0.0, "y": 0.0, "size": 1.0},
+            "url": "/api/orchestrations/bots/b_2/avatar"
+        });
+        on_frame(
+            &mut s,
+            "local",
+            &serde_json::from_value(json!({"change": "upsert", "bot": bad})).unwrap(),
+        );
+        let [(_, fail_ticket, _)]: [Sent; 1] = sent(&mut rx).try_into().unwrap();
+        answer(
+            &mut s,
+            fail_ticket,
+            Err(OrchestrationError {
+                message: "not_found".into(),
+                uncertain: false,
+                unsupported: false,
+            }),
+        );
+        assert!(s.orchestration.bots.avatar_failed.contains("sha_broken"));
+    }
+
+    #[test]
+    fn creating_and_editing_bot_chains_avatar_upload_recrop_and_remove() {
+        let (mut s, mut rx) = state();
+        list_local(&mut s, &mut rx, json!([]));
+
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("owl.png");
+        std::fs::write(&img_path, tiny_png(80, 120)).unwrap();
+
+        begin_new(&mut s);
+        type_into(&mut s, "Owl", "Night butler.");
+        s.orchestration.bots.draft.as_mut().unwrap().spec = Some(spec("claude", "opus"));
+        on_avatar_file_picked(&mut s, img_path);
+        set_draft_crop_anchor(&mut s, CropAnchor::Top);
+        save(&mut s);
+
+        let [(
+            _,
+            create_ticket,
+            OrchestrationRequest::Call {
+                method: CallMethod::Post,
+                path,
+                ..
+            },
+        )]: [Sent; 1] = sent(&mut rx).try_into().unwrap()
+        else {
+            panic!("expected POST bots");
+        };
+        assert_eq!(path, "bots");
+        answer(&mut s, create_ticket, Ok(ada(1, "Night butler.")));
+
+        // Chained PUT bots/b_1/avatar fires automatically before closing draft.
+        let [(
+            _,
+            put_av_ticket,
+            OrchestrationRequest::Call {
+                method: CallMethod::Put,
+                path,
+                body,
+            },
+        )]: [Sent; 1] = sent(&mut rx).try_into().unwrap()
+        else {
+            panic!("expected chained PUT bots/b_1/avatar");
+        };
+        assert_eq!(path, "bots/b_1/avatar");
+        let put_body = body.unwrap();
+        assert_eq!(put_body["base_rev"], json!(1));
+        assert!(put_body["data_base64"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()));
+
+        let mut with_av = ada(2, "Night butler.");
+        with_av["avatar"] = json!({
+            "sha256": "sha_top",
+            "original_sha256": "sha_orig",
+            "mime": "image/png",
+            "original_mime": "image/png",
+            "original_width": 80,
+            "original_height": 120,
+            "crop": {"x": 0.0, "y": 0.0, "size": 1.0},
+            "url": "/api/orchestrations/bots/b_1/avatar"
+        });
+        answer(&mut s, put_av_ticket, Ok(with_av.clone()));
+        assert!(s.orchestration.bots.draft.is_none());
+        let _ = sent(&mut rx); // drain auto avatar/data read
+
+        // Re-crop existing avatar without changing profile fields -> direct PUT avatar/crop.
+        begin_edit(&mut s, "b_1");
+        let _ = sent(&mut rx); // drain original fetch
+        zoom_draft_crop(&mut s, -0.2);
+        save(&mut s);
+        let [(
+            _,
+            crop_ticket,
+            OrchestrationRequest::Call {
+                method: CallMethod::Put,
+                path,
+                body,
+            },
+        )]: [Sent; 1] = sent(&mut rx).try_into().unwrap()
+        else {
+            panic!("expected PUT bots/b_1/avatar/crop");
+        };
+        assert_eq!(path, "bots/b_1/avatar/crop");
+        assert_eq!(body.unwrap()["base_rev"], json!(2));
+        with_av["rev"] = json!(3);
+        answer(&mut s, crop_ticket, Ok(with_av));
+        assert!(s.orchestration.bots.draft.is_none());
+        let _ = sent(&mut rx);
+
+        // Remove existing avatar -> direct POST avatar/delete.
+        begin_edit(&mut s, "b_1");
+        let _ = sent(&mut rx);
+        remove_draft_avatar(&mut s);
+        save(&mut s);
+        let [(
+            _,
+            del_ticket,
+            OrchestrationRequest::Call {
+                method: CallMethod::Post,
+                path,
+                body,
+            },
+        )]: [Sent; 1] = sent(&mut rx).try_into().unwrap()
+        else {
+            panic!("expected POST bots/b_1/avatar/delete");
+        };
+        assert_eq!(path, "bots/b_1/avatar/delete");
+        assert_eq!(body.unwrap()["base_rev"], json!(3));
+        answer(&mut s, del_ticket, Ok(ada(4, "Night butler.")));
+        assert!(s.orchestration.bots.draft.is_none());
+        assert!(listed(&s, "local")[0].avatar.is_none());
+    }
+
+    #[test]
+    fn persona_asids_resolve_bot_identity_without_hiding_project_sessions() {
+        let (mut s, mut rx) = state();
+        let mut bot = ada(1, "Flexible Lead & Solo partner.");
+        bot["default_shepherd"] = json!(true);
+        bot["active_asid"] = json!("ses_resident_1");
+        bot["backing_asids"] = json!(["ses_resident_1"]);
+        bot["persona_asids"] = json!(["ses_proj_lead_1", "ses_proj_solo_1"]);
+        list_local(&mut s, &mut rx, json!([bot]));
+
+        assert!(is_bot_backing_session(&s, "local", "ses_resident_1"));
+        assert!(!is_bot_backing_session(&s, "local", "ses_proj_lead_1"));
+        assert!(!is_bot_backing_session(&s, "local", "ses_proj_solo_1"));
+        assert_eq!(
+            bot_for_asid(&s, "local", "ses_proj_lead_1").map(|b| b.id.as_str()),
+            Some("b_1")
+        );
+        assert_eq!(
+            bot_for_asid(&s, "local", "ses_proj_solo_1").map(|b| b.id.as_str()),
+            Some("b_1")
+        );
+    }
+
+    #[test]
+    fn preset_avatars_match_app_order_fallback_and_upload_bytes() {
+        let ids: Vec<&str> = crate::ui::orchestration::bot_presets::presets()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "home",
+                "work",
+                "docs",
+                "reviewer",
+                "tester",
+                "tape-fox",
+                "jelly",
+                "raven",
+                "ghost",
+                "satellite-rabbit"
+            ]
+        );
+        // Verify all 10 embedded WebP presets decode cleanly and match JS codePoint sum % 10.
+        for p in crate::ui::orchestration::bot_presets::presets() {
+            assert!(
+                p.width > 0 && p.height > 0,
+                "failed dimensions for {}",
+                p.id
+            );
+            assert!(!p.sha256.is_empty());
+        }
+        // "b_1" -> 'b'(98) + '_'(95) + '1'(49) = 242 -> 242 % 10 = 2 ("docs").
+        assert_eq!(
+            crate::ui::orchestration::bot_presets::default_preset_for_bot_id("b_1").id,
+            "docs"
+        );
+
+        let (mut s, mut rx) = state();
+        list_local(&mut s, &mut rx, json!([ada(1, "Partner.")]));
+        begin_edit(&mut s, "b_1");
+        assert!(s.orchestration.bots.catalog_loading);
+        assert_eq!(
+            active_draft_preset_id(&s, s.orchestration.bots.draft.as_ref().unwrap()),
+            Some("docs")
+        );
+        // Simulate remote 20-avatar catalog landing with a new selectable companion ("ceramic-dragon").
+        let tape = crate::ui::orchestration::bot_presets::preset_by_id("tape-fox").unwrap();
+        let dragon_entry = crate::ui::orchestration::bot_presets::CatalogBotAvatar {
+            id: "ceramic-dragon".into(),
+            name: "Ceramic Dragon".into(),
+            version: "1.0.0".into(),
+            path: "ceramic-dragon/1.0.0.webp".into(),
+            mime: "image/webp".into(),
+            bytes: tape.webp.len() as u64,
+            sha256: tape.sha256.clone(),
+            width: tape.width,
+            height: tape.height,
+        };
+        let loaded_dragon =
+            crate::ui::orchestration::bot_presets::verify_and_normalize_catalog_avatar(
+                &dragon_entry,
+                &tape.webp,
+            )
+            .unwrap();
+        on_avatar_catalog_loaded(&mut s, Ok(vec![loaded_dragon]));
+        assert!(!s.orchestration.bots.catalog_loading);
+        assert!(s.orchestration.bots.catalog_loaded);
+        // Default fallback stays "docs" (% 10), never remapped by remote catalog!
+        assert_eq!(
+            active_draft_preset_id(&s, s.orchestration.bots.draft.as_ref().unwrap()),
+            Some("docs")
+        );
+        pick_preset_avatar(&mut s, "ceramic-dragon");
+        assert_eq!(
+            active_draft_preset_id(&s, s.orchestration.bots.draft.as_ref().unwrap()),
+            Some("ceramic-dragon")
+        );
+        save(&mut s);
+        let [(
+            _,
+            _put_ticket,
+            OrchestrationRequest::Call {
+                method: CallMethod::Put,
+                path,
+                body,
+            },
+        )]: [Sent; 1] = sent(&mut rx).try_into().unwrap()
+        else {
+            panic!("expected direct PUT bots/b_1/avatar for selected preset");
+        };
+        assert_eq!(path, "bots/b_1/avatar");
+        assert!(body.unwrap()["data_base64"]
+            .as_str()
+            .is_some_and(|v| v.len() > 1000));
     }
 }

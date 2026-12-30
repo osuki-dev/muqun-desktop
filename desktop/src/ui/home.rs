@@ -134,7 +134,14 @@ pub fn submit_start(s: &mut UiState) {
         Some((crate::hub::HandoffTarget::Agent { agent_id, .. }, _)) => Some(agent_id.clone()),
         _ => None,
     };
+    let selected_start_bot = s.start_bot_id.as_deref().and_then(|bid| {
+        super::orchestration::bots::listed(s, s.current_computer())
+            .iter()
+            .find(|b| b.id == bid)
+            .cloned()
+    });
     let explicit_lead = mentioned_agent.is_some()
+        || selected_start_bot.is_some()
         || s.start_agent_explicit
         || s.start_model_explicit
         || s.start_model.is_some();
@@ -181,8 +188,59 @@ pub fn submit_start(s: &mut UiState) {
         Vec::new()
     };
     let is_prompt = matches!(&deliver, crate::model::compose::Deliver::Prompt(_));
+    if let Some(ref bot) = selected_start_bot {
+        let curr_comp = s.current_computer().to_owned();
+        if !is_prompt || prompt.trim().is_empty() {
+            s.toast_error(tr_ref(s.cfg.general.language, "Could not open Bot"), None);
+            return;
+        }
+        if worktree {
+            s.toast_error(
+                tr_ref(s.cfg.general.language, "Could not open Bot"),
+                Some(tr(
+                    s.cfg.general.language,
+                    "Turn off New worktree before starting with a Named Bot",
+                )),
+            );
+            return;
+        }
+        if !super::orchestration::gateway_has_bot_modes(s, &curr_comp)
+            || (mao_active && !super::orchestration::gateway_dispatch_available(s))
+        {
+            s.toast_error(
+                tr_ref(
+                    s.cfg.general.language,
+                    "Update this Gateway to use Named Bot modes",
+                ),
+                None,
+            );
+            return;
+        }
+        let remote_bot = bot
+            .spec
+            .machine
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .is_some_and(|m| {
+                !m.eq_ignore_ascii_case("self")
+                    && !m.eq_ignore_ascii_case("local")
+                    && !m.eq_ignore_ascii_case(&s.computer_short_name(&curr_comp))
+            });
+        if !mao_active && remote_bot {
+            s.toast_error(
+                tr_ref(s.cfg.general.language, "Could not open Bot"),
+                Some(tr(
+                    s.cfg.general.language,
+                    "Enable Shepherd orchestration to start a remote Named Bot",
+                )),
+            );
+            return;
+        }
+    }
     if mao_active
         && is_prompt
+        && selected_start_bot.is_none()
         && (!explicit_lead
             || super::orchestration::is_start_candidate_exhausted(s, &agent, model.as_ref()))
     {
@@ -248,6 +306,7 @@ pub fn submit_start(s: &mut UiState) {
     if is_prompt && (!prompt.trim().is_empty() || !staged_files.is_empty()) {
         s.echo_sent(&pending_asid, token, prompt.clone(), &staged_files, None);
     }
+    let selected_bot_id = selected_start_bot.as_ref().map(|b| b.id.clone());
     let gateway_mao = mao_active
         && !worktree
         && is_prompt
@@ -263,7 +322,28 @@ pub fn submit_start(s: &mut UiState) {
             &attachments,
             &computer_ids,
             explicit_lead,
+            selected_bot_id.clone(),
         );
+    let gateway_bot_solo = !gateway_mao
+        && !mao_active
+        && !worktree
+        && is_prompt
+        && selected_bot_id.as_deref().is_some_and(|bid| {
+            let curr = s.current_computer().to_owned();
+            super::orchestration::bots::start_solo_project_bot_session(
+                s,
+                &curr,
+                bid,
+                &pending_asid,
+                token,
+                &prompt,
+                &cwd.display().to_string(),
+                model.as_ref(),
+                mode.as_deref(),
+                &attachments,
+                &computer_ids,
+            )
+        });
     s.pending_start = Some((pending_asid.clone(), token));
     s.tiles_restored = true;
     if let Some(i) = s
@@ -281,7 +361,13 @@ pub fn submit_start(s: &mut UiState) {
         .or_default()
         .earlier_exhausted = true;
 
-    if !gateway_mao {
+    if !gateway_mao && !gateway_bot_solo {
+        if selected_bot_id.is_some() {
+            s.echo_submitted(token, false);
+            s.cleanup_pending_start();
+            s.toast_error(tr_ref(s.cfg.general.language, "Could not open Bot"), None);
+            return;
+        }
         let computer_ids = composer::prompt_wire_computer_ids(s, Slot::Start, computer_ids);
         s.send(Command::Compose(ComposeCommand::Submit {
             token,
@@ -307,6 +393,7 @@ pub(super) fn pick_agent(s: &mut UiState, id: String) {
     }
     s.completions.clear();
     s.send(Command::LoadProjects { agent: id.clone() });
+    s.start_bot_id = None;
     s.start_agent = id;
     s.start_agent_explicit = true;
     s.start_model = None;
@@ -314,6 +401,36 @@ pub(super) fn pick_agent(s: &mut UiState, id: String) {
     s.start_mode = None;
     s.start_catalog = None;
     s.menu = None;
+    s.refresh_start_catalog();
+}
+
+pub(super) fn pick_bot(s: &mut UiState, bot_id: String) {
+    let curr = s.current_computer().to_owned();
+    let Some(bot) = super::orchestration::bots::listed(s, &curr)
+        .iter()
+        .find(|b| b.id == bot_id)
+        .cloned()
+    else {
+        return;
+    };
+    let agent_id = bot.spec.agent.clone();
+    if !s.start_cwd_explicit {
+        s.start_cwd =
+            rune::TextEdit::new(s.start_default_directory(&agent_id).display().to_string());
+    }
+    s.completions.clear();
+    s.send(Command::LoadProjects {
+        agent: agent_id.clone(),
+    });
+    s.start_bot_id = Some(bot.id.clone());
+    s.start_agent = agent_id;
+    s.start_agent_explicit = true;
+    s.start_model = super::orchestration::bots::spec_role(&bot.spec).and_then(|r| r.model);
+    s.start_model_explicit = s.start_model.is_some();
+    s.start_mode = None;
+    s.start_catalog = None;
+    s.menu = None;
+    super::orchestration::set_start_enabled(s, bot.default_shepherd);
     s.refresh_start_catalog();
 }
 
@@ -385,10 +502,21 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             );
     }
     let open = s.menu == Some(OpenMenu::StartAgents);
-    let selected = super::agents::name(&s.start_agent, &s.agents);
-    let agent_id = s.start_agent.clone();
-    let dark = s.dark;
-    let arrow = super::art::directional_arrow(
+    let curr_comp = s.current_computer();
+    let home_bots = super::orchestration::bots::listed(s, curr_comp);
+    let active_bot = s
+        .start_bot_id
+        .as_deref()
+        .and_then(|bid| home_bots.iter().find(|b| b.id == bid));
+    let selected = match active_bot {
+        Some(bot) => bot.name.clone(),
+        None => super::agents::name(&s.start_agent, &s.agents),
+    };
+    let lead_el = match active_bot {
+        Some(bot) => super::orchestration::bots::bot_avatar_circle(s, k, bot, composer::AGENT_ICON),
+        None => super::agents::mark(&s.start_agent, composer::AGENT_ICON, s.dark),
+    };
+    let arrow = super::art::directional_disclosure(
         s,
         k,
         12.0,
@@ -405,7 +533,7 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             row()
                 .gap(8.0)
                 .center_y()
-                .child(super::agents::mark(&agent_id, composer::AGENT_ICON, dark))
+                .child(lead_el)
                 .child(text(selected).font(font).color(ink))
                 .child(arrow)
         })
@@ -432,13 +560,48 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .placement(rune_kit::Placement::TopStart)
         .trigger(trigger)
         .open(open)
-        .min_width(220.0)
+        .min_width(230.0)
         .on_close(|s: &mut UiState| s.menu = None);
+    if !home_bots.is_empty() {
+        menu = menu.group_label(tr_ref(language, "Bots"));
+        for bot in home_bots {
+            let bid = bot.id.clone();
+            let is_picked = s.start_bot_id.as_deref() == Some(bid.as_str());
+            let mut item = rune_kit::MenuItem::new(bot.name.clone())
+                .lead(super::orchestration::bots::bot_avatar_circle(
+                    s, k, bot, 16.0,
+                ))
+                .checked(is_picked)
+                .on_select(move |s: &mut UiState| pick_bot(s, bid.clone()));
+            if bot.default_shepherd {
+                item = item.description("Shepherd");
+            }
+            menu = menu.item(item);
+        }
+        menu = menu.item(
+            rune_kit::MenuItem::new(tr_ref(language, "Manage"))
+                .lead(super::art::bot_manage_or_glyph(
+                    s,
+                    16.0,
+                    [72.0, 22.0],
+                    15.0,
+                    k.c.icon_muted,
+                ))
+                .on_select(|s: &mut UiState| {
+                    s.menu = None;
+                    s.orchestration.show_global_pools = true;
+                    s.go(super::Mode::Mao);
+                }),
+        );
+        menu = menu.separator().group_label(tr_ref(language, "Agents"));
+    }
     for agent in usable {
         let id = agent.id;
+        let is_picked = s.start_bot_id.is_none() && s.start_agent == id;
         menu = menu.item(
             rune_kit::MenuItem::new(super::agents::name(&id, &s.agents))
                 .lead(super::agents::mark(&id, 15.0, s.dark))
+                .checked(is_picked)
                 .on_select(move |s: &mut UiState| pick_agent(s, id.clone())),
         );
     }
@@ -622,16 +785,25 @@ fn folder(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| tr(language, "Choose a folder"));
+    let themed_project = super::art::themed_glyph(s, "home.project", 14.0, k.c.icon_muted);
+    let themed_disclosure = super::art::themed_glyph(s, "home.disclosure", 11.0, k.c.icon_faint);
     let trigger = Button::new(name.clone())
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .expanded(open)
         .label_with(move |font, ink| {
-            row()
+            let lead = themed_project
+                .clone()
+                .unwrap_or_else(|| rune::icon(&rune_kit::glyphs::FOLDER, 14.0).color(ink));
+            let mut r = row()
                 .gap(6.0)
                 .center_y()
-                .child(rune::icon(&rune_kit::glyphs::FOLDER, 14.0).color(ink))
-                .child(text(super::timeline::clip(&name, 28)).font(font).color(ink))
+                .child(lead)
+                .child(text(super::timeline::clip(&name, 28)).font(font).color(ink));
+            if let Some(disc) = themed_disclosure.clone() {
+                r = r.child(disc);
+            }
+            r
         })
         .help(if cwd.is_empty() {
             tr(language, "Project folder")
@@ -1042,7 +1214,7 @@ fn start_computer(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             None => k.c.icon_muted,
         },
     };
-    let arrow = super::art::directional_arrow(
+    let arrow = super::art::directional_disclosure(
         s,
         k,
         10.0,
@@ -1053,6 +1225,13 @@ fn start_computer(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         },
         k.c.icon_muted,
     );
+    let comp_icon = super::art::icon_or_glyph(
+        s,
+        "home.computer",
+        &super::parts::glyphs::COMPUTER,
+        14.0,
+        status_color,
+    );
     let trigger = Button::new(label.clone())
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -1061,7 +1240,7 @@ fn start_computer(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             row()
                 .gap(6.0)
                 .center_y()
-                .child(rune::icon(&super::parts::glyphs::COMPUTER, 14.0).color(status_color))
+                .child(comp_icon.clone())
                 .child(
                     text(super::timeline::clip(&label, 20))
                         .font(font)
@@ -1182,13 +1361,17 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
         .flex_wrap()
         .child(tools)
         .children(s.plugins.render_composer_tools(s, k, layer, Slot::Start));
-    let send_icon = super::art::icon_or_glyph(
+    let (send_icon, send_art_sz) = super::art::action_or_glyph_sized(
         s,
+        "home.reply.artwork",
         "chrome.send",
         &composer::SEND,
+        (composer::SEND_ICON + 4.0).min(24.0),
+        [140.0, 28.0],
         composer::SEND_ICON,
         k.c.submit_fg,
     );
+    let submit_btn_w = send_art_sz.map_or(36.0, |[aw, _]| (aw + 16.0).max(36.0));
     let actions = row()
         .key("start-actions")
         .gap(8.0)
@@ -1196,7 +1379,7 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
         .child(left_tools.grow(1.0).min_w(0.0))
         .child(
             el().key("start-burst-anchor")
-                .size(36.0, 36.0)
+                .size(submit_btn_w, 36.0)
                 .children(s.fx_on().then(|| {
                     super::fx::send_burst_slot("start-send-burst", k.radius.lg, k.c.bg_accent)
                         .inert()
@@ -1326,16 +1509,54 @@ struct Stage {
 /// page before the composer. With no art, the brand mark rests above it.
 fn stage_art(s: &UiState, k: &Kit, look: &Look, stage: Stage) -> Vec<El> {
     let Stage {
-        w, dock, dock_top, ..
+        w,
+        h,
+        dock,
+        dock_top,
     } = stage;
     let mut layers = Vec::new();
     let Some(images) = s.images.as_ref() else {
         return layers;
     };
-    let Some(art) = crate::theme::apply::home_artwork(s.scheme()) else {
+    let regular = w >= 768.0;
+    let Some(art) = crate::theme::apply::home_artwork_for_width(s.scheme(), regular) else {
         layers.extend(mark(s, k, look, w, dock_top));
         return layers;
     };
+    if let Some(comp) = crate::theme::apply::home_composition(regular) {
+        let [fx, fy, fw, fh] = comp.frame(w, h);
+        if fw < 16.0 || fh < ART_MIN_H {
+            return layers;
+        }
+        let mut figure = super::art::place_clean(images, &art, "home-figure-pic", fw, fh)
+            .absolute(fx, fy)
+            .opacity(art.look.opacity)
+            .inert()
+            .a11y_hidden();
+        let edge = comp.effective_fade_edge();
+        if edge != crate::theme::pack::HomeFadeEdge::None && comp.fade_strength > 0.0 {
+            let angle = match edge {
+                crate::theme::pack::HomeFadeEdge::Left => std::f32::consts::FRAC_PI_2,
+                crate::theme::pack::HomeFadeEdge::Right => 3.0 * std::f32::consts::FRAC_PI_2,
+                crate::theme::pack::HomeFadeEdge::Top => std::f32::consts::PI,
+                crate::theme::pack::HomeFadeEdge::Bottom => 0.0,
+                crate::theme::pack::HomeFadeEdge::None => 0.0,
+            };
+            let s_val = comp.fade_strength.clamp(0.0, 1.0);
+            let stops = [(0.0, 1.0 - s_val), (0.55, 1.0 - s_val * 0.65), (1.0, 1.0)];
+            figure = figure.mask_linear(angle, stops);
+        }
+        layers.push(
+            el().key("home-composed-artwork")
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .clip_fade(0.0, 0.0, 0.0, 0.0)
+                .inert()
+                .a11y_hidden()
+                .child(figure),
+        );
+        return layers;
+    }
     if art.look.cover {
         // A painting: edge to edge from the card's top, its foot going
         // under the composer's top and dissolving well before it.

@@ -1074,15 +1074,22 @@ fn session_identity(s: &UiState, k: &Kit, look: &Look) -> El {
         meta.push(folder);
     }
 
+    let active_comp = s.active_session_computer();
+    let header_bot = super::orchestration::bots::bot_for_asid(s, &active_comp, &info.asid.0);
+    let header_mark = match header_bot {
+        Some(bot) => super::orchestration::bots::bot_avatar_circle(s, k, bot, 26.0),
+        None => el()
+            .key("session-mark")
+            .size(26.0, 26.0)
+            .radius(k.radius.md)
+            .fill(super::agents::color(&info.agent_id, s.dark).alpha(0.14))
+            .center()
+            .child(super::agents::mark(&info.agent_id, 16.0, s.dark)),
+    };
     line = line
         .child(
             look.glow(
-                el().key("session-mark")
-                    .size(26.0, 26.0)
-                    .radius(k.radius.md)
-                    .fill(super::agents::color(&info.agent_id, s.dark).alpha(0.14))
-                    .center()
-                    .child(super::agents::mark(&info.agent_id, 16.0, s.dark)),
+                header_mark,
                 super::agents::color(&info.agent_id, s.dark),
                 if activity == Activity::Working {
                     0.45
@@ -1198,6 +1205,38 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
                 }),
         );
     }
+    if s.active_session_computer() == s.current_computer() {
+        if let Some(cur_agent) = s.session_by_id(asid).map(|x| x.agent_id.as_str()) {
+            let handovers = super::orchestration::handover_menu_candidates_for_session(
+                s,
+                Some(asid),
+                cur_agent,
+            );
+            if !handovers.is_empty() {
+                menu = menu
+                    .separator()
+                    .group_label(tr(language, "Continue with another agent"));
+                for cand in handovers.into_iter().take(4) {
+                    let label = super::orchestration::handover_role_menu_label(s, &cand.role);
+                    let ho_id = asid.to_string();
+                    let role = cand.role;
+                    menu = menu.item(
+                        MenuItem::new(label)
+                            .disabled(busy || !cand.routable)
+                            .on_select(move |s: &mut UiState| {
+                                s.menu = None;
+                                super::orchestration::switch_session_to_role(
+                                    s,
+                                    &ho_id,
+                                    role.clone(),
+                                    super::orchestration::SwitchReasonKind::Manual,
+                                );
+                            }),
+                    );
+                }
+            }
+        }
+    }
     menu.separator()
         .item(
             MenuItem::new(tr(language, "Rename…")).on_select(move |s: &mut UiState| {
@@ -1300,7 +1339,7 @@ pub(super) fn right_panel_toggle(s: &UiState, k: &Kit) -> El {
             "Show right panel"
         },
     );
-    super::icons::header_button(&INSPECTOR, label)
+    art::header_button(s, k, "home.terminal", &INSPECTOR, label)
         .variant(if open {
             IconButtonVariant::Contrast
         } else {

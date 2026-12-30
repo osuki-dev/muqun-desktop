@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use super::peers::Peer;
+use super::peers::{Peer, PeerLinkStage};
 use super::probes;
 use crate::platform::discovery::{
     AgentAvailability, AgentDiscoveryInfo, TerminalBackendDiscoveryInfo,
@@ -15,7 +15,7 @@ use crate::platform::discovery::{
 use crate::tasks::domain::{now_ms, TaskState};
 use crate::AppState;
 
-const PROBE_TTL: Duration = Duration::from_secs(60);
+const PROBE_TTL: Duration = Duration::from_secs(900);
 /// The store caps a page at 1000, which bounds the counts too.
 const COUNT_LIMIT: usize = 1000;
 
@@ -279,6 +279,10 @@ pub(crate) struct PeerEntry {
     pub unauthorized: bool,
     /// When it last answered, ms since the epoch.
     pub last_seen: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_stage: Option<PeerLinkStage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
     pub capabilities: Vec<String>,
     /// From its cached manifest (compact); empty while none was fetched.
     pub agents: Vec<Value>,
@@ -302,6 +306,8 @@ pub(crate) enum DescribeError {
 struct Heard {
     peer: Peer,
     reachable: Option<bool>,
+    link_stage: PeerLinkStage,
+    status_detail: Option<String>,
 }
 
 impl Heard {
@@ -327,6 +333,8 @@ impl Heard {
             reachable: self.reachable,
             unauthorized: self.peer.unauthorized,
             last_seen: self.peer.last_seen_ms,
+            link_stage: Some(self.link_stage),
+            status_detail: self.status_detail.clone(),
             capabilities: self.peer.capabilities.clone(),
             agents: self
                 .peer
@@ -350,6 +358,9 @@ impl Heard {
                 .to_owned(),
             online: self.reachable,
             state: MachineState::of(self.reachable, self.peer.unauthorized),
+            link_stage: Some(self.link_stage),
+            last_seen_ms: self.peer.last_seen_ms,
+            status_detail: self.status_detail.clone(),
             suitable_for: self.strings("suitableFor"),
             tasks_active: manifest
                 .and_then(|manifest| manifest["tasks"]["active"].as_u64())
@@ -417,14 +428,22 @@ async fn heard(state: &AppState) -> Vec<Heard> {
         .into_iter()
         .map(|peer| {
             if peer.unauthorized {
+                let (link_stage, status_detail) =
+                    state.peers.presence.diagnostics(&peer, Some(false));
                 return Heard {
                     reachable: Some(false),
+                    link_stage,
+                    status_detail,
                     peer,
                 };
             }
             state.peers.refresh_later(state, peer.clone());
+            let reachable = state.peers.reachability(&peer, now);
+            let (link_stage, status_detail) = state.peers.presence.diagnostics(&peer, reachable);
             Heard {
-                reachable: state.peers.reachability(&peer, now),
+                reachable,
+                link_stage,
+                status_detail,
                 peer,
             }
         })
@@ -483,6 +502,12 @@ pub(crate) struct MachineSummary {
     /// for an `unauthorized` computer too; `state` tells them apart.
     pub online: Option<bool>,
     pub state: MachineState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_stage: Option<PeerLinkStage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
     pub suitable_for: Vec<String>,
     pub tasks_active: usize,
 }
@@ -694,6 +719,9 @@ impl FleetService {
             os: manifest.os.to_owned(),
             online: Some(true),
             state: MachineState::Online,
+            link_stage: None,
+            last_seen_ms: None,
+            status_detail: None,
             suitable_for: manifest.suitable_for.clone(),
             tasks_active: manifest.tasks.active,
         }];

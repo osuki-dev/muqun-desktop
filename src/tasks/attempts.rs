@@ -125,6 +125,37 @@ impl JsonColumn {
     }
 }
 
+fn has_sqlite_table(c: &rusqlite::Connection, name: &str) -> bool {
+    c.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        [name],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn extra_session_delegation_clauses(c: &rusqlite::Connection) -> &'static str {
+    if has_sqlite_table(c, "session_parent_links") {
+        " OR EXISTS ( \
+            SELECT 1 FROM session_parent_links spl \
+            WHERE spl.parent_asid = ?1 \
+              AND ( \
+                spl.task_id = t.id \
+                OR ( \
+                  spl.task_id IS NULL \
+                  AND json_extract(t.binding, '$.kind') = 'agent_session' \
+                  AND spl.child_asid = json_extract(t.binding, '$.asid') \
+                ) \
+              ) \
+          )"
+    } else {
+        ""
+    }
+}
+
 impl TaskService {
     pub(super) fn sql(&self) -> Result<Arc<SqliteStore>, TaskError> {
         self.store
@@ -241,10 +272,11 @@ impl TaskService {
         let rows: Vec<(String, Option<String>, bool)> = self
             .sql()?
             .call(move |c| {
-                let mut query = c.prepare(
+                let extra = extra_session_delegation_clauses(c);
+                let sql = format!(
                     "SELECT t.id, t.run_id, \
                             CASE \
-                              WHEN n.task_id IS NOT NULL AND (n.told_seq IS NULL OR n.told_seq != t.seq) THEN 1 \
+                              WHEN n.task_id IS NULL OR n.told_seq IS NULL OR n.told_seq != t.seq THEN 1 \
                               ELSE 0 \
                             END AS untold \
                      FROM tasks t \
@@ -274,18 +306,19 @@ impl TaskService {
                              ) \
                              AND (r.task_id IS NULL OR t.id != r.task_id) \
                            ) \
-                         ) \
+                         ){extra} \
                        ) \
                      ORDER BY \
                        CASE \
                          WHEN t.state IN ('queued', 'dispatching', 'working', 'waiting', 'idle_unconfirmed') THEN 0 \
-                         WHEN n.task_id IS NOT NULL AND (n.told_seq IS NULL OR n.told_seq != t.seq) THEN 1 \
+                         WHEN n.task_id IS NULL OR n.told_seq IS NULL OR n.told_seq != t.seq THEN 1 \
                          ELSE 2 \
                        END ASC, \
                        t.updated_ms DESC, \
                        t.rowid DESC \
-                     LIMIT ?3",
-                )?;
+                     LIMIT ?3"
+                );
+                let mut query = c.prepare(&sql)?;
                 let rows = query
                     .query_map(
                         rusqlite::params![asid, since_ms as i64, limit as i64],
@@ -372,6 +405,7 @@ impl TaskService {
         if asid.is_empty() || limit == 0 {
             return Vec::new();
         }
+        let asid_check = asid.clone();
         let exclude = exclude_task_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -383,7 +417,8 @@ impl TaskService {
         };
         let rows: Vec<(String, bool)> = sql
             .call(move |c| {
-                let mut query = c.prepare(
+                let extra = extra_session_delegation_clauses(c);
+                let sql = format!(
                     "SELECT t.id, \
                             CASE \
                               WHEN n.task_id IS NULL THEN 1 \
@@ -400,6 +435,14 @@ impl TaskService {
                          json_extract(t.binding, '$.kind') = 'agent_session' \
                          AND json_extract(t.binding, '$.asid') = ?1 \
                        ) \
+                       AND NOT ( \
+                         t.origin = 'device' \
+                         AND ( \
+                           COALESCE(t.client_ref, '') LIKE 'action:%' \
+                           OR COALESCE(t.client_ref, '') LIKE 'start:%' \
+                         ) \
+                       ) \
+                       AND COALESCE(json_extract(t.spec_json, '$.purpose'), '') != 'review' \
                        AND NOT EXISTS ( \
                          SELECT 1 FROM task_events e \
                          WHERE e.task_id = t.id AND e.seq = t.seq AND e.source = 'superseded' \
@@ -436,12 +479,21 @@ impl TaskService {
                                json_extract(r.state_json, '$.lead_task_id') IS NULL \
                                OR t.id != json_extract(r.state_json, '$.lead_task_id') \
                              ) \
+                             AND ( \
+                               json_extract(r.state_json, '$.reviewer_task_id') IS NULL \
+                               OR t.id != json_extract(r.state_json, '$.reviewer_task_id') \
+                             ) \
+                             AND ( \
+                               json_extract(r.state_json, '$.advisor_task_id') IS NULL \
+                               OR t.id != json_extract(r.state_json, '$.advisor_task_id') \
+                             ) \
                            ) \
-                         ) \
+                         ){extra} \
                        ) \
                      ORDER BY t.updated_ms DESC, t.rowid DESC \
-                     LIMIT ?4",
-                )?;
+                     LIMIT ?4"
+                );
+                let mut query = c.prepare(&sql)?;
                 let rows = query
                     .query_map(
                         params![
@@ -459,18 +511,27 @@ impl TaskService {
             .unwrap_or_default();
         let mut unread_tasks = Vec::new();
         for (id, unread_notice) in rows {
-            if !unread_notice {
-                continue;
-            }
             let Ok(Some(task)) = self.store.get(&TaskId(id)).await else {
                 continue;
             };
+            if !unread_notice && !self.has_piggybacked_unread(&asid_check, &task.id, task.seq) {
+                continue;
+            }
+            if task.origin == super::domain::TaskOrigin::Device
+                && task
+                    .client_ref
+                    .as_deref()
+                    .is_some_and(crate::orchestration::kernel::store::is_reserved_ref)
+            {
+                continue;
+            }
             if self.is_result_read_by_parent(&task.id, task.seq) {
                 continue;
             }
             let view = self.present(&task).await;
             unread_tasks.push(super::service::UnreadCompletedTask {
                 task_id: view.task_id,
+                seq: task.seq,
                 title: view.title,
                 state: view.state,
                 summary: view.summary,
@@ -815,6 +876,53 @@ impl TaskService {
         self.bind_session(&opened.asid.0, task);
         if let Some(title) = opened.session_title.as_deref() {
             self.session_named(&opened.asid.0, title).await;
+        }
+        // Preserve parent-session grouping across child Bot failover attempts so
+        // replacement Bot sessions stay folded under their Lead session instead of
+        // leaking out as top-level project sessions.
+        let mut inherited_parent_asid: Option<String> = None;
+        if let Some(ref pid) = stored.parent {
+            if let Ok(Some(parent_task)) = self.store.get(pid).await {
+                if let TaskBinding::AgentSession { asid: p_asid, .. } = parent_task.binding {
+                    if p_asid != opened.asid.0
+                        && !earlier.iter().any(|r| r.asid.as_deref() == Some(&p_asid))
+                    {
+                        inherited_parent_asid = Some(p_asid);
+                    }
+                }
+            }
+        }
+        if inherited_parent_asid.is_none() {
+            if let Ok(parents) = crate::orchestration::all_session_parents(&state.db).await {
+                inherited_parent_asid = earlier
+                    .iter()
+                    .filter_map(|r| r.asid.as_deref())
+                    .find_map(|old_asid| parents.get(old_asid).cloned())
+                    .filter(|p_asid| {
+                        p_asid != &opened.asid.0
+                            && !earlier.iter().any(|r| r.asid.as_deref() == Some(p_asid))
+                    });
+            }
+        }
+        if let Some(parent_asid) = inherited_parent_asid {
+            let _ = crate::orchestration::record_session_parent(
+                &state.db,
+                opened.asid.0.clone(),
+                parent_asid.clone(),
+                Some(task.0.clone()),
+                now_ms(),
+            )
+            .await;
+            let _ = manager
+                .mirror()
+                .merge_session_fields(
+                    &opened.asid,
+                    crate::agents::adapters::memory_mirror::SessionPatch {
+                        parent_id: Some(parent_asid),
+                        ..Default::default()
+                    },
+                )
+                .await;
         }
         let working = TaskChange {
             to: TaskState::Working,
@@ -2392,17 +2500,211 @@ impl TaskService {
 
     /// Whether a message for `task`, whose attempt running a session was
     /// read first as `attempt`, is refused ([`TaskError::BetweenAttempts`]):
-    /// a run task with no such attempt (a failed one included: the run's
-    /// Lead starts the next), or one that waits for its next attempt
-    /// ([`Self::awaits_next_attempt`]).
+    /// an open run task with no live attempt (or one awaiting failover/freeze),
+    /// or a failed run task that has no bound session or was already replaced
+    /// by another session. A failed run task still bound to its latest session
+    /// may be resumed in-place via `tasks.send` as the next numbered attempt.
     pub(crate) async fn refuses_sends(&self, task: &Task, attempt: Option<&AttemptRow>) -> bool {
         if !matches!(task.binding, TaskBinding::Peer { .. })
             && attempt.is_none()
             && matches!(self.run_of(&task.id).await, Ok(Some(_)))
         {
-            return true;
+            return !self.can_resume_failed_run_session(task).await;
         }
         self.awaits_next_attempt(&task.id).await
+    }
+
+    /// Whether a `TaskState::Failed` run task still owns its latest bound
+    /// session and can start attempt `n + 1` in-place on that same session.
+    pub(crate) async fn can_resume_failed_run_session(&self, task: &Task) -> bool {
+        if task.state != TaskState::Failed {
+            return false;
+        }
+        let TaskBinding::AgentSession { asid, .. } = &task.binding else {
+            return false;
+        };
+        if asid.trim().is_empty() || self.awaits_next_attempt(&task.id).await {
+            return false;
+        }
+        let Ok(Some(run_id)) = self.run_of(&task.id).await else {
+            return false;
+        };
+        let Ok(db) = self.sql() else {
+            return false;
+        };
+        let task_id_for_liveness = task.id.0.clone();
+        let allowed_liveness = db
+            .call(move |c| {
+                let liveness = crate::mcp::run_tokens::run_liveness(c, &run_id);
+                if liveness != crate::mcp::run_tokens::Liveness::Unknown {
+                    return Ok(true);
+                }
+                let has_creds: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM run_session_credentials \
+                     WHERE run_id = ?1 AND task_id = ?2)",
+                    params![run_id, task_id_for_liveness],
+                    |row| row.get(0),
+                )?;
+                Ok(!has_creds)
+            })
+            .await
+            .unwrap_or(false);
+        if !allowed_liveness {
+            return false;
+        }
+        let Ok(rows) = self.all_attempts(&task.id).await else {
+            return false;
+        };
+        if rows.iter().any(|row| {
+            row.ended_ms.is_none() || matches!(Mark::of(row), Mark::Starting | Mark::End(_))
+        }) {
+            return false;
+        }
+        match rows.iter().rev().find_map(|row| row.asid.as_deref()) {
+            Some(latest_asid) => latest_asid == asid,
+            None => rows.is_empty(),
+        }
+    }
+
+    /// Claim attempt `n + 1` in-place on `(agent_id, asid)` when `tasks.send`
+    /// resumes a `TaskState::Failed` run task whose prior attempt ended.
+    /// Returns `Ok(None)` when the task is outside any run or already has a
+    /// live attempt.
+    pub(crate) async fn begin_inplace_resume_attempt(
+        &self,
+        task: &Task,
+        agent_id: &str,
+        asid: &str,
+    ) -> Result<Option<(u32, Role, crate::mcp::run_tokens::Liveness)>, TaskError> {
+        let Some(run_id) = self.run_of(&task.id).await? else {
+            return Ok(None);
+        };
+        if self.live_attempt(&task.id).await?.is_some() {
+            return Ok(None);
+        }
+        if task.state != TaskState::Failed {
+            return Err(TaskError::BetweenAttempts);
+        }
+        let db = self.sql()?;
+        let task_id = task.id.0.clone();
+        let task_cwd = task.cwd.clone();
+        let agent = agent_id.to_owned();
+        let session_asid = asid.to_owned();
+        let started = now_ms() as i64;
+        db.call(move |c| {
+            let tx = c.transaction()?;
+            let liveness = crate::mcp::run_tokens::run_liveness(&tx, &run_id);
+            if liveness == crate::mcp::run_tokens::Liveness::Unknown {
+                let has_creds: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM run_session_credentials \
+                     WHERE run_id = ?1 AND task_id = ?2)",
+                    params![run_id, task_id],
+                    |row| row.get(0),
+                )?;
+                if has_creds {
+                    return Ok(Err(TaskError::BetweenAttempts));
+                }
+            }
+            let rows: Vec<AttemptRow> = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {ATTEMPT_COLUMNS} FROM task_attempts \
+                     WHERE task_id = ?1 ORDER BY n ASC"
+                ))?;
+                let mapped = stmt
+                    .query_map([&task_id], attempt_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                mapped
+            };
+            if rows.iter().any(|row| {
+                row.ended_ms.is_none() || matches!(Mark::of(row), Mark::Starting | Mark::End(_))
+            }) {
+                return Ok(Err(TaskError::BetweenAttempts));
+            }
+            if let Some(latest_asid) = rows.iter().rev().find_map(|row| row.asid.as_deref()) {
+                if latest_asid != session_asid {
+                    return Ok(Err(TaskError::BetweenAttempts));
+                }
+            }
+            let next_n = rows.iter().map(|row| row.n).max().unwrap_or(0) + 1;
+            let prev = rows
+                .iter()
+                .rev()
+                .find(|row| row.asid.as_deref() == Some(session_asid.as_str()));
+            let model = prev.and_then(|row| row.model.clone());
+            let variant = prev.and_then(|row| row.variant.clone());
+            let machine = prev.and_then(|row| row.machine.clone());
+            let cwd = prev.and_then(|row| row.cwd.clone()).or(task_cwd);
+
+            let recorded_role: Option<String> = tx
+                .query_row(
+                    "SELECT role FROM run_session_credentials \
+                     WHERE run_id = ?1 AND task_id = ?2 AND role != '' \
+                     ORDER BY attempt DESC LIMIT 1",
+                    params![run_id, task_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let role = match recorded_role
+                .as_deref()
+                .and_then(crate::mcp::run_tokens::role_of)
+            {
+                Some(role) => role,
+                None => {
+                    if super::store_sqlite::lead_task_of_run(&tx, &run_id)?
+                        .is_some_and(|lead| lead.0 == task_id)
+                    {
+                        Role::Lead
+                    } else {
+                        Role::Bot
+                    }
+                }
+            };
+
+            tx.execute(
+                &format!(
+                    "INSERT INTO task_attempts({ATTEMPT_COLUMNS}) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, NULL)"
+                ),
+                params![
+                    task_id,
+                    next_n,
+                    agent,
+                    model,
+                    variant,
+                    machine,
+                    session_asid,
+                    cwd,
+                    started,
+                ],
+            )?;
+            tx.commit()?;
+            Ok(Ok(Some((next_n, role, liveness))))
+        })
+        .await?
+    }
+
+    /// Roll back an in-place resume attempt whose prompt submission or
+    /// credential refresh could not complete, revoking any minted credential.
+    pub(crate) async fn abort_inplace_resume_attempt(
+        &self,
+        state: &AppState,
+        task_id: &TaskId,
+        n: u32,
+        reason: &str,
+    ) {
+        self.write_quietly(
+            "UPDATE task_attempts SET ended_ms = ?3, end_reason = ?4, end_requested = ?5 \
+             WHERE task_id = ?1 AND n = ?2 AND ended_ms IS NULL",
+            vec![
+                task_id.0.clone(),
+                n.to_string(),
+                now_ms().to_string(),
+                reason.to_owned(),
+                REVOKE.to_owned(),
+            ],
+        )
+        .await;
+        self.pay_revocations(state).await;
     }
 
     /// The attempt at `task` running a session now, as a message is sent.

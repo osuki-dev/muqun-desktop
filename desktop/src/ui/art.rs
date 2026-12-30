@@ -154,6 +154,149 @@ pub fn place(images: &ImageCache, art: &Art, key: &str, w: f32, h: f32) -> El {
         .child(picture)
 }
 
+/// [`place`] without an implicit four-edge inner dissolve on contained figures,
+/// preserving full character heads, hands, and feet inside `homeComposition`
+/// frames and bounded action buttons while still clipping cleanly to `w`×`h`.
+pub fn place_clean(images: &ImageCache, art: &Art, key: &str, w: f32, h: f32) -> El {
+    let image = image(images, &art.bytes);
+    let [iw, ih] = art.size;
+    let scale = if art.look.cover {
+        (w / iw).max(h / ih)
+    } else {
+        (w / iw).min(h / ih)
+    };
+    let (dw, dh) = (iw * scale, ih * scale);
+    let [fx, fy] = art.look.focal;
+    let picture = el()
+        .w(dw)
+        .h(dh)
+        .pixels_fit(image.pixels(), SurfaceFit::Fill)
+        .absolute((w - dw) * fx, (h - dh) * fy);
+    el().key(key.to_string())
+        .w(w)
+        .h(h)
+        .clip_fade(0.0, 0.0, 0.0, 0.0)
+        .a11y_hidden()
+        .child(picture)
+}
+
+/// Wordless `contain`-fit decoration artwork for a bounded app-owned action
+/// button (`home.bots.artwork`, `home.reply.artwork`, `home.bot-manage.artwork`,
+/// `home.session-create.artwork`), honoring `homeActionSizes` proportionally
+/// clamped to `max_bounds` and returning `(element, [drawn_w, drawn_h])`.
+pub fn action_artwork_sized(
+    s: &super::UiState,
+    slot: &str,
+    default_size: [f32; 2],
+    max_bounds: [f32; 2],
+) -> Option<(El, [f32; 2])> {
+    let images = s.images.as_ref()?;
+    let mut art = apply::art(slot, s.scheme())?;
+    art.look.cover = false;
+    let regular = s.cfg.window.w >= 768;
+    let [w, h] = apply::action_size(slot, regular, default_size, max_bounds);
+    Some((
+        place_clean(images, &art, &format!("action-art-{slot}"), w, h)
+            .opacity(art.look.opacity)
+            .inert()
+            .a11y_hidden(),
+        [w, h],
+    ))
+}
+
+/// Shared Bots section emblem: `home.bots.artwork` (supporting wide banners up
+/// to `max_bounds`) when present, else semantic `home.bots` glyph, else native
+/// robot/agent icon (`AGENT`).
+pub fn bots_section_emblem(
+    s: &super::UiState,
+    default_art_size: f32,
+    max_bounds: [f32; 2],
+    icon_size: f32,
+    color: Color,
+) -> El {
+    action_artwork_sized(
+        s,
+        "home.bots.artwork",
+        [default_art_size, default_art_size],
+        max_bounds,
+    )
+    .map(|(el, _)| el)
+    .or_else(|| themed_glyph(s, "home.bots", icon_size, color))
+    .unwrap_or_else(|| rune::icon(&super::icons::AGENT, icon_size).color(color))
+}
+
+/// Dedicated Bot-management artwork (`(element, [w, h])`): `home.bot-manage.artwork`
+/// when present, else `home.bots.artwork` only when `home.bot-manage.artwork`
+/// was not explicitly disabled with `null`. Both resolve sizes through
+/// `"home.bot-manage.artwork"` (which inherits `"home.bots.artwork"`'s size
+/// profile when `"home.bot-manage.artwork"` has no own size profile).
+pub fn bot_manage_artwork_sized(
+    s: &super::UiState,
+    default_size: [f32; 2],
+    max_bounds: [f32; 2],
+) -> Option<(El, [f32; 2])> {
+    let images = s.images.as_ref()?;
+    let regular = s.cfg.window.w >= 768;
+    let [w, h] = apply::action_size("home.bot-manage.artwork", regular, default_size, max_bounds);
+    let art_opt = apply::art("home.bot-manage.artwork", s.scheme()).or_else(|| {
+        (!apply::slot_explicitly_disabled("home.bot-manage.artwork", s.scheme()))
+            .then(|| apply::art("home.bots.artwork", s.scheme()))
+            .flatten()
+    });
+    let mut art = art_opt?;
+    art.look.cover = false;
+    Some((
+        place_clean(images, &art, "action-art-home.bot-manage.artwork", w, h)
+            .opacity(art.look.opacity)
+            .inert()
+            .a11y_hidden(),
+        [w, h],
+    ))
+}
+
+/// Dedicated Bot-management button visual: `bot_manage_artwork_sized`, else
+/// semantic `home.bot-manage` -> `home.bots` glyph, else native robot icon
+/// (`AGENT`, never settings sliders).
+pub fn bot_manage_or_glyph(
+    s: &super::UiState,
+    default_art_size: f32,
+    max_bounds: [f32; 2],
+    icon_size: f32,
+    color: Color,
+) -> El {
+    bot_manage_artwork_sized(s, [default_art_size, default_art_size], max_bounds)
+        .map(|(el, _)| el)
+        .or_else(|| themed_glyph(s, "home.bot-manage", icon_size, color))
+        .unwrap_or_else(|| rune::icon(&super::icons::AGENT, icon_size).color(color))
+}
+
+/// Action button visual preferring an optional wordless decoration `artwork_slot`
+/// (`contain`-fitted inside `homeActionSizes[artwork_slot]` clamped to `max_bounds`),
+/// then semantic `glyph_name`, then built-in vector `fallback` at `icon_size`.
+#[allow(clippy::too_many_arguments)]
+pub fn action_or_glyph_sized(
+    s: &super::UiState,
+    artwork_slot: &str,
+    glyph_name: &str,
+    fallback: &'static rune::Icon,
+    default_art_size: f32,
+    max_bounds: [f32; 2],
+    icon_size: f32,
+    color: Color,
+) -> (El, Option<[f32; 2]>) {
+    if let Some((el, sz)) = action_artwork_sized(
+        s,
+        artwork_slot,
+        [default_art_size, default_art_size],
+        max_bounds,
+    ) {
+        return (el, Some(sz));
+    }
+    let el = themed_glyph(s, glyph_name, icon_size, color)
+        .unwrap_or_else(|| rune::icon(fallback, icon_size).color(color));
+    (el, None)
+}
+
 /// [`place`] as a cover whatever the pack's fit: for a band a painting
 /// must fill edge to edge.
 pub fn cover(images: &ImageCache, art: &Art, key: &str, w: f32, h: f32) -> El {
@@ -255,22 +398,40 @@ fn tinted(g: &apply::Glyph, color: Color) -> Arc<[u8]> {
 }
 
 /// Active theme replacement glyph `name` at `size` points when images are
-/// mounted, falling back from `"chrome.conversation"` to `"home.arrow"`
-/// rotated upward (`-FRAC_PI_2`) to match the Mobile App icon contract.
+/// mounted, honoring cross-role fallbacks from the shared theme slot contract:
+/// - `"home.bot-manage"` -> `"home.bots"` (robot glyph, never slider settings)
+/// - `"chrome.conversation"` -> `"home.arrow"` rotated upward (`-FRAC_PI_2`)
+/// - `"home.disclosure"` -> `"home.disclosure"` / `"home.arrow"` rotated downward (`FRAC_PI_2`)
 pub fn themed_glyph(s: &super::UiState, name: &str, size: f32, color: Color) -> Option<El> {
     let images = s.images.as_ref()?;
-    glyph(images, name, size, color).or_else(|| {
-        (name == "chrome.conversation")
-            .then(|| {
-                glyph_toward(
-                    images,
-                    "home.arrow",
-                    size,
-                    color,
-                    Some(-std::f32::consts::FRAC_PI_2),
-                )
-            })
-            .flatten()
+    if name == "home.disclosure" {
+        return glyph_toward(
+            images,
+            "home.disclosure",
+            size,
+            color,
+            Some(std::f32::consts::FRAC_PI_2),
+        )
+        .or_else(|| {
+            glyph_toward(
+                images,
+                "home.arrow",
+                size,
+                color,
+                Some(std::f32::consts::FRAC_PI_2),
+            )
+        });
+    }
+    glyph(images, name, size, color).or_else(|| match name {
+        "home.bot-manage" => glyph(images, "home.bots", size, color),
+        "chrome.conversation" => glyph_toward(
+            images,
+            "home.arrow",
+            size,
+            color,
+            Some(-std::f32::consts::FRAC_PI_2),
+        ),
+        _ => None,
     })
 }
 
@@ -350,6 +511,31 @@ pub fn directional_arrow(
                 .rotate(toward)
         })
         .key("direction-arrow")
+        .rotate_motion(s.look().focus_fade())
+}
+
+/// Theme disclosure chevron (`home.disclosure`), falling back to oriented
+/// `home.arrow` when absent or without a valid `iconDirections` entry, then
+/// native `CHEVRON_RIGHT`.
+pub fn directional_disclosure(
+    s: &super::UiState,
+    _k: &rune_kit::Kit,
+    size: f32,
+    toward: f32,
+    color: rune::Color,
+) -> El {
+    s.images
+        .as_ref()
+        .and_then(|images| {
+            glyph_toward(images, "home.disclosure", size, color, Some(toward))
+                .or_else(|| glyph_toward(images, "home.arrow", size, color, Some(toward)))
+        })
+        .unwrap_or_else(|| {
+            rune::icon(&crate::theme::look::CHEVRON_RIGHT, size.max(11.5))
+                .color(color)
+                .rotate(toward)
+        })
+        .key("direction-disclosure")
         .rotate_motion(s.look().focus_fade())
 }
 
@@ -625,6 +811,76 @@ mod tests {
             assert!(!keys.iter().any(|k| k == "hero-art"), "got {keys:?}");
             assert!(!keys.iter().any(|k| k == "hero-glow"), "got {keys:?}");
             assert!(!keys.iter().any(|k| k == "hero-metal"), "got {keys:?}");
+        });
+    }
+
+    #[test]
+    fn home_theme_semantic_icon_roles_and_fallbacks_work() {
+        for role in [
+            "chrome.search",
+            "chrome.close",
+            "chrome.conversation",
+            "home.bots",
+            "home.bot-manage",
+            "home.sessions",
+            "home.terminal",
+            "home.computer",
+            "home.project",
+            "home.disclosure",
+            "home.attention",
+        ] {
+            assert!(
+                apply::DRAWN_ICONS.contains(&role),
+                "DRAWN_ICONS missing {role}"
+            );
+        }
+
+        with_test_theme(|| {
+            let pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
+            let (tx, _rx) = crate::model::commands::channel();
+            let mut s = crate::ui::UiState::new(tx);
+            s.images = Some(ImageCache::new(Arc::new(|| {})));
+
+            // 1. `home.bot-manage` falls back to theme `home.bots` robot glyph (never `chrome.settings`);
+            //    `home.disclosure` falls back to oriented `home.arrow` (and unknown direction on
+            //    `home.disclosure` safely falls back rather than drawing unoriented).
+            let mut glyphs = BTreeMap::new();
+            glyphs.insert("home.bots".into(), sample_glyph(None));
+            glyphs.insert("chrome.settings".into(), sample_glyph(None));
+            glyphs.insert("home.arrow".into(), sample_glyph(Some(0.0)));
+            glyphs.insert("home.disclosure".into(), sample_glyph(None)); // unknown direction -> fallback!
+            apply::activate(apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs,
+                requested: Instant::now(),
+            })
+            .unwrap();
+
+            assert!(themed_glyph(&s, "home.bot-manage", 16.0, Color::WHITE).is_some());
+            assert!(themed_glyph(&s, "home.disclosure", 16.0, Color::WHITE).is_some());
+
+            // 2. Explicit directed `home.disclosure` (`down` = FRAC_PI_2) renders directly;
+            //    having ONLY `chrome.settings` must NOT satisfy `home.bot-manage`.
+            let mut glyphs2 = BTreeMap::new();
+            glyphs2.insert("chrome.settings".into(), sample_glyph(None));
+            glyphs2.insert(
+                "home.disclosure".into(),
+                sample_glyph(Some(std::f32::consts::FRAC_PI_2)),
+            );
+            apply::activate(apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs: glyphs2,
+                requested: Instant::now(),
+            })
+            .unwrap();
+            assert!(themed_glyph(&s, "home.disclosure", 16.0, Color::WHITE).is_some());
+            assert!(themed_glyph(&s, "home.bot-manage", 16.0, Color::WHITE).is_none());
         });
     }
 }

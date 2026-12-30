@@ -21,11 +21,36 @@ use std::sync::{Arc, Mutex, OnceLock};
 use super::color_scheme::ColorScheme;
 
 use super::pack::{
-    check_image, is_identifier, parse_manifest, unpack, Manifest, ThemePack, ASSET_BYTES,
-    MANIFEST_BYTES,
+    check_image, is_identifier, is_semver, parse_manifest, unpack, Manifest, ThemePack,
+    ASSET_BYTES, MANIFEST_BYTES,
 };
 
 const MANIFEST_FILE: &str = "manifest.json";
+const PUBLISHED_SHA_FILE: &str = ".published-sha256";
+
+/// Canonical installation key for a versioned theme (`"<id>@<version>"`).
+pub fn install_key(id: &str, version: &str) -> String {
+    format!("{id}@{version}")
+}
+
+/// Parse an installation selector: either `"<id>@<version>"` or bare `"<id>"`.
+pub fn split_install_key(selector: &str) -> Option<(&str, Option<&str>)> {
+    if let Some((id, ver)) = selector.split_once('@') {
+        (is_identifier(id) && is_semver(ver)).then_some((id, Some(ver)))
+    } else {
+        is_identifier(selector).then_some((selector, None))
+    }
+}
+
+/// Comparable key for `X.Y.Z` semver strings (`1.10.0 > 1.2.0 > 1.0.0`).
+pub fn semver_tuple(version: &str) -> (u64, u64, u64) {
+    let mut parts = version.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
 
 /// A pack compiled into the binary (`assets/themes/builtin/`, built by
 /// `assets/themes/build-builtin.py`; all CC0-1.0).
@@ -115,6 +140,18 @@ pub struct ThemeEntry {
 }
 
 impl ThemeEntry {
+    /// Distinct installation key: `"<id>"` for unshadowed built-ins,
+    /// `"<id>@<version>"` for installed packages so multiple versions coexist
+    /// without overwriting a user's selected version.
+    pub fn install_id(&self) -> String {
+        match self.origin {
+            Origin::Builtin => self.id.clone(),
+            Origin::Installed | Origin::InstalledOverBuiltin => {
+                install_key(&self.id, &self.version)
+            }
+        }
+    }
+
     pub fn from_manifest(m: &Manifest, origin: Origin) -> Self {
         let swatch = |v: &super::pack::Variant| Swatch {
             background: v.colors.background.clone(),
@@ -227,37 +264,137 @@ impl ThemeStore {
         Self { dir }
     }
 
-    fn installed_dir(&self, id: &str) -> Option<PathBuf> {
+    fn versioned_dir(&self, id: &str, version: &str) -> Option<PathBuf> {
+        (is_identifier(id) && is_semver(version)).then(|| self.dir.join(install_key(id, version)))
+    }
+
+    fn legacy_dir(&self, id: &str) -> Option<PathBuf> {
         is_identifier(id).then(|| self.dir.join(id))
     }
 
-    pub fn is_installed(&self, id: &str) -> bool {
-        self.installed_dir(id)
-            .is_some_and(|d| d.join(MANIFEST_FILE).is_file())
-    }
-
-    fn installed_manifest(&self, id: &str) -> anyhow::Result<Manifest> {
-        let dir = self
-            .installed_dir(id)
-            .ok_or_else(|| anyhow::anyhow!("not a theme id: {id}"))?;
+    fn read_manifest_in(
+        dir: &Path,
+        expected_id: &str,
+        expected_ver: Option<&str>,
+    ) -> anyhow::Result<Manifest> {
         let bytes = read_bounded(&dir.join(MANIFEST_FILE), MANIFEST_BYTES as u64)?;
         let manifest = parse_manifest(&bytes)?;
         anyhow::ensure!(
-            manifest.id == id,
+            manifest.id == expected_id,
             "{} holds theme {}",
             dir.display(),
             manifest.id
         );
+        if let Some(ver) = expected_ver {
+            anyhow::ensure!(
+                manifest.version == ver,
+                "{} holds version {} instead of {ver}",
+                dir.display(),
+                manifest.version
+            );
+        }
         Ok(manifest)
     }
 
-    /// The theme `id`, installed first, else built-in.
-    pub fn load(&self, id: &str) -> anyhow::Result<Loaded> {
-        if self.is_installed(id) {
-            let manifest = self.installed_manifest(id)?;
+    fn installed_dirs_for_id(&self, id: &str) -> Vec<(String, PathBuf, Manifest)> {
+        if !is_identifier(id) {
+            return Vec::new();
+        }
+        let mut found: BTreeMap<String, (PathBuf, Manifest)> = BTreeMap::new();
+        if let Some(legacy) = self.legacy_dir(id) {
+            if legacy.join(MANIFEST_FILE).is_file() {
+                if let Ok(m) = Self::read_manifest_in(&legacy, id, None) {
+                    found.insert(m.version.clone(), (legacy, m));
+                }
+            }
+        }
+        let prefix = format!("{id}@");
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some(ver) = name.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if !is_semver(ver) {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.join(MANIFEST_FILE).is_file() {
+                    continue;
+                }
+                if let Ok(m) = Self::read_manifest_in(&path, id, Some(ver)) {
+                    // Versioned `<id>@<version>` supersedes a legacy `<id>` of the same version.
+                    found.insert(m.version.clone(), (path, m));
+                }
+            }
+        }
+        let mut out: Vec<(String, PathBuf, Manifest)> = found
+            .into_iter()
+            .map(|(ver, (dir, m))| (ver, dir, m))
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(semver_tuple(&a.0)));
+        out
+    }
+
+    pub fn is_installed(&self, selector: &str) -> bool {
+        let Some((id, ver)) = split_install_key(selector) else {
+            return false;
+        };
+        match ver {
+            Some(v) => {
+                self.versioned_dir(id, v)
+                    .is_some_and(|d| d.join(MANIFEST_FILE).is_file())
+                    || self.legacy_dir(id).is_some_and(|d| {
+                        d.join(MANIFEST_FILE).is_file()
+                            && Self::read_manifest_in(&d, id, Some(v)).is_ok()
+                    })
+            }
+            None => !self.installed_dirs_for_id(id).is_empty(),
+        }
+    }
+
+    /// The theme `selector` (`"<id>@<version>"` or bare `"<id>"`), installed first, else built-in.
+    pub fn load(&self, selector: &str) -> anyhow::Result<Loaded> {
+        let (id, ver) = split_install_key(selector)
+            .ok_or_else(|| anyhow::anyhow!("not a theme id: {selector}"))?;
+        if let Some(v) = ver {
+            if let Some(dir) = self.versioned_dir(id, v) {
+                if dir.join(MANIFEST_FILE).is_file() {
+                    let manifest = Self::read_manifest_in(&dir, id, Some(v))?;
+                    return Ok(Loaded::Installed {
+                        manifest: Arc::new(manifest),
+                        dir,
+                    });
+                }
+            }
+            if let Some(legacy) = self.legacy_dir(id) {
+                if legacy.join(MANIFEST_FILE).is_file() {
+                    if let Ok(manifest) = Self::read_manifest_in(&legacy, id, Some(v)) {
+                        return Ok(Loaded::Installed {
+                            manifest: Arc::new(manifest),
+                            dir: legacy,
+                        });
+                    }
+                }
+            }
+            if let Some(pack) = builtin(id).filter(|p| p.manifest.version == v) {
+                return Ok(Loaded::Builtin(pack));
+            }
+            anyhow::bail!("theme {selector} is not installed");
+        }
+        if let Some(legacy) = self.legacy_dir(id) {
+            if legacy.join(MANIFEST_FILE).is_file() {
+                let manifest = Self::read_manifest_in(&legacy, id, None)?;
+                return Ok(Loaded::Installed {
+                    manifest: Arc::new(manifest),
+                    dir: legacy,
+                });
+            }
+        }
+        if let Some((_, dir, manifest)) = self.installed_dirs_for_id(id).into_iter().next() {
             return Ok(Loaded::Installed {
                 manifest: Arc::new(manifest),
-                dir: self.dir.join(id),
+                dir,
             });
         }
         builtin(id)
@@ -265,51 +402,119 @@ impl ThemeStore {
             .ok_or_else(|| anyhow::anyhow!("theme {id} is not installed"))
     }
 
-    /// Every theme: built-ins in their order, then installed ones by name.
+    /// Every theme: built-ins in their order, then installed ones by name and
+    /// semver descending (preserving multiple versions of the same theme ID).
     /// An installed directory that no longer reads is skipped with a warning.
     pub fn list(&self) -> Vec<ThemeEntry> {
-        let mut installed: BTreeMap<String, Manifest> = BTreeMap::new();
+        let mut installed: BTreeMap<(String, String), Manifest> = BTreeMap::new();
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
-                let id = entry.file_name().to_string_lossy().to_string();
-                if !is_identifier(&id) || !self.is_installed(&id) {
+                let dir_name = entry.file_name().to_string_lossy().to_string();
+                let path = entry.path();
+                if !path.join(MANIFEST_FILE).is_file() {
                     continue;
                 }
-                match self.installed_manifest(&id) {
+                let Some((id, ver_opt)) = split_install_key(&dir_name) else {
+                    continue;
+                };
+                match Self::read_manifest_in(&path, id, ver_opt) {
                     Ok(m) => {
-                        installed.insert(id, m);
+                        let key = (m.id.clone(), m.version.clone());
+                        if ver_opt.is_some() || !installed.contains_key(&key) {
+                            installed.insert(key, m);
+                        }
                     }
-                    Err(err) => tracing::warn!(id, "installed theme skipped: {err:#}"),
+                    Err(err) => tracing::warn!(dir = %dir_name, "installed theme skipped: {err:#}"),
                 }
             }
         }
         let mut list = Vec::new();
         for b in BUILTIN {
-            if let Some(m) = installed.remove(b.id) {
-                list.push(ThemeEntry::from_manifest(&m, Origin::InstalledOverBuiltin));
-            } else if let Some(pack) = builtin(b.id) {
-                list.push(ThemeEntry::from_manifest(&pack.manifest, Origin::Builtin));
+            if let Some(pack) = builtin(b.id) {
+                // Any installed copy of a built-in's ID (e.g. a newer download
+                // of `cover-courier`) shadows the built-in with its highest
+                // installed version (`InstalledOverBuiltin`), while retaining
+                // any additional historical installed versions in `rest`.
+                let newest_for_builtin = installed
+                    .keys()
+                    .filter(|(id, _)| id == b.id)
+                    .max_by_key(|(_, ver)| semver_tuple(ver))
+                    .cloned();
+                if let Some(shadow_key) = newest_for_builtin {
+                    if let Some(m) = installed.remove(&shadow_key) {
+                        list.push(ThemeEntry::from_manifest(&m, Origin::InstalledOverBuiltin));
+                    }
+                } else {
+                    list.push(ThemeEntry::from_manifest(&pack.manifest, Origin::Builtin));
+                }
             }
         }
         let mut rest: Vec<ThemeEntry> = installed
-            .values()
-            .map(|m| ThemeEntry::from_manifest(m, Origin::Installed))
+            .into_values()
+            .map(|m| ThemeEntry::from_manifest(&m, Origin::Installed))
             .collect();
-        rest.sort_by_key(|e| e.name.to_lowercase());
+        rest.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| semver_tuple(&b.version).cmp(&semver_tuple(&a.version)))
+        });
         list.extend(rest);
         list
     }
 
-    /// Install `pack` as `<dir>/<id>`, replacing an installed copy atomically.
+    /// Install `pack` as `<dir>/<id>@<version>`, replacing a same-version local
+    /// copy atomically while preserving any other installed versions of `<id>`.
+    #[cfg(test)]
     pub fn install(&self, pack: &ThemePack) -> anyhow::Result<()> {
+        self.install_with_digest(pack, None, None)
+    }
+
+    /// Install `pack` keyed by `manifest.id@manifest.version`.
+    /// When `<id>@<version>` was previously installed with a verified catalogue
+    /// SHA-256 (`.published-sha256`), a re-install or local import with a
+    /// different package SHA-256 is refused so immutable published versions
+    /// cannot be silently mutated in place.
+    pub fn install_with_digest(
+        &self,
+        pack: &ThemePack,
+        package_sha256: Option<&str>,
+        published_sha256: Option<&str>,
+    ) -> anyhow::Result<()> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = &pack.manifest.id;
+        let version = &pack.manifest.version;
         let target = self
-            .installed_dir(id)
-            .ok_or_else(|| anyhow::anyhow!("not a theme id: {id}"))?;
+            .versioned_dir(id, version)
+            .ok_or_else(|| anyhow::anyhow!("not a valid theme id@version: {id}@{version}"))?;
+        let recorded_published_sha = [Some(target.as_path()), self.legacy_dir(id).as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|d| {
+                let same_ver = d.join(MANIFEST_FILE).is_file()
+                    && Self::read_manifest_in(d, id, Some(version)).is_ok();
+                if !same_ver {
+                    return None;
+                }
+                std::fs::read_to_string(d.join(PUBLISHED_SHA_FILE))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(ref existing_sha) = recorded_published_sha {
+            let incoming = published_sha256.or(package_sha256);
+            if let Some(incoming_sha) = incoming {
+                anyhow::ensure!(
+                    incoming_sha == existing_sha,
+                    "version {version} of {id} is already installed from the published catalogue with a different checksum; bump version in theme.json for new changes"
+                );
+            }
+        }
+        let effective_published_sha = published_sha256.or(recorded_published_sha.as_deref());
         std::fs::create_dir_all(&self.dir)?;
         let unique = format!(
-            "{id}-{}-{}",
+            "{id}-{version}-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
@@ -317,6 +522,9 @@ impl ThemeStore {
         let result = (|| -> anyhow::Result<()> {
             std::fs::create_dir_all(tmp.join("assets"))?;
             write_synced(&tmp.join(MANIFEST_FILE), &pack.manifest_json)?;
+            if let Some(sha) = effective_published_sha {
+                write_synced(&tmp.join(PUBLISHED_SHA_FILE), sha.as_bytes())?;
+            }
             for (asset_id, asset) in &pack.manifest.assets {
                 let (Some(path), Some(bytes)) = (&asset.path, pack.assets.get(asset_id)) else {
                     anyhow::bail!("asset {asset_id} has no bytes");
@@ -334,23 +542,62 @@ impl ThemeStore {
             } else {
                 std::fs::rename(&tmp, &target)?;
             }
+            // Migrate a legacy unversioned `<dir>/<id>` only if it held this exact
+            // same version; older versions in `<dir>/<id>` stay untouched.
+            if let Some(legacy) = self.legacy_dir(id) {
+                if legacy != target
+                    && legacy.join(MANIFEST_FILE).is_file()
+                    && Self::read_manifest_in(&legacy, id, Some(version)).is_ok()
+                {
+                    let _ = std::fs::remove_dir_all(&legacy);
+                }
+            }
             Ok(())
         })();
         if result.is_err() {
             let _ = std::fs::remove_dir_all(&tmp);
         }
-        result.map_err(|err| anyhow::anyhow!("could not install {id}: {err:#}"))
+        result.map_err(|err| anyhow::anyhow!("could not install {id}@{version}: {err:#}"))
     }
 
-    /// Remove an installed theme. A built-in (not shadowed) cannot be.
-    pub fn remove(&self, id: &str) -> anyhow::Result<()> {
-        if !self.is_installed(id) {
-            anyhow::bail!("{id} is built in and cannot be removed");
-        }
-        let target = self.dir.join(id);
+    /// Remove an installed theme version (`"<id>@<version>"` or bare `"<id>"`).
+    /// A built-in (not shadowed) cannot be.
+    pub fn remove(&self, selector: &str) -> anyhow::Result<()> {
+        let Some((id, ver)) = split_install_key(selector) else {
+            anyhow::bail!("not a theme id: {selector}");
+        };
+        let target = match ver {
+            Some(v) => {
+                let vdir = self.versioned_dir(id, v);
+                if let Some(d) = vdir.filter(|d| d.join(MANIFEST_FILE).is_file()) {
+                    d
+                } else if let Some(legacy) = self.legacy_dir(id).filter(|d| {
+                    d.join(MANIFEST_FILE).is_file()
+                        && Self::read_manifest_in(d, id, Some(v)).is_ok()
+                }) {
+                    legacy
+                } else {
+                    anyhow::bail!("{selector} is built in and cannot be removed");
+                }
+            }
+            None => {
+                if let Some(legacy) = self
+                    .legacy_dir(id)
+                    .filter(|d| d.join(MANIFEST_FILE).is_file())
+                {
+                    legacy
+                } else if let Some((_, dir, _)) = self.installed_dirs_for_id(id).into_iter().next()
+                {
+                    dir
+                } else {
+                    anyhow::bail!("{id} is built in and cannot be removed");
+                }
+            }
+        };
+        let safe_tag = selector.replace('@', "-");
         let old = self
             .dir
-            .join(format!(".old-{id}-{}-rm", std::process::id()));
+            .join(format!(".old-{safe_tag}-{}-rm", std::process::id()));
         std::fs::rename(&target, &old)?;
         std::fs::remove_dir_all(&old)?;
         Ok(())
@@ -412,14 +659,15 @@ mod tests {
         assert_eq!(loaded.manifest().id, "demo-one");
         assert!(loaded.preview().is_some());
 
-        // Reinstall replaces in place and leaves nothing beside it.
+        // Reinstall of the same id@version replaces in place and leaves nothing beside it.
+        let expected_dir = format!("demo-one@{}", pack.manifest.version);
         store.install(&pack).unwrap();
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
-        assert_eq!(names, ["demo-one"]);
+        assert_eq!(names, [expected_dir]);
 
         store.remove("demo-one").unwrap();
         assert!(!store.is_installed("demo-one"));
@@ -461,8 +709,14 @@ mod tests {
             &[("theme.json", &manifest), ("assets/preview.png", &png)],
             false,
         );
-        store.install(&unpack(&bytes).unwrap()).unwrap();
-        std::fs::write(dir.join("demo-two/assets/preview.png"), b"swapped").unwrap();
+        let unpacked = unpack(&bytes).unwrap();
+        let ver_dir = format!("demo-two@{}", unpacked.manifest.version);
+        store.install(&unpacked).unwrap();
+        std::fs::write(
+            dir.join(format!("{ver_dir}/assets/preview.png")),
+            b"swapped",
+        )
+        .unwrap();
         let loaded = store.load("demo-two").unwrap();
         assert!(loaded.asset("preview").is_err());
         assert!(loaded.preview().is_none());
@@ -478,6 +732,94 @@ mod tests {
         let store = ThemeStore::open(dir.clone());
         assert!(!dir.join(".tmp-demo-1-0").exists());
         assert_eq!(store.list().len(), BUILTIN.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiple_versions_coexist_and_published_checksums_remain_immutable() {
+        use sha2::Digest as _;
+        let dir = scratch("multiver");
+        let store = ThemeStore::open(dir.clone());
+
+        let make_ver_pkg = |id: &str, ver: &str, desc: &str| -> (Vec<u8>, String) {
+            let png = crate::theme::pack::tests::png();
+            let mut m: serde_json::Value =
+                serde_json::from_slice(&crate::theme::pack::tests::manifest_with_preview(id, None))
+                    .unwrap();
+            m["version"] = serde_json::json!(ver);
+            m["description"] = serde_json::json!(desc);
+            let m_bytes = serde_json::to_vec(&m).unwrap();
+            let pkg = crate::theme::pack::tests::zip(
+                &[("theme.json", &m_bytes), ("assets/preview.png", &png)],
+                false,
+            );
+            let sha = hex::encode(sha2::Sha256::digest(&pkg));
+            (pkg, sha)
+        };
+
+        // 1. Install v1.0.0 as a verified published release, then import v1.1.0 locally:
+        // both remain installed, selectable by `id@version`, and v1.0.0 is never overwritten!
+        let (pkg_100, sha_100) = make_ver_pkg("neon-relay", "1.0.0", "First release");
+        store
+            .install_with_digest(&unpack(&pkg_100).unwrap(), Some(&sha_100), Some(&sha_100))
+            .unwrap();
+
+        let (pkg_110_a, sha_110_a) = make_ver_pkg("neon-relay", "1.1.0", "Draft A");
+        store
+            .install_with_digest(&unpack(&pkg_110_a).unwrap(), Some(&sha_110_a), None)
+            .unwrap();
+
+        let entries: Vec<_> = store
+            .list()
+            .into_iter()
+            .filter(|e| e.id == "neon-relay")
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].install_id(), "neon-relay@1.1.0");
+        assert_eq!(entries[1].install_id(), "neon-relay@1.0.0");
+
+        let v100 = store.load("neon-relay@1.0.0").unwrap();
+        assert_eq!(
+            v100.manifest().description.as_deref(),
+            Some("First release")
+        );
+
+        // 2. Local author re-importing unverified v1.1.0 with updated description replaces v1.1.0 in place.
+        let (pkg_110_b, sha_110_b) = make_ver_pkg("neon-relay", "1.1.0", "Draft B");
+        store
+            .install_with_digest(&unpack(&pkg_110_b).unwrap(), Some(&sha_110_b), None)
+            .unwrap();
+        assert_eq!(
+            store
+                .load("neon-relay@1.1.0")
+                .unwrap()
+                .manifest()
+                .description
+                .as_deref(),
+            Some("Draft B")
+        );
+
+        // 3. Attempting to overwrite immutable published v1.0.0 with altered bytes is refused!
+        let (pkg_100_mutated, sha_100_mutated) =
+            make_ver_pkg("neon-relay", "1.0.0", "Tampered 1.0.0");
+        let err = store
+            .install_with_digest(
+                &unpack(&pkg_100_mutated).unwrap(),
+                Some(&sha_100_mutated),
+                None,
+            )
+            .expect_err("published version must refuse conflicting checksum");
+        assert!(format!("{err:#}").contains("different checksum"), "{err:#}");
+        assert_eq!(
+            store
+                .load("neon-relay@1.0.0")
+                .unwrap()
+                .manifest()
+                .description
+                .as_deref(),
+            Some("First release")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

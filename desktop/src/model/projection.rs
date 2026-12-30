@@ -1376,6 +1376,7 @@ impl Core {
                     | Command::PairComputerToken { .. }
                     | Command::Voice(_)
                     | Command::ThemeRefresh
+                    | Command::ThemeHistory(_)
                     | Command::ThemeInstall(_)
                     | Command::ThemeRemove(_)
                     | Command::ThemeApply(..)
@@ -1387,6 +1388,7 @@ impl Core {
                     | Command::InstallDesktopUpdate(_)
                     | Command::CheckDesktopUpdate
                     | Command::CheckDesktopUpdateFresh
+                    | Command::LoadBotAvatarCatalog
                     | Command::RefreshLocalPairings
                     | Command::RefreshLocalGatewayControl
                     | Command::RunLocalGatewayControl(_)
@@ -1541,7 +1543,12 @@ impl Core {
             }
             Command::ReadDetail(asid) => {
                 let mut read = match self.hub.peek(&asid).await {
-                    Ok(Some(snapshot)) => Ok(snapshot),
+                    Ok(Some(snapshot))
+                        if !snapshot.timeline.is_empty()
+                            || snapshot.earlier_exhausted.is_some() =>
+                    {
+                        Ok(snapshot)
+                    }
                     _ => self.hub.snapshot(&asid).await,
                 };
                 if let Ok(ref mut snapshot) = read {
@@ -1624,19 +1631,7 @@ impl Core {
                 let result = match self.remote_gateway_for(&computer) {
                     Ok(hub) => hub.read_presented_file(&computer, &path).await,
                     Err(_) => match self.hub.present_peer_file(&computer, &path).await {
-                        Ok(asset) => match self
-                            .hub
-                            .peer_asset_bytes_within(&computer, &asset.id, None)
-                            .await
-                        {
-                            Ok(bytes) => Ok(crate::hub::RemoteFile {
-                                name: asset.name,
-                                mime: asset.mime,
-                                size: asset.size,
-                                bytes,
-                            }),
-                            Err(err) => Err(err),
-                        },
+                        Ok(asset) => self.hub.read_peer_asset_file(&computer, &asset).await,
                         Err(err) => Err(err),
                     },
                 };
@@ -1870,6 +1865,7 @@ impl Core {
             },
             Command::Compose(command) => self.compose(command).await,
             command @ (Command::ThemeRefresh
+            | Command::ThemeHistory(_)
             | Command::ThemeInstall(_)
             | Command::ThemeRemove(_)
             | Command::ThemeApply(..)
@@ -2496,6 +2492,12 @@ impl Core {
                         let _ = core.auto_check_and_update_local_gateway(true).await;
                     });
                 }
+            }
+            Command::LoadBotAvatarCatalog => {
+                let res = crate::ui::orchestration::bot_presets::load_remote_catalog().await;
+                self.inbox.push(Update::Ui(
+                    crate::model::inbox::UiAction::BotAvatarCatalogLoaded(res),
+                ));
             }
             Command::CheckGatewayUpdate => {
                 let is_local = crate::hub::is_local_connection();

@@ -1173,9 +1173,10 @@ pub(crate) async fn waited(state: &AppState, by: &TaskPrincipal, view: &TaskView
 }
 
 /// Mark Bot task `view` as heard in its run when the run's Lead explicitly
-/// reads its result/status/report/changes via `tasks.read` (including after
-/// the Lead's run token was healed or downgraded to runtime while the Lead
-/// session still leads `run`).
+/// reads its result/status/report/changes via `tasks.read` or receives its
+/// `[Muqun task update]` notice (including after the Lead's run token was
+/// healed, rotated, or downgraded to runtime while the Lead session still
+/// leads `run`).
 pub(crate) async fn heard_by_lead_read(state: &AppState, view: &TaskView) {
     if !is_turn_end(view.state) {
         return;
@@ -1184,8 +1185,7 @@ pub(crate) async fn heard_by_lead_read(state: &AppState, view: &TaskView) {
     let Some((run, task)) = run_and_task(state, &id).await else {
         return;
     };
-    let lead = run.task_id.as_deref();
-    if lead.is_none() || task.parent.as_ref().map(|p| p.0.as_str()) != lead {
+    if run.task_id.is_none() && run.state.lead_task_id.is_none() {
         return;
     }
     if role_of(&run, &task) != Some(Role::Bot) {

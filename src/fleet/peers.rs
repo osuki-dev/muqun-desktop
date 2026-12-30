@@ -171,29 +171,66 @@ pub(crate) trait PeerStore: Send + Sync {
     ) -> TaskFuture<'a, ()>;
 }
 
+/// Which segment of a peer link is healthy, slow, or broken, exposed in
+/// `fleet.list` and `fleet.describe` so callers can tell a busy compiling
+/// machine apart from a dead tunnel or revoked token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PeerLinkStage {
+    Healthy,
+    DegradedSlow,
+    HttpTimeout,
+    ConnectFailed,
+    SocketDisconnected,
+    Unauthorized,
+    Unchecked,
+}
+
 /// When each peer last answered, in memory: written by [`PeerService`],
 /// read (from Task G3) by the task service to present mirrors without a
 /// store round trip.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct PresenceEntry {
     last_seen_ms: Option<u64>,
     down_since_ms: Option<u64>,
+    stage: Option<PeerLinkStage>,
+    last_error: Option<String>,
+    timeout_strikes: u8,
 }
 
+const SLOW_PROBE_WARN_MS: u64 = 3_000;
+
 /// With each, whether it is known to be down right now (its task socket
-/// closed, a call to it failed): unreachable at once, whatever its last
-/// answer says, until it answers again.
+/// closed and HTTP failed, or a call to it failed): unreachable at once,
+/// whatever its last answer says, until it answers again.
 #[derive(Default)]
 pub(crate) struct PeerPresence(RwLock<HashMap<String, PresenceEntry>>);
 
 impl PeerPresence {
     pub(crate) fn seen(&self, peer_id: &str, at_ms: Option<u64>) {
+        self.seen_with_rtt(peer_id, at_ms, None);
+    }
+
+    pub(crate) fn seen_with_rtt(&self, peer_id: &str, at_ms: Option<u64>, rtt_ms: Option<u64>) {
         if let Ok(mut map) = self.0.write() {
+            let (stage, last_error) = match rtt_ms {
+                Some(ms) if ms >= SLOW_PROBE_WARN_MS => (
+                    Some(PeerLinkStage::DegradedSlow),
+                    Some(format!(
+                        "answered slowly ({ms} ms; machine may be under heavy load)"
+                    )),
+                ),
+                _ if at_ms.is_some() => (Some(PeerLinkStage::Healthy), None),
+                _ => (None, None),
+            };
             map.insert(
                 peer_id.to_owned(),
                 PresenceEntry {
                     last_seen_ms: at_ms,
                     down_since_ms: None,
+                    stage,
+                    last_error,
+                    timeout_strikes: 0,
                 },
             );
         }
@@ -207,6 +244,56 @@ impl PeerPresence {
             if entry.down_since_ms.is_none() {
                 entry.down_since_ms = Some(now);
             }
+            if !matches!(
+                entry.stage,
+                Some(PeerLinkStage::ConnectFailed | PeerLinkStage::HttpTimeout)
+            ) {
+                entry.stage = Some(PeerLinkStage::ConnectFailed);
+            }
+        }
+    }
+
+    pub(crate) fn down_with(&self, peer_id: &str, stage: PeerLinkStage, detail: String) {
+        let now = now_ms();
+        if let Ok(mut map) = self.0.write() {
+            let entry = map.entry(peer_id.to_owned()).or_default();
+            if entry.down_since_ms.is_none() {
+                entry.down_since_ms = Some(now);
+            }
+            entry.stage = Some(stage);
+            entry.last_error = Some(detail);
+            if stage == PeerLinkStage::HttpTimeout {
+                entry.timeout_strikes = entry.timeout_strikes.saturating_add(1);
+            }
+        }
+    }
+
+    /// Record a first HTTP probe timeout on a recently active peer without
+    /// immediately flipping it offline, so one build-load stall does not block
+    /// the next business call or flash `offline` in `fleet.list`.
+    pub(crate) fn note_transient_timeout(&self, peer_id: &str, detail: String) -> u8 {
+        if let Ok(mut map) = self.0.write() {
+            let entry = map.entry(peer_id.to_owned()).or_default();
+            entry.timeout_strikes = entry.timeout_strikes.saturating_add(1);
+            if entry.down_since_ms.is_none() {
+                entry.stage = Some(PeerLinkStage::DegradedSlow);
+            }
+            entry.last_error = Some(detail);
+            entry.timeout_strikes
+        } else {
+            1
+        }
+    }
+
+    /// Record that the live `/api/ws` task stream dropped so the next check
+    /// probes HTTP immediately rather than blindly marking the peer offline.
+    pub(crate) fn socket_disconnected(&self, peer_id: &str) {
+        if let Ok(mut map) = self.0.write() {
+            let entry = map.entry(peer_id.to_owned()).or_default();
+            if entry.down_since_ms.is_none() {
+                entry.stage = Some(PeerLinkStage::SocketDisconnected);
+                entry.last_error = Some("live task WebSocket disconnected; reconnecting".into());
+            }
         }
     }
 
@@ -215,6 +302,20 @@ impl PeerPresence {
             .read()
             .ok()
             .and_then(|map| map.get(peer_id).map(|entry| entry.down_since_ms.is_some()))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn needs_recheck(&self, peer_id: &str) -> bool {
+        self.0
+            .read()
+            .ok()
+            .and_then(|map| {
+                map.get(peer_id).map(|entry| {
+                    entry.down_since_ms.is_some()
+                        || entry.stage == Some(PeerLinkStage::SocketDisconnected)
+                        || entry.timeout_strikes > 0
+                })
+            })
             .unwrap_or(false)
     }
 
@@ -230,12 +331,47 @@ impl PeerPresence {
             .0
             .read()
             .ok()
-            .and_then(|map| map.get(peer_id).copied())
+            .and_then(|map| map.get(peer_id).cloned())
             .unwrap_or_default();
         (
             entry.down_since_ms.is_none() && recent(entry.last_seen_ms, now_ms),
             entry.last_seen_ms,
         )
+    }
+
+    pub(crate) fn diagnostics(
+        &self,
+        peer: &Peer,
+        reachable: Option<bool>,
+    ) -> (PeerLinkStage, Option<String>) {
+        if peer.unauthorized {
+            return (
+                PeerLinkStage::Unauthorized,
+                Some("peer rejected this computer's token (401/403)".into()),
+            );
+        }
+        let entry = self
+            .0
+            .read()
+            .ok()
+            .and_then(|map| map.get(&peer.peer_id).cloned())
+            .unwrap_or_default();
+        let stage = match (reachable, entry.stage) {
+            (Some(true), Some(PeerLinkStage::DegradedSlow)) => PeerLinkStage::DegradedSlow,
+            (Some(true), Some(PeerLinkStage::SocketDisconnected)) => {
+                PeerLinkStage::SocketDisconnected
+            }
+            (Some(true), _) => PeerLinkStage::Healthy,
+            (Some(false), Some(PeerLinkStage::HttpTimeout)) => PeerLinkStage::HttpTimeout,
+            (Some(false), Some(PeerLinkStage::ConnectFailed)) => PeerLinkStage::ConnectFailed,
+            (Some(false), _) => PeerLinkStage::ConnectFailed,
+            (None, _) => PeerLinkStage::Unchecked,
+        };
+        let detail = match stage {
+            PeerLinkStage::Healthy | PeerLinkStage::Unchecked => None,
+            _ => entry.last_error,
+        };
+        (stage, detail)
     }
 }
 
@@ -663,7 +799,7 @@ impl PeerService {
                 .pinged_at
                 .lock()
                 .is_ok_and(|at| within(at.get(&peer.peer_id).copied(), now, CHECK_EVERY));
-        if !self.presence.is_down(&peer.peer_id)
+        if !self.presence.needs_recheck(&peer.peer_id)
             && transport_checked
             && peer
                 .last_seen_ms
@@ -674,12 +810,35 @@ impl PeerService {
         let Ok(client) = PeerClient::for_peer_probe(&peer) else {
             return Some(peer);
         };
+        let may_be_busy = recent(peer.last_seen_ms, now)
+            || super::mirror::has_open_mirrors(state, &peer.peer_id).await;
         let needs_negotiate = (peer.transport_key.is_some() && peer.transport_min_version == 1)
             || peer.capabilities.is_empty();
         // Confirm v2 over a read-only probe, then persist before any business
         // request. An unsealed upgrade hint alone can never set the pin.
         let discovered = if needs_negotiate {
-            match tokio::time::timeout(PING_TIMEOUT, client.negotiate()).await {
+            let first = tokio::time::timeout(PING_TIMEOUT, client.negotiate()).await;
+            let negotiated = match first {
+                Ok(Ok(discovered)) => Ok(Ok(discovered)),
+                Ok(Err(PeerError::Unauthorized)) => {
+                    super::mirror::unauthorized(state, &peer.peer_id).await;
+                    return None;
+                }
+                Ok(Err(PeerError::NoAnswer(_))) | Err(_) if may_be_busy => {
+                    match PeerClient::for_peer_busy_probe(&peer) {
+                        Ok(busy_client) => tokio::time::timeout(
+                            super::peer_client::BUSY_PROBE_REQUEST_TIMEOUT,
+                            busy_client.negotiate(),
+                        )
+                        .await
+                        .map_err(|_| ()),
+                        Err(_) => Err(()),
+                    }
+                }
+                Ok(Err(err)) => Ok(Err(err)),
+                Err(_) => Err(()),
+            };
+            match negotiated {
                 Ok(Ok(discovered)) => Some(discovered),
                 Ok(Err(PeerError::Unauthorized)) => {
                     super::mirror::unauthorized(state, &peer.peer_id).await;
@@ -697,7 +856,11 @@ impl PeerService {
             if let Ok(mut at) = self.pinged_at.lock() {
                 at.insert(peer.peer_id.clone(), now_ms());
             }
-            self.presence.down(&peer.peer_id);
+            self.presence.down_with(
+                &peer.peer_id,
+                PeerLinkStage::ConnectFailed,
+                "capability negotiation did not complete".into(),
+            );
             return Some(peer);
         }
         let capabilities = discovered.as_ref().map(|value| value.names.clone());
@@ -721,7 +884,23 @@ impl PeerService {
             self.presence.down(&peer.peer_id);
             return Some(peer);
         };
-        let pinged = tokio::time::timeout(PING_TIMEOUT, client.ping()).await;
+        let started = std::time::Instant::now();
+        let first_ping = tokio::time::timeout(PING_TIMEOUT, client.ping()).await;
+        let pinged = match first_ping {
+            Ok(Err(PeerError::NoAnswer(_))) | Err(_) if may_be_busy => {
+                match PeerClient::for_peer_busy_probe(&peer) {
+                    Ok(busy_client) => tokio::time::timeout(
+                        super::peer_client::BUSY_PROBE_REQUEST_TIMEOUT,
+                        busy_client.ping(),
+                    )
+                    .await
+                    .map_err(|_| ()),
+                    Err(_) => Err(()),
+                }
+            }
+            other => other.map_err(|_| ()),
+        };
+        let rtt_ms = started.elapsed().as_millis() as u64;
         if let Ok(mut at) = self.pinged_at.lock() {
             at.insert(peer.peer_id.clone(), now_ms());
         }
@@ -736,7 +915,8 @@ impl PeerService {
                     tracing::warn!(peer = %peer.peer_id, "failed to record a peer's answer: {error:#}");
                 }
                 let was_down = self.presence.is_down(&peer.peer_id);
-                self.presence.seen(&peer.peer_id, Some(now));
+                self.presence
+                    .seen_with_rtt(&peer.peer_id, Some(now), Some(rtt_ms));
                 if was_down {
                     self.sockets.wake(&peer.peer_id);
                 }
@@ -752,11 +932,77 @@ impl PeerService {
             }
             // It answered, refusing: still reachable.
             Ok(Err(PeerError::Refused { .. })) => Some(peer),
-            // Unreachable at once, not after its last answer ages out.
-            Ok(Err(_)) | Err(_) => {
-                self.presence.down(&peer.peer_id);
+            // TCP connection failed (refused, host unreachable, tunnel down):
+            // unreachable at once.
+            Ok(Err(PeerError::Unreachable(why))) => {
+                self.presence.down_with(
+                    &peer.peer_id,
+                    PeerLinkStage::ConnectFailed,
+                    format!("TCP connect failed ({why})"),
+                );
                 Some(peer)
             }
+            // TCP connected, or HTTP timed out waiting for the Gateway's reply:
+            // give a recently-active peer one transient timeout strike before
+            // flipping it offline, so a heavy compilation stall can still
+            // complete via the 60 s business request client.
+            Ok(Err(PeerError::NoAnswer(why))) => {
+                let detail = format!(
+                    "TCP connected, but Muqun Gateway timed out answering HTTP probe ({why}; machine may be under heavy load)"
+                );
+                let now = now_ms();
+                if !self.presence.is_down(&peer.peer_id)
+                    && recent(peer.last_seen_ms, now)
+                    && self
+                        .presence
+                        .note_transient_timeout(&peer.peer_id, detail.clone())
+                        <= 1
+                {
+                    return Some(peer);
+                }
+                self.presence
+                    .down_with(&peer.peer_id, PeerLinkStage::HttpTimeout, detail);
+                Some(peer)
+            }
+            Err(()) => {
+                let detail = "TCP connected, but Muqun Gateway timed out answering HTTP probe (machine may be under heavy load)".to_owned();
+                let now = now_ms();
+                if !self.presence.is_down(&peer.peer_id)
+                    && recent(peer.last_seen_ms, now)
+                    && self
+                        .presence
+                        .note_transient_timeout(&peer.peer_id, detail.clone())
+                        <= 1
+                {
+                    return Some(peer);
+                }
+                self.presence
+                    .down_with(&peer.peer_id, PeerLinkStage::HttpTimeout, detail);
+                Some(peer)
+            }
+        }
+    }
+
+    /// Human-readable diagnostic sentence when `peer` is unreachable, naming
+    /// whether TCP connection failed vs HTTP/Gateway timed out under load.
+    pub(crate) fn unreachable_message(&self, peer: &Peer, now_ms: u64) -> String {
+        let seen_suffix = match peer.last_seen_ms {
+            Some(seen) => {
+                let secs = now_ms.saturating_sub(seen) / 1000;
+                format!(", last seen {secs}s ago")
+            }
+            None => String::new(),
+        };
+        let (stage, detail) = self.presence.diagnostics(peer, Some(false));
+        match (stage, detail) {
+            (PeerLinkStage::HttpTimeout, Some(why)) => {
+                format!("{} did not answer in time ({why}{seen_suffix})", peer.name)
+            }
+            (PeerLinkStage::ConnectFailed, Some(why)) => {
+                format!("{} cannot be reached ({why}{seen_suffix})", peer.name)
+            }
+            (_, Some(why)) => format!("{} cannot be reached ({why}{seen_suffix})", peer.name),
+            _ => format!("{} has not answered in the last 2 minutes", peer.name),
         }
     }
 
@@ -783,6 +1029,13 @@ impl PeerService {
             return peer.manifest.clone();
         };
         let manifest = super::manifest::compact_json(full);
+        if !self
+            .get(&peer.peer_id)
+            .await
+            .is_some_and(|current| current.url == peer.url && !current.unauthorized)
+        {
+            return peer.manifest.clone();
+        }
         let now = now_ms();
         if let Err(error) = self
             .store
@@ -799,6 +1052,14 @@ impl PeerService {
     /// fetched when it was last seen.
     #[cfg(test)]
     pub(crate) async fn store_for_test(&self, peer: Peer) {
+        if self
+            .get(&peer.peer_id)
+            .await
+            .is_some_and(|prev| prev.url != peer.url)
+        {
+            self.sockets.stop(&peer.peer_id);
+            self.drop_memory(&peer.peer_id);
+        }
         if let (Some(_), Some(seen)) = (&peer.manifest, peer.last_seen_ms) {
             self.manifests_at
                 .lock()

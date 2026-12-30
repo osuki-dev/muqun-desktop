@@ -900,6 +900,31 @@ async fn a_busy_session_continues_normally_after_its_run_has_ended() {
 }
 
 #[tokio::test]
+async fn an_unloaded_unknown_status_session_starts_a_new_run_instead_of_routing_plain() {
+    let state = state();
+    let mut lead = with_a_message(
+        FakeAgent::new("antigravity").with_sessions(&[("s1", 1)]),
+        "s1",
+    );
+    lead.scoped = Some(Arc::default());
+    // Unloaded/retired ACP sessions report `Unknown` before their next turn loads them.
+    lead.sessions[0].status = crate::agents::AgentSessionStatus::Unknown;
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+
+    let mut body = routed_body(
+        "retired-acp-followup",
+        "Research mobile push channels and delegate to opencode",
+    );
+    body["asid"] = json!("s1");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["routed"], "run", "{answer}");
+    assert_eq!(run_count(&state).await, 1);
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_scoped_credential_lead_can_lead_even_when_shared_runtime_mcp_is_withheld() {
     let state = state();
     // Reproduce Antigravity / Claude when a retained session withholds the

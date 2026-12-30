@@ -175,7 +175,7 @@ pub(crate) fn spawn_instruction_cleanup(state: AppState) {
 /// - `asid` is not a Named Bot's persistent resident `bot_homes` session;
 /// - `asid` is not the Lead session of any unfinished orchestration run.
 async fn is_disposable_subtask_session(state: &AppState, task: &Task) -> Option<(String, String)> {
-    if !task.state.is_terminal() {
+    if !task.state.is_terminal() || state.tasks.pending_queued_sends(&task.id) > 0 {
         return None;
     }
     let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
@@ -200,6 +200,16 @@ async fn is_disposable_subtask_session(state: &AppState, task: &Task) -> Option<
         crate::orchestration::store::latest_for_caller(&state.db, Some(asid), None).await
     {
         if !crate::orchestration::attention::finished(&run) {
+            return None;
+        }
+    }
+    if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
+        if manager
+            .agent()
+            .get_inbox(asid)
+            .await
+            .is_ok_and(|items| !items.is_empty())
+        {
             return None;
         }
     }
@@ -301,6 +311,11 @@ pub(crate) async fn drop_task_instruction(state: &AppState, binding: &TaskBindin
     };
     if state.tasks.session_has_open_task(asid).await {
         return;
+    }
+    if let Some(latest_id) = state.tasks.latest_task_id_for_session(asid).await {
+        if state.tasks.pending_queued_sends(&latest_id) > 0 {
+            return;
+        }
     }
     let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
         return;
@@ -459,6 +474,7 @@ async fn pass(state: &AppState) -> usize {
                     // refuses them unless `pending_queued_sends > 0`), so skip
                     // calling `get_session` on hundreds of finished Bot rows.
                     if state.tasks.pending_queued_sends(&task.id) == 0
+                        && !state.tasks.has_pending_steered_send(&task.id)
                         && (state.tasks.is_session_detached(asid)
                             || state.tasks.is_delegated_subtask(state, &task).await)
                     {
@@ -472,6 +488,7 @@ async fn pass(state: &AppState) -> usize {
                     if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
                         let since_ms = if task.updated_ms < state.tasks.started_ms()
                             && state.tasks.pending_queued_sends(&task.id) == 0
+                            && !state.tasks.has_pending_steered_send(&task.id)
                         {
                             state.tasks.started_ms()
                         } else {
@@ -738,7 +755,7 @@ async fn unproven_reopen(
     let completed = items.iter().rposition(|item| {
         matches!(&item.part, AgentPart::Tool(call)
             if call.status == ToolCallStatus::Completed
-                && (call.name.ends_with("tasks_complete") || call.name.ends_with("tasks.complete")))
+                && crate::mcp::lineage::tool_call_names(call, "tasks.complete"))
     })?;
     prompt
         .is_none_or(|prompt| prompt < completed)
@@ -1577,6 +1594,7 @@ mod tests {
         let state = test_state("admin", Vec::new());
         let agent = FakeAgent::new("opencode");
         let calls = agent.calls.clone();
+        let inboxes = agent.inboxes.clone();
         state.agent_runtime.attach_for_test(agent.manager()).await;
 
         let parent_id = working(&state, delegation("ses_lead")).await;
@@ -1694,9 +1712,24 @@ mod tests {
             .await
             .unwrap();
         let mut shared_new = delegation("ses_bot_shared");
-        shared_new.parent = Some(parent_id);
+        shared_new.parent = Some(parent_id.clone());
         let _shared_new_id = working(&state, shared_new).await;
         assert!(!release_completed_subtask_session(&state, &shared_old_id).await);
+
+        // 8. Delegated sub-task session with a pending queued prompt in its inbox -> MUST NOT release.
+        inboxes
+            .lock()
+            .unwrap()
+            .insert("ses_bot_queued".into(), vec![json!({"id": "q1"})]);
+        let mut queued_sub = delegation("ses_bot_queued");
+        queued_sub.parent = Some(parent_id);
+        let queued_sub_id = working(&state, queued_sub).await;
+        state
+            .tasks
+            .move_to(&queued_sub_id, change(TaskState::Done))
+            .await
+            .unwrap();
+        assert!(!release_completed_subtask_session(&state, &queued_sub_id).await);
 
         let recorded = calls.lock().unwrap().clone();
         assert_eq!(

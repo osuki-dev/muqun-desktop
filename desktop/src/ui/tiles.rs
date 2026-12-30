@@ -408,8 +408,13 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                 } else {
                     s.agent_name(&info.agent_id)
                 };
+                let tile_identity =
+                    match super::orchestration::bots::bot_for_asid(s, &tile_comp, asid) {
+                        Some(bot) => super::orchestration::bots::bot_avatar_circle(s, k, bot, 16.0),
+                        None => super::agents::mark(&info.agent_id, 14.0, k.dark),
+                    };
                 head = head
-                    .child(super::agents::mark(&info.agent_id, 14.0, k.dark).a11y_hidden())
+                    .child(tile_identity.a11y_hidden())
                     .child(
                         look.legible_text(
                             k,
@@ -715,6 +720,41 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                             );
                         }),
                 );
+            }
+            if tile_comp == s.current_computer() {
+                if let Some(cur_agent) = info_opt.map(|x| x.agent_id.as_str()) {
+                    let handovers = super::orchestration::handover_menu_candidates_for_session(
+                        s,
+                        Some(&a),
+                        cur_agent,
+                    );
+                    if !handovers.is_empty() {
+                        menu = menu
+                            .separator()
+                            .group_label(tr(language, "Continue with another agent"));
+                        for cand in handovers.into_iter().take(4) {
+                            let label =
+                                super::orchestration::handover_role_menu_label(s, &cand.role);
+                            let ho_id = a.clone();
+                            let ho_comp = tile_comp.clone();
+                            let role = cand.role;
+                            menu = menu.item(
+                                MenuItem::new(label)
+                                    .disabled(busy || !cand.routable)
+                                    .on_select(move |s: &mut UiState| {
+                                        s.menu = None;
+                                        s.sync_session_computer(&ho_comp, &ho_id);
+                                        super::orchestration::switch_session_to_role(
+                                            s,
+                                            &ho_id,
+                                            role.clone(),
+                                            super::orchestration::SwitchReasonKind::Manual,
+                                        );
+                                    }),
+                            );
+                        }
+                    }
+                }
             }
             menu =
                 menu.separator()
@@ -1397,7 +1437,13 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
                     s.tile_pick_selected = idx;
                 })
                 .on_press(move |s: &mut UiState| fill_tile_on(s, i, &pick_comp, &asid))
-                .child(super::agents::mark(&info.agent_id, 16.0, s.dark).a11y_hidden())
+                .child(
+                    match super::orchestration::bots::bot_for_asid(s, comp, &info.asid.0) {
+                        Some(bot) => super::orchestration::bots::bot_avatar_circle(s, k, bot, 18.0),
+                        None => super::agents::mark(&info.agent_id, 16.0, s.dark),
+                    }
+                    .a11y_hidden(),
+                )
                 .child(
                     col()
                         .grow(1.0)
@@ -1443,8 +1489,16 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
             s.pending_tile = Some(i);
             s.go(Mode::Home);
         });
-    if let Some(create_glyph) = super::art::themed_glyph(s, "chrome.create", 14.0, k.c.submit_fg) {
-        new_session = new_session.leading(create_glyph);
+    if let Some(create_art) = super::art::action_artwork_sized(
+        s,
+        "home.session-create.artwork",
+        [16.0, 16.0],
+        [72.0, 22.0],
+    )
+    .map(|(el, _)| el)
+    .or_else(|| super::art::themed_glyph(s, "chrome.create", 14.0, k.c.submit_fg))
+    {
+        new_session = new_session.leading(create_art);
     }
     let new_session = new_session.build(k).key(format!("tile-new-{i}"));
 
@@ -1894,6 +1948,9 @@ fn tile(
 }
 
 pub(super) fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
+    if i >= s.tiles.len() {
+        return;
+    }
     let floating = s.tile_layout_mode() == crate::config::TileLayoutMode::Floating
         || s.tiles.get(i).is_some_and(|t| t.popped);
     match d.phase {

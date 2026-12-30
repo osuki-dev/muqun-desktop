@@ -1661,19 +1661,36 @@ fn project_standing(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let personal = account.is_some_and(is_personal_account);
-    let suspended = suspend_state.is_some_and(|state| state != "UNSUSPENDED");
-    if usage.any_exhausted || suspended {
-        let covered = usage.any_exhausted
-            && overage_active
-            && personal
-            && suspend_state == Some("UNSUSPENDED");
-        if covered {
-            (Some(true), Some(false), None)
-        } else {
-            (Some(false), Some(true), Some("quota_exhausted".to_owned()))
-        }
-    } else {
+    // `CREDIT_DEPLETED` only reflects a $0 pay-as-you-go overage wallet and
+    // never blocks an active Nexus subscription while plan windows remain
+    // under 100% (matching Nexus CLI `credit-standing.mjs`).
+    let hard_suspended = suspend_state.is_some_and(|state| {
+        !matches!(
+            state,
+            "UNSUSPENDED" | "CREDIT_DEPLETED" | "SUSPEND_STATE_UNSPECIFIED" | "UNSPECIFIED"
+        )
+    });
+    if hard_suspended {
+        return (
+            Some(false),
+            Some(true),
+            Some("account_suspended".to_owned()),
+        );
+    }
+    if !usage.any_exhausted {
+        return (Some(true), Some(false), None);
+    }
+    let covered_by_overage = overage_active && personal && suspend_state == Some("UNSUSPENDED");
+    if covered_by_overage {
         (Some(true), Some(false), None)
+    } else if overage_active && personal && suspend_state == Some("CREDIT_DEPLETED") {
+        (
+            Some(false),
+            Some(true),
+            Some("credits_exhausted".to_owned()),
+        )
+    } else {
+        (Some(false), Some(true), Some("quota_exhausted".to_owned()))
     }
 }
 
@@ -2082,6 +2099,38 @@ mod tests {
         };
         let active = read_account_limits(Harness::Pi, Some(&ov2)).await.unwrap();
         assert_eq!(active.ordinary_usage_allowed, Some(true));
+
+        // Under-cap Nexus plan with `suspendState: "CREDIT_DEPLETED"` ($0 overage wallet)
+        // MUST remain healthy (`ordinary_usage_allowed == Some(true)`, `spend_control_reached == Some(false)`),
+        // and only report `credits_exhausted` after a plan window actually reaches 100%.
+        let under_cap = project_usage(&json!({
+            "rollingWindow": {"usedPercent": 8.3},
+            "monthly": {"usedPercent": 39.7},
+            "overageStatus": "OVERAGE_STATUS_DISABLED"
+        }))
+        .unwrap();
+        let (allowed, spend_reached, reason) = project_standing(
+            &under_cap,
+            Some(&json!({"suspendState": "CREDIT_DEPLETED", "organization": ""})),
+        );
+        assert_eq!(allowed, Some(true));
+        assert_eq!(spend_reached, Some(false));
+        assert_eq!(reason, None);
+
+        let at_cap_overage_depleted = project_usage(&json!({
+            "rollingWindow": {"usedPercent": 100.0},
+            "monthly": {"usedPercent": 39.7},
+            "overageStatus": "OVERAGE_STATUS_ACTIVE"
+        }))
+        .unwrap();
+        let (allowed2, spend_reached2, reason2) = project_standing(
+            &at_cap_overage_depleted,
+            Some(&json!({"suspendState": "CREDIT_DEPLETED", "organization": ""})),
+        );
+        assert_eq!(allowed2, Some(false));
+        assert_eq!(spend_reached2, Some(true));
+        assert_eq!(reason2.as_deref(), Some("credits_exhausted"));
+
         server.abort();
         server2.abort();
         server3.abort();

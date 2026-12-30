@@ -2669,9 +2669,27 @@ fn quota_exhausted_session_renders_banner_and_switches_to_user_configured_fallba
     );
 
     let k = Kit::neutral(true);
+    while rx.try_recv().is_ok() {}
+    // While the turn is still running (`Busy` / `Retry`), neither the banner nor
+    // a handover call may launch a parallel agent in the same workspace.
+    assert!(
+        session_banner_for(&s, &k, "sess-q1", false).is_none(),
+        "running (Busy) session must not offer a concurrent switch banner"
+    );
+    switch_session_to_fallback(&mut s, "sess-q1");
+    assert!(
+        rx.try_recv().is_err(),
+        "handover must refuse to spawn a second agent while source session is Busy"
+    );
+
+    s.sessions[0].status = AgentSessionStatus::Idle;
+    s.timelines
+        .entry("sess-q1".into())
+        .or_default()
+        .earlier_exhausted = true;
     assert!(
         session_banner_for(&s, &k, "sess-q1", false).is_some(),
-        "quota-exhausted ordinary session must surface 1-click switch banner"
+        "quota-exhausted idle session must surface 1-click switch banner"
     );
 
     switch_session_to_fallback(&mut s, "sess-q1");
@@ -2910,6 +2928,1299 @@ fn model_led_run_suppresses_unused_reviewer_and_recommended_setup_skips_low_quot
     s.orchestration.runs.last_mut().unwrap().coder_summary = concise_excerpt(full_reply_text, 48);
     let recovered = full_or_saved_coder_summary(&s, s.orchestration.runs.last().unwrap());
     assert_eq!(recovered.as_ref(), full_reply_text);
+}
+
+#[test]
+fn sign_in_expired_timeline_overrides_done_shepherd_banner_and_manual_handover_preserves_progress()
+{
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.agents = vec![
+        test_agent("claude", "Claude Code"),
+        test_agent("codex", "Codex"),
+        test_agent("opencode", "OpenCode"),
+        test_agent("cursor", "Cursor"),
+    ];
+    let mut sess = test_session("sess-auth-1", "claude", "Release preflight");
+    sess.directory = Some("/home/dev/Work/myapp".into());
+    sess.status = AgentSessionStatus::Idle;
+    let mut prose_sess = test_session("sess-prose-ok", "claude", "Auth bug discussion");
+    prose_sess.status = AgentSessionStatus::Idle;
+    s.sessions = vec![sess, prose_sess];
+    s.selected = Some("sess-auth-1".into());
+    s.cfg.ui.mao.shepherd_pool = vec![MaoRoleConfig {
+        agent: "codex".into(),
+        model: Some(ModelRef {
+            provider_id: "openai".into(),
+            model_id: "gpt-6.3-astra".into(),
+            variant: Some("high".into()),
+        }),
+        machine: None,
+    }];
+    // Mark cursor exhausted so manual handover excludes it while keeping codex + opencode.
+    s.account_limits.insert(
+        "cursor".into(),
+        Some(serde_json::json!({
+            "status": "available",
+            "observed_at_ms": 1,
+            "ordinary_usage_allowed": false,
+            "limits": []
+        })),
+    );
+
+    // Earlier Shepherd turn on this session finished (`Approved` / `Done`), which previously
+    // masked any subsequent quota or sign-in failure banner when the user kept chatting.
+    s.orchestration.runs = vec![MaoRun {
+        id: "o_done_prev".into(),
+        coder_asid: "sess-auth-1".into(),
+        coder: MaoRole {
+            agent: "claude".into(),
+            model: None,
+            machine: None,
+        },
+        phase: MaoPhase::Approved {
+            round: 1,
+            summary: "Completed, not verified".into(),
+        },
+        updated_ms: 100,
+        ..Default::default()
+    }];
+
+    let user_msg: muqun_gateway::agents::TimelineItem = serde_json::from_value(serde_json::json!({
+        "id": "u-1",
+        "message_id": "mu-1",
+        "role": "user",
+        "part": { "type": "text", "text": "Run pre-merge checks and verify the test suite" },
+        "updated_ms": 101u64,
+        "seq": 1u64,
+    }))
+    .unwrap();
+    let real_progress: muqun_gateway::agents::TimelineItem =
+        serde_json::from_value(serde_json::json!({
+            "id": "a-1",
+            "message_id": "ma-1",
+            "role": "assistant",
+            "part": {
+                "type": "text",
+                "text": "All pre-merge checks passed (8,001 tests, 0 failed); ready to merge."
+            },
+            "updated_ms": 102u64,
+            "seq": 2u64,
+        }))
+        .unwrap();
+    let auth_err: muqun_gateway::agents::TimelineItem = serde_json::from_value(serde_json::json!({
+        "id": "a-2",
+        "message_id": "ma-2",
+        "role": "assistant",
+        "part": {
+            "type": "text",
+            "text": "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again, or use claude setup-token and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs"
+        },
+        "updated_ms": 103u64,
+        "seq": 3u64,
+    }))
+    .unwrap();
+    {
+        let tl = s.timelines.entry("sess-auth-1".into()).or_default();
+        tl.earlier_exhausted = true;
+        tl.replace(vec![user_msg, real_progress, auth_err]);
+    }
+
+    let k = Kit::neutral(true);
+    let normal_prose: muqun_gateway::agents::TimelineItem =
+        serde_json::from_value(serde_json::json!({
+            "id": "p-1",
+            "message_id": "mp-1",
+            "role": "assistant",
+            "part": {
+                "type": "text",
+                "text": "Fixed the quota display and 401 unauthorized handling in auth.rs; all tests pass."
+            },
+            "updated_ms": 99u64,
+            "seq": 1u64,
+        }))
+        .unwrap();
+    s.timelines
+        .entry("sess-prose-ok".into())
+        .or_default()
+        .replace(vec![normal_prose]);
+    assert!(
+        session_banner_for(&s, &k, "sess-prose-ok", false).is_none(),
+        "normal idle assistant prose mentioning quota or 401 must not trigger a switch banner"
+    );
+    assert!(
+        session_banner_for(&s, &k, "sess-auth-1", false).is_some(),
+        "sign-in expired session must render switch banner even over Done Shepherd run"
+    );
+    let (tx_rt, _rx_rt) = crate::model::commands::channel();
+    let mut rt_state = UiState::new(tx_rt);
+    rt_state.cfg = s.cfg.clone();
+    rt_state.agents = s.agents.clone();
+    rt_state.sessions = s.sessions.clone();
+    rt_state.selected = s.selected.clone();
+    rt_state.account_limits = s.account_limits.clone();
+    rt_state.orchestration.runs = s.orchestration.runs.clone();
+    if let Some(tl) = s.timelines.get("sess-auth-1") {
+        rt_state
+            .timelines
+            .entry("sess-auth-1".into())
+            .or_default()
+            .replace(tl.items.clone());
+    }
+    let mut rt = rune::Runtime::new(
+        rt_state,
+        |state: &UiState, _: &mut rune::Cx<UiState>| {
+            let kit = Kit::neutral(true);
+            session_banner_for(state, &kit, "sess-auth-1", false).unwrap_or_else(rune::el)
+        },
+        (960.0, 60.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let keys: Vec<String> = rt.elements().into_iter().filter_map(|n| n.key).collect();
+    assert!(
+        keys.iter().any(|k| k == "mao-quota-switch-banner"),
+        "expected mao-quota-switch-banner over Done Shepherd banner, got {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|k| k == "mao-quota-switch-btn"),
+        "expected 1-click Switch button in banner, got {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k == "mao-banner-phase"),
+        "passive Done Shepherd banner must not mask active sign-in expiry switch banner"
+    );
+
+    let handovers = available_handover_roles(&s, "claude");
+    let handover_agents: Vec<&str> = handovers.iter().map(|r| r.agent.as_str()).collect();
+    assert_eq!(handover_agents, vec!["codex", "opencode"]);
+    assert!(
+        handover_role_menu_label(&s, &handovers[0]).contains("Codex"),
+        "menu label should identify target agent and configured model"
+    );
+
+    // Clicking Switch hands over to Codex with the real assistant progress, not the auth error.
+    switch_session_to_fallback(&mut s, "sess-auth-1");
+    let mut saw_auth_handoff = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Compose(ComposeCommand::Submit {
+            target: Target::New {
+                agent, model, cwd, ..
+            },
+            deliver: Deliver::Prompt(prompt),
+            ..
+        }) = cmd
+        {
+            assert_eq!(agent, "codex");
+            assert_eq!(
+                model.as_ref().map(|m| m.model_id.as_str()),
+                Some("gpt-6.3-astra")
+            );
+            assert_eq!(cwd, PathBuf::from("/home/dev/Work/myapp"));
+            assert!(
+                prompt.contains("lost authentication / sign-in session"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("8,001 tests, 0 failed"), "{prompt}");
+            assert!(
+                !prompt.contains("Failed to authenticate"),
+                "handoff progress must skip trailing auth error lines: {prompt}"
+            );
+            saw_auth_handoff = true;
+        }
+    }
+    assert!(saw_auth_handoff);
+
+    // Manual "Continue with another agent" handover works on any healthy idle session.
+    switch_session_to_role(
+        &mut s,
+        "sess-auth-1",
+        handovers[1].clone(),
+        SwitchReasonKind::Manual,
+    );
+    let mut saw_manual_handoff = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Compose(ComposeCommand::Submit {
+            target: Target::New { agent, .. },
+            deliver: Deliver::Prompt(prompt),
+            ..
+        }) = cmd
+        {
+            assert_eq!(agent, "opencode");
+            assert!(
+                prompt.contains("Handing over this ongoing session from Claude Code to OpenCode."),
+                "{prompt}"
+            );
+            saw_manual_handoff = true;
+        }
+    }
+    assert!(saw_manual_handoff);
+}
+
+#[test]
+fn offscreen_sidebar_handover_loads_timeline_once_and_preserves_original_on_load_error() {
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.agents = vec![
+        test_agent("claude", "Claude Code"),
+        test_agent("codex", "Codex"),
+    ];
+    let mut active_sess = test_session("sess-active", "claude", "Active screen");
+    active_sess.status = AgentSessionStatus::Idle;
+    let mut offscreen_sess = test_session("sess-offscreen", "claude", "Sidebar feature");
+    offscreen_sess.directory = Some("/tmp/offscreen-repo".into());
+    offscreen_sess.status = AgentSessionStatus::Idle;
+    s.sessions = vec![active_sess, offscreen_sess.clone()];
+    s.selected = Some("sess-active".into());
+
+    let codex_role = MaoRole {
+        agent: "codex".into(),
+        model: None,
+        machine: None,
+    };
+    while rx.try_recv().is_ok() {}
+
+    // 1. Triggering handover on an off-screen session whose timeline was evicted
+    //    must read detail first instead of submitting a bare title-only prompt.
+    switch_session_to_role(
+        &mut s,
+        "sess-offscreen",
+        codex_role.clone(),
+        SwitchReasonKind::Manual,
+    );
+    // Duplicate click while loading must not enqueue a second ReadDetail or submit early.
+    switch_session_to_role(
+        &mut s,
+        "sess-offscreen",
+        codex_role.clone(),
+        SwitchReasonKind::Manual,
+    );
+    let mut read_detail_count = 0usize;
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            Command::ReadDetail(asid) if asid.0 == "sess-offscreen" => read_detail_count += 1,
+            other => panic!("unexpected command before timeline loaded: {other:?}"),
+        }
+    }
+    assert_eq!(read_detail_count, 1);
+    assert!(s.orchestration.is_tracked("sess-offscreen"));
+
+    // 2. If loading history fails, notify the user and leave the original session untouched.
+    s.apply_updates(vec![crate::ui::Update::Detail {
+        asid: "sess-offscreen".into(),
+        result: Err("gateway snapshot timeout".into()),
+    }]);
+    assert!(
+        rx.try_recv().is_err(),
+        "failed history load must not submit a partial handover"
+    );
+    assert_eq!(s.selected.as_deref(), Some("sess-active"));
+    assert!(s.orchestration.pending_handover.is_none());
+
+    // 3. Re-requesting handover and receiving the snapshot submits exactly once with full history.
+    switch_session_to_role(
+        &mut s,
+        "sess-offscreen",
+        codex_role,
+        SwitchReasonKind::Manual,
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::ReadDetail(ref id)) if id.0 == "sess-offscreen"
+    ));
+    let snapshot: muqun_gateway::agents::ports::AgentSessionSnapshot =
+        serde_json::from_value(serde_json::json!({
+            "info": offscreen_sess,
+            "timeline": [
+                {
+                    "id": "u1",
+                    "message_id": "mu1",
+                    "role": "user",
+                    "part": { "type": "text", "text": "Implement offscreen parser" },
+                    "updated_ms": 10u64,
+                    "seq": 1u64
+                },
+                {
+                    "id": "a1",
+                    "message_id": "ma1",
+                    "role": "assistant",
+                    "part": { "type": "text", "text": "Lexer done; AST nodes next." },
+                    "updated_ms": 11u64,
+                    "seq": 2u64
+                }
+            ],
+            "permissions": [],
+            "forms": [],
+            "inbox": [],
+            "seq": 2u64,
+            "earlier_exhausted": true
+        }))
+        .unwrap();
+    s.apply_updates(vec![crate::ui::Update::Detail {
+        asid: "sess-offscreen".into(),
+        result: Ok(Box::new(snapshot.clone())),
+    }]);
+    // A duplicate Detail event must be a no-op (single handover submission).
+    s.apply_updates(vec![crate::ui::Update::Detail {
+        asid: "sess-offscreen".into(),
+        result: Ok(Box::new(snapshot)),
+    }]);
+
+    let mut submit_prompts = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Compose(ComposeCommand::Submit {
+            target: Target::New { agent, cwd, .. },
+            deliver: Deliver::Prompt(prompt),
+            ..
+        }) = cmd
+        {
+            assert_eq!(agent, "codex");
+            assert_eq!(cwd, PathBuf::from("/tmp/offscreen-repo"));
+            submit_prompts.push(prompt);
+        }
+    }
+    assert_eq!(
+        submit_prompts.len(),
+        1,
+        "handover must execute once after history loads"
+    );
+    assert!(submit_prompts[0].contains("Implement offscreen parser"));
+    assert!(submit_prompts[0].contains("Lexer done; AST nodes next."));
+}
+
+#[test]
+fn multi_turn_handover_keeps_latest_unanswered_user_request_constraints_and_technical_summary() {
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.agents = vec![
+        test_agent("claude", "Claude Code"),
+        test_agent("codex", "Codex"),
+    ];
+    let mut sess = test_session("sess-mt", "claude", "Shipping workflow");
+    sess.directory = Some("/tmp/shipping-repo".into());
+    sess.status = AgentSessionStatus::Idle;
+    s.sessions = vec![sess];
+    s.selected = Some("sess-mt".into());
+
+    // Turn 1: initial goal -> Turn 2: follow-up constraint + technical summary mentioning
+    // "quota" and "401 unauthorized" AND an error chunk sharing the SAME `message_id` ->
+    // Turn 3: new user instruction that immediately hit sign-in expiry with no valid reply.
+    let items: Vec<muqun_gateway::agents::TimelineItem> = serde_json::from_value(serde_json::json!([
+        {
+            "id": "u-1",
+            "message_id": "mu-1",
+            "role": "user",
+            "part": { "type": "text", "text": "Implement automatic shipping label printing" },
+            "updated_ms": 10u64,
+            "seq": 1u64
+        },
+        {
+            "id": "a-1",
+            "message_id": "ma-1",
+            "role": "assistant",
+            "part": { "type": "text", "text": "Initial batch print driver wired." },
+            "updated_ms": 11u64,
+            "seq": 2u64
+        },
+        {
+            "id": "u-2",
+            "message_id": "mu-2",
+            "role": "user",
+            "part": { "type": "text", "text": "Constraint: do not touch template margins or deploy to production" },
+            "updated_ms": 12u64,
+            "seq": 3u64
+        },
+        {
+            "id": "a-2a",
+            "message_id": "ma-2",
+            "role": "assistant",
+            "part": {
+                "type": "text",
+                "text": "Fixed the quota display and 401 unauthorized handling in auth.rs; 4,556 tests pass."
+            },
+            "updated_ms": 13u64,
+            "seq": 4u64
+        },
+        {
+            "id": "a-2b",
+            "message_id": "ma-2",
+            "role": "assistant",
+            "part": {
+                "type": "text",
+                "text": "You've hit your limit · resets 8pm (Asia/Shanghai)"
+            },
+            "updated_ms": 14u64,
+            "seq": 5u64
+        },
+        {
+            "id": "u-3",
+            "message_id": "mu-3",
+            "role": "user",
+            "part": { "type": "text", "text": "Now merge #205 into main and update the test environment only" },
+            "updated_ms": 15u64,
+            "seq": 6u64
+        },
+        {
+            "id": "a-3",
+            "message_id": "ma-3",
+            "role": "assistant",
+            "part": {
+                "type": "text",
+                "text": "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again"
+            },
+            "updated_ms": 16u64,
+            "seq": 7u64
+        }
+    ]))
+    .unwrap();
+    let tl = s.timelines.entry("sess-mt".into()).or_default();
+    tl.earlier_exhausted = true;
+    tl.replace(items);
+
+    switch_session_to_role(
+        &mut s,
+        "sess-mt",
+        MaoRole {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+        SwitchReasonKind::Auth,
+    );
+
+    let mut prompt_out = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Compose(ComposeCommand::Submit {
+            deliver: Deliver::Prompt(prompt),
+            ..
+        }) = cmd
+        {
+            prompt_out = Some(prompt);
+        }
+    }
+    let prompt = prompt_out.expect("expected handover prompt");
+    assert!(
+        prompt.contains("Implement automatic shipping label printing"),
+        "missing initial goal: {prompt}"
+    );
+    assert!(
+        prompt.contains("Constraint: do not touch template margins or deploy to production"),
+        "missing intermediate user constraint: {prompt}"
+    );
+    assert!(
+        prompt.contains(
+            "Fixed the quota display and 401 unauthorized handling in auth.rs; 4,556 tests pass."
+        ),
+        "technical summary mentioning quota and 401 must be preserved: {prompt}"
+    );
+    assert!(
+        prompt.contains("Now merge #205 into main and update the test environment only"),
+        "missing latest unanswered user request: {prompt}"
+    );
+    assert!(
+        prompt.contains("unanswered"),
+        "latest request without valid assistant reply must be flagged unanswered: {prompt}"
+    );
+    assert!(
+        !prompt.contains("You've hit your limit"),
+        "error chunk sharing same message_id must not be re-concatenated: {prompt}"
+    );
+    assert!(
+        !prompt.contains("Failed to authenticate"),
+        "trailing auth expiry notice must be stripped: {prompt}"
+    );
+}
+
+#[test]
+fn shepherd_handover_preserves_unmodeled_agent_and_routes_or_rejects_remote_machine_targets() {
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.hub_label = "box".into();
+    report(
+        &mut s,
+        "local",
+        &[
+            "agent_orchestration_intake_v1",
+            "agent_orchestration_session_switch_v1",
+            "agent_orchestration_strict_handover_v1",
+        ],
+    );
+    s.agents = vec![
+        test_agent("claude", "Claude Code"),
+        test_agent("codex", "Codex"),
+        test_agent("opencode", "OpenCode"),
+    ];
+    let mut sess = test_session("sess-route-1", "claude", "Cross-agent routing");
+    sess.directory = Some("/tmp/route-repo".into());
+    sess.status = AgentSessionStatus::Idle;
+    s.sessions = vec![sess];
+    s.selected = Some("sess-route-1".into());
+    s.orchestration
+        .enabled_sessions
+        .insert("sess-route-1".into());
+    s.cfg.ui.mao.enabled = true;
+    s.cfg
+        .ui
+        .mao
+        .session_overrides
+        .insert("sess-route-1".into(), true);
+    s.cfg.ui.mao.shepherd_pool = vec![
+        MaoRoleConfig {
+            agent: "codex".into(),
+            model: Some(ModelRef {
+                provider_id: "openai".into(),
+                model_id: "gpt-6.3-astra".into(),
+                variant: Some("high".into()),
+            }),
+            machine: None,
+        },
+        MaoRoleConfig {
+            agent: "claude".into(),
+            model: Some(ModelRef {
+                provider_id: "claude".into(),
+                model_id: "claude-sonnet-4-6".into(),
+                variant: Some("high".into()),
+            }),
+            machine: Some("mini".into()),
+        },
+    ];
+    s.peers = vec![crate::hub::PeerMention {
+        server_id: "peer-mini".into(),
+        name: "mini".into(),
+        reachable: true,
+        revoked: false,
+        current: false,
+        url: None,
+        machine_id: None,
+    }];
+    let tl = s.timelines.entry("sess-route-1".into()).or_default();
+    tl.earlier_exhausted = true;
+
+    // 1. Handing over to an unmodeled extra agent (`opencode`, `model: None`) while Shepherd
+    //    routing is active MUST pass `preferred_coordinator: "opencode"` so Gateway does not
+    //    silently substitute `codex` from `shepherd_pool[0]`.
+    switch_session_to_role(
+        &mut s,
+        "sess-route-1",
+        MaoRole {
+            agent: "opencode".into(),
+            model: None,
+            machine: None,
+        },
+        SwitchReasonKind::Manual,
+    );
+    let mut saw_unmodeled_start = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            request: crate::hub::OrchestrationRequest::Start(body),
+            ..
+        } = cmd
+        {
+            assert_eq!(body["preferred_coordinator"], "opencode", "{body}");
+            assert!(body.get("machine").is_none(), "{body}");
+            saw_unmodeled_start = true;
+        }
+    }
+    assert!(saw_unmodeled_start);
+
+    // 2. Reachable remote candidate (`claude @mini`) is routable in menu and passes `machine: "mini"`.
+    s.timelines
+        .entry("sess-route-1".into())
+        .or_default()
+        .earlier_exhausted = true;
+    let cands = handover_menu_candidates_for_session(&s, Some("sess-route-1"), "claude");
+    let remote_cand = cands
+        .iter()
+        .find(|c| c.role.machine.as_deref() == Some("mini"))
+        .expect("remote pool candidate should appear in handover menu");
+    assert!(remote_cand.routable);
+    assert!(handover_role_menu_label(&s, &remote_cand.role).contains("@mini"));
+
+    switch_session_to_role(
+        &mut s,
+        "sess-route-1",
+        remote_cand.role.clone(),
+        SwitchReasonKind::Manual,
+    );
+    let mut saw_remote_start = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            request: crate::hub::OrchestrationRequest::Start(body),
+            ..
+        } = cmd
+        {
+            assert_eq!(body["preferred_coordinator"], "claude", "{body}");
+            assert_eq!(body["machine"], "mini", "{body}");
+            saw_remote_start = true;
+        }
+    }
+    assert!(saw_remote_start);
+
+    // 3. When the remote peer is unreachable (or unroutable), the menu marks it disabled
+    //    (`routable: false`) and attempting a handover refuses without falling back to local Submit.
+    s.peers[0].reachable = false;
+    let cands_offline = handover_menu_candidates_for_session(&s, Some("sess-route-1"), "claude");
+    let offline_cand = cands_offline
+        .iter()
+        .find(|c| c.role.machine.as_deref() == Some("mini"))
+        .expect("offline remote pool candidate stays visible as disabled");
+    assert!(!offline_cand.routable);
+
+    s.selected = Some("sess-route-1".into());
+    while rx.try_recv().is_ok() {}
+    switch_session_to_role(
+        &mut s,
+        "sess-route-1",
+        offline_cand.role.clone(),
+        SwitchReasonKind::Manual,
+    );
+    if let Ok(cmd) = rx.try_recv() {
+        panic!("unroutable remote handover must never fall back to local dispatch: {cmd:?}");
+    }
+    assert_eq!(s.selected.as_deref(), Some("sess-route-1"));
+}
+
+#[test]
+fn handover_places_routable_candidates_first_and_restores_banner_when_gateway_refuses() {
+    use crate::ui::orchestration::{
+        handover_menu_candidates_for_session, quota_exhausted_banner_for, switch_session_to_role,
+        MaoRole, MaoRoleConfig, SwitchReasonKind,
+    };
+
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.hub_label = "box".into();
+    s.cfg.ui.mao.enabled = true;
+    report(
+        &mut s,
+        "local",
+        &[
+            "agent_orchestration_intake_v1",
+            "agent_orchestration_session_switch_v1",
+            "agent_orchestration_strict_handover_v1",
+        ],
+    );
+    s.agents = vec![
+        test_agent("claude", "Claude Code"),
+        test_agent("codex", "Codex"),
+    ];
+    s.peers = vec![crate::hub::PeerMention {
+        server_id: "peer-mini".into(),
+        name: "mini".into(),
+        reachable: false,
+        revoked: false,
+        current: false,
+        url: None,
+        machine_id: None,
+    }];
+    // Four offline remote entries ahead of local Codex: `.take(4)` in menus
+    // must still include routable local Codex first!
+    s.cfg.ui.mao.shepherd_pool = vec![
+        MaoRoleConfig {
+            agent: "claude".into(),
+            model: None,
+            machine: Some("mini".into()),
+        },
+        MaoRoleConfig {
+            agent: "codex".into(),
+            model: None,
+            machine: Some("mini".into()),
+        },
+        MaoRoleConfig {
+            agent: "opencode".into(),
+            model: None,
+            machine: Some("mini".into()),
+        },
+        MaoRoleConfig {
+            agent: "pi".into(),
+            model: None,
+            machine: Some("mini".into()),
+        },
+        MaoRoleConfig {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+    ];
+
+    let mut sess = test_session("sess-auth-1", "claude", "Verify handover banner recovery");
+    sess.directory = Some("/tmp/handover-repo".into());
+    sess.status = AgentSessionStatus::Idle;
+    s.sessions = vec![sess];
+    s.selected = Some("sess-auth-1".into());
+    s.orchestration
+        .enabled_sessions
+        .insert("sess-auth-1".into());
+    let items: Vec<muqun_gateway::agents::TimelineItem> = serde_json::from_value(serde_json::json!([
+        {
+            "id": "u-1",
+            "message_id": "mu-1",
+            "role": "user",
+            "part": { "type": "text", "text": "Finish parser verification" },
+            "updated_ms": 10u64,
+            "seq": 1u64
+        },
+        {
+            "id": "a-err",
+            "message_id": "ma-err",
+            "role": "assistant",
+            "part": { "type": "text", "text": "Failed to authenticate: this login reached its time limit" },
+            "updated_ms": 20u64,
+            "seq": 2u64
+        }
+    ]))
+    .unwrap();
+    let tl = s.timelines.entry("sess-auth-1".into()).or_default();
+    tl.earlier_exhausted = true;
+    tl.replace(items);
+
+    let top4: Vec<_> = handover_menu_candidates_for_session(&s, Some("sess-auth-1"), "claude")
+        .into_iter()
+        .take(4)
+        .collect();
+    assert!(
+        top4.first()
+            .is_some_and(|c| c.routable && c.role.agent == "codex" && c.role.machine.is_none()),
+        "routable local Codex must appear ahead of offline remote entries: {top4:?}"
+    );
+
+    let k = rune_kit::Kit::neutral(true);
+    assert!(quota_exhausted_banner_for(&s, &k, "sess-auth-1", false).is_some());
+
+    while rx.try_recv().is_ok() {}
+    switch_session_to_role(
+        &mut s,
+        "sess-auth-1",
+        MaoRole {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+        SwitchReasonKind::Auth,
+    );
+    let mut start_ticket = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            ticket,
+            request: crate::hub::OrchestrationRequest::Start(body),
+            ..
+        } = cmd
+        {
+            assert_eq!(body["preferred_coordinator"], "codex", "{body}");
+            assert_eq!(body["strict_preferred_coordinator"], true, "{body}");
+            assert!(body.get("machine").is_none(), "{body}");
+            start_ticket = Some(ticket);
+        }
+    }
+    let ticket = start_ticket.expect("expected Start orchestration request");
+
+    // Simulate Gateway refusing the start: Desktop must return to `sess-auth-1`
+    // without dumping the synthetic handover prompt into Home `start_draft`, and
+    // restore the auth/quota retry banner!
+    s.apply_updates(vec![crate::ui::Update::Orchestration {
+        computer: "local".into(),
+        ticket,
+        result: Err(crate::hub::OrchestrationError {
+            message: "coordinator_unavailable".into(),
+            uncertain: false,
+            unsupported: false,
+        }),
+    }]);
+    assert_eq!(s.selected.as_deref(), Some("sess-auth-1"));
+    assert!(
+        s.start_draft.text.trim().is_empty(),
+        "failed handover must not dump synthetic prompt into Home composer"
+    );
+    assert!(
+        !s.orchestration
+            .dismissed_quota_banners
+            .contains("sess-auth-1"),
+        "failed handover must un-dismiss source session banner"
+    );
+    let reopened = serde_json::from_value(serde_json::json!({
+        "info": s.session_by_id("sess-auth-1").unwrap(),
+        "timeline": [
+            {
+                "id": "u-1",
+                "message_id": "mu-1",
+                "role": "user",
+                "part": { "type": "text", "text": "Finish parser verification" },
+                "updated_ms": 10u64,
+                "seq": 1u64
+            },
+            {
+                "id": "a-err",
+                "message_id": "ma-err",
+                "role": "assistant",
+                "part": { "type": "text", "text": "Failed to authenticate: this login reached its time limit" },
+                "updated_ms": 20u64,
+                "seq": 2u64
+            }
+        ],
+        "permissions": [],
+        "forms": [],
+        "inbox": [],
+        "seq": 2u64,
+        "earlier_exhausted": true
+    }))
+    .unwrap();
+    s.apply_updates(vec![crate::ui::Update::Detail {
+        asid: "sess-auth-1".into(),
+        result: Ok(Box::new(reopened)),
+    }]);
+    assert!(
+        quota_exhausted_banner_for(&s, &k, "sess-auth-1", false).is_some(),
+        "retry banner must be restored when handover start fails"
+    );
+}
+
+#[test]
+fn solo_bot_adoption_keeps_shepherd_off_and_never_elevates_auto_approve_in_either_event_order() {
+    let (tx, _rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.cfg.ui.mao.enabled = true;
+    note_gateway_capabilities(
+        &mut s,
+        "local",
+        1,
+        &[
+            "agent_orchestration_bots_v1".into(),
+            "agent_orchestration_bot_sessions_v1".into(),
+            "agent_orchestration_bot_modes_v1".into(),
+            "agent_orchestration_session_switch_v1".into(),
+        ],
+    );
+
+    // Order 1: StartSolo HTTP response arrives BEFORE SessionSwitch { enabled: false }.
+    s.pending_start = Some(("new-701".into(), 701));
+    gateway::adopt_gateway_solo_session(
+        &mut s,
+        "local",
+        "new-701",
+        701,
+        "solo-asid-1",
+        "claude",
+        Some("/tmp/proj".into()),
+        Some("Quick solo fix"),
+    );
+    assert!(
+        !is_session_mao_enabled(&s, "solo-asid-1"),
+        "StartSolo response arriving first must keep Shepherd OFF"
+    );
+    assert_eq!(
+        s.cfg.ui.mao.session_overrides.get("solo-asid-1"),
+        Some(&false)
+    );
+    assert!(
+        !s.auto_approve.contains_key("solo-asid-1"),
+        "StartSolo must never elevate auto_approve"
+    );
+    prefs::store_session_switch(&mut s, "solo-asid-1", false);
+    assert!(!is_session_mao_enabled(&s, "solo-asid-1"));
+
+    // Order 2: SessionSwitch { enabled: false } arrives BEFORE StartSolo HTTP response,
+    // AND on a background computer (`adopt_elsewhere`) after switching active computer!
+    s.computer_data
+        .insert("mini".into(), crate::ui::ComputerData::default());
+    prefs::store_session_switch(&mut s, "solo-asid-2", false);
+    gateway::adopt_gateway_solo_session(
+        &mut s,
+        "mini",
+        "new-702",
+        702,
+        "solo-asid-2",
+        "claude",
+        Some("/tmp/proj".into()),
+        Some("Remote solo fix"),
+    );
+    assert!(!is_session_mao_enabled(&s, "solo-asid-2"));
+    assert!(
+        !s.auto_approve.contains_key("solo-asid-2"),
+        "adopt_elsewhere for StartSolo must never elevate auto_approve"
+    );
+}
+
+#[test]
+fn home_bot_start_blocks_worktree_and_missing_capability_and_separates_retry_by_bot_id() {
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.hub_label = "box".into();
+    s.agents = vec![test_agent("claude", "Claude Code")];
+    s.start_agent = "claude".into();
+    s.start_cwd = rune::TextEdit::new("/tmp");
+    s.orchestration.bots.by_computer.insert(
+        "local".into(),
+        bots::Listing::Listed(vec![
+            bots::MaoBot {
+                id: "b_alpha".into(),
+                name: "Alpha".into(),
+                role: "Role Alpha".into(),
+                spec: bots::MaoBotSpec {
+                    agent: "claude".into(),
+                    model: None,
+                    variant: None,
+                    machine: None,
+                },
+                fallback: vec![],
+                default_shepherd: false,
+                rev: 1,
+                updated_ms: 1,
+                active_asid: None,
+                active_agent: None,
+                backing_asids: vec![],
+                persona_asids: vec![],
+                avatar: None,
+            },
+            bots::MaoBot {
+                id: "b_beta".into(),
+                name: "Beta".into(),
+                role: "Role Beta".into(),
+                spec: bots::MaoBotSpec {
+                    agent: "claude".into(),
+                    model: None,
+                    variant: None,
+                    machine: None,
+                },
+                fallback: vec![],
+                default_shepherd: true,
+                rev: 1,
+                updated_ms: 1,
+                active_asid: None,
+                active_agent: None,
+                backing_asids: vec![],
+                persona_asids: vec![],
+                avatar: None,
+            },
+        ]),
+    );
+
+    // 1. Old Gateway lacking `agent_orchestration_bot_modes_v1`: keeps draft, never submits plain!
+    note_gateway_capabilities(&mut s, "local", 1, &["agent_orchestration_bots_v1".into()]);
+    s.start_bot_id = Some("b_alpha".into());
+    s.cfg.ui.mao.enabled = false;
+    s.start_draft = rune::TextEdit::new("Keep my Bot identity");
+    while rx.try_recv().is_ok() {}
+    crate::ui::home::submit_start(&mut s);
+    assert_eq!(
+        s.start_draft.text, "Keep my Bot identity",
+        "draft must be preserved when Gateway lacks bot_modes"
+    );
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(
+            !matches!(cmd, Command::Compose(ComposeCommand::Submit { .. })),
+            "must never silently submit as anonymous plain agent: {cmd:?}"
+        );
+    }
+
+    // 2. Gateway supports `bot_modes`, but `start_worktree = true`: keeps draft, refuses cleanly!
+    note_gateway_capabilities(
+        &mut s,
+        "local",
+        2,
+        &[
+            "agent_orchestration_bots_v1".into(),
+            "agent_orchestration_bot_modes_v1".into(),
+            "agent_orchestration_intake_v1".into(),
+        ],
+    );
+    s.start_worktree = true;
+    crate::ui::home::submit_start(&mut s);
+    assert_eq!(s.start_draft.text, "Keep my Bot identity");
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(!matches!(
+            cmd,
+            Command::Compose(ComposeCommand::Submit { .. })
+        ));
+    }
+
+    // 3. `HomeFailed` retry separation by `bot_id`: failing with `b_alpha` then switching to `b_beta`
+    //    with the exact same agent, folder, and prompt text MUST send `bot_id = "b_beta"`!
+    s.start_worktree = false;
+    s.cfg.ui.mao.enabled = true;
+    s.start_bot_id = Some("b_alpha".into());
+    s.start_draft = rune::TextEdit::new("Same goal text");
+    while rx.try_recv().is_ok() {}
+    crate::ui::home::submit_start(&mut s);
+    let mut first_ticket = None;
+    let mut first_ref = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            ticket,
+            request: crate::hub::OrchestrationRequest::Start(body),
+            ..
+        } = cmd
+        {
+            assert_eq!(body["bot_id"], "b_alpha");
+            first_ref = body["client_ref"].as_str().map(str::to_owned);
+            first_ticket = Some(ticket);
+        }
+    }
+    s.apply_updates(vec![crate::ui::Update::Orchestration {
+        computer: "local".into(),
+        ticket: first_ticket.unwrap(),
+        result: Err(crate::hub::OrchestrationError {
+            message: "temporary error".into(),
+            uncertain: false,
+            unsupported: false,
+        }),
+    }]);
+
+    // Switch to `b_beta` and resend exact same prompt text:
+    s.start_bot_id = Some("b_beta".into());
+    s.start_draft = rune::TextEdit::new("Same goal text");
+    crate::ui::home::submit_start(&mut s);
+    let mut second_bot_id = None;
+    let mut second_ref = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            request: crate::hub::OrchestrationRequest::Start(body),
+            ..
+        } = cmd
+        {
+            second_bot_id = body["bot_id"].as_str().map(str::to_owned);
+            second_ref = body["client_ref"].as_str().map(str::to_owned);
+        }
+    }
+    assert_eq!(second_bot_id.as_deref(), Some("b_beta"));
+    assert_ne!(
+        first_ref, second_ref,
+        "switching Bot must not reuse failed request of previous Bot"
+    );
+}
+
+#[test]
+fn handover_pages_all_earlier_history_before_submitting_and_aborts_when_history_incomplete() {
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = mao_test_state(tx);
+    s.hub_label = "box".into();
+    s.agents = vec![
+        test_agent("claude", "Claude Code"),
+        test_agent("codex", "Codex"),
+    ];
+    // Baseline `intake_v1` Gateway lacking `agent_orchestration_strict_handover_v1`
+    // must refuse strict handover before dispatching conversation history to a non-pinned agent.
+    note_gateway_capabilities(
+        &mut s,
+        "local",
+        1,
+        &["agent_orchestration_intake_v1".into()],
+    );
+    let sess_old_gw: muqun_gateway::agents::AgentSessionInfo =
+        serde_json::from_value(serde_json::json!({
+            "asid": "sess-old-gw",
+            "agent_id": "claude",
+            "title": "Old gateway guard",
+            "directory": "/tmp",
+            "status": "idle",
+            "updated_ms": 95u64,
+        }))
+        .unwrap();
+    s.sessions.push(sess_old_gw);
+    s.orchestration
+        .enabled_sessions
+        .insert("sess-old-gw".into());
+    {
+        let tl_old = s.timelines.entry("sess-old-gw".into()).or_default();
+        tl_old.earlier_exhausted = true;
+        tl_old.replace(vec![serde_json::from_value(serde_json::json!({
+            "id": "u-old",
+            "message_id": "mu-old",
+            "role": "user",
+            "part": { "type": "text", "text": "Sensitive session context" },
+            "updated_ms": 90u64,
+            "seq": 1u64
+        }))
+        .unwrap()]);
+    }
+    while rx.try_recv().is_ok() {}
+    switch_session_to_role(
+        &mut s,
+        "sess-old-gw",
+        MaoRole {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+        SwitchReasonKind::Manual,
+    );
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(
+            !matches!(
+                cmd,
+                Command::Orchestration {
+                    request: crate::hub::OrchestrationRequest::Start(_),
+                    ..
+                }
+            ),
+            "baseline intake_v1 gateway without strict_handover capability must not receive handover history: {cmd:?}"
+        );
+    }
+
+    note_gateway_capabilities(
+        &mut s,
+        "local",
+        2,
+        &[
+            "agent_orchestration_intake_v1".into(),
+            "agent_orchestration_strict_handover_v1".into(),
+        ],
+    );
+    let sess: muqun_gateway::agents::AgentSessionInfo = serde_json::from_value(serde_json::json!({
+        "asid": "sess-paged-1",
+        "agent_id": "claude",
+        "title": "Long refactor",
+        "directory": "/tmp",
+        "status": "idle",
+        "updated_ms": 100u64,
+    }))
+    .unwrap();
+    s.sessions.push(sess.clone());
+    s.orchestration
+        .enabled_sessions
+        .insert("sess-paged-1".into());
+
+    // Seed only the latest page (`earlier_exhausted = false`) so the original goal is NOT in memory yet.
+    let tl = s.timelines.entry("sess-paged-1".into()).or_default();
+    tl.earlier_exhausted = false;
+    tl.replace(vec![serde_json::from_value(serde_json::json!({
+        "id": "u-latest",
+        "message_id": "mu-latest",
+        "role": "user",
+        "part": { "type": "text", "text": "Now verify edge case Z" },
+        "updated_ms": 90u64,
+        "seq": 20u64
+    }))
+    .unwrap()]);
+
+    while rx.try_recv().is_ok() {}
+    switch_session_to_role(
+        &mut s,
+        "sess-paged-1",
+        MaoRole {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+        SwitchReasonKind::Manual,
+    );
+
+    // Must NOT submit handover yet; must request `Command::LoadEarlier`!
+    let mut asked_earlier = false;
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(
+            !matches!(
+                cmd,
+                Command::Orchestration {
+                    request: crate::hub::OrchestrationRequest::Start(_),
+                    ..
+                }
+            ),
+            "must not submit handover while earlier_exhausted is false"
+        );
+        if matches!(cmd, Command::LoadEarlier(ref id) if id.0 == "sess-paged-1") {
+            asked_earlier = true;
+        }
+    }
+    assert!(asked_earlier, "expected LoadEarlier command");
+
+    // Feed older page 1 with `exhausted: true` containing the original goal & constraint!
+    let older_items: Vec<muqun_gateway::agents::TimelineItem> =
+        serde_json::from_value(serde_json::json!([
+            {
+                "id": "u-orig",
+                "message_id": "mu-orig",
+                "role": "user",
+                "part": { "type": "text", "text": "ORIGIN_GOAL_ALPHA: keep public API stable" },
+                "updated_ms": 10u64,
+                "seq": 1u64
+            },
+            {
+                "id": "a-mid",
+                "message_id": "ma-mid",
+                "role": "assistant",
+                "part": { "type": "text", "text": "Implemented step 1." },
+                "updated_ms": 50u64,
+                "seq": 10u64
+            }
+        ]))
+        .unwrap();
+    s.apply_updates(vec![crate::ui::Update::Earlier {
+        asid: "sess-paged-1".into(),
+        items: older_items,
+        exhausted: true,
+    }]);
+
+    let mut submitted_goal = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            request: crate::hub::OrchestrationRequest::Start(body),
+            ..
+        } = cmd
+        {
+            submitted_goal = body["goal"].as_str().map(str::to_owned);
+        }
+    }
+    let goal = submitted_goal.expect("handover must submit once earlier history is exhausted");
+    assert!(
+        goal.contains("ORIGIN_GOAL_ALPHA") && goal.contains("Now verify edge case Z"),
+        "paged handover prompt must include both page-1 original goal and latest turn: {goal}"
+    );
+
+    // Failure case: if paging fails (`items: [], exhausted: false` twice), abort handover cleanly!
+    let sess2: muqun_gateway::agents::AgentSessionInfo =
+        serde_json::from_value(serde_json::json!({
+            "asid": "sess-paged-fail",
+            "agent_id": "claude",
+            "title": "Broken history",
+            "directory": "/tmp",
+            "status": "idle",
+            "updated_ms": 100u64,
+        }))
+        .unwrap();
+    s.sessions.push(sess2);
+    let tl2 = s.timelines.entry("sess-paged-fail".into()).or_default();
+    tl2.earlier_exhausted = false;
+    tl2.replace(vec![serde_json::from_value(serde_json::json!({
+        "id": "u-2",
+        "message_id": "mu-2",
+        "role": "user",
+        "part": { "type": "text", "text": "Follow-up only" },
+        "updated_ms": 90u64,
+        "seq": 5u64
+    }))
+    .unwrap()]);
+    while rx.try_recv().is_ok() {}
+    switch_session_to_role(
+        &mut s,
+        "sess-paged-fail",
+        MaoRole {
+            agent: "codex".into(),
+            model: None,
+            machine: None,
+        },
+        SwitchReasonKind::Manual,
+    );
+    // First empty+unexhausted triggers 1 cursor recovery retry; second aborts handover!
+    for _ in 0..2 {
+        s.apply_updates(vec![crate::ui::Update::Earlier {
+            asid: "sess-paged-fail".into(),
+            items: vec![],
+            exhausted: false,
+        }]);
+    }
+    assert!(s.orchestration.pending_handover.is_none());
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(
+            !matches!(
+                cmd,
+                Command::Orchestration {
+                    request: crate::hub::OrchestrationRequest::Start(_),
+                    ..
+                }
+            ),
+            "incomplete history must abort handover instead of sending truncated prompt"
+        );
+    }
 }
 
 mod control;

@@ -33,6 +33,8 @@ pub(super) fn request() -> Start {
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),
         coordinator: "opencode".into(),
         preferred_coordinator: None,
+        strict_preferred_coordinator: false,
+        bot_id: None,
         model: None,
         variant: None,
         asid: None,
@@ -1934,4 +1936,220 @@ fn a_run_stored_with_the_workspace_readings_of_its_start_still_loads() {
     stored["base_worktree_fingerprints"] = serde_json::json!({ "/work": "abc" });
     let state: super::RunState = serde_json::from_value(stored).unwrap();
     assert_eq!(state, super::RunState::default());
+}
+
+#[test]
+fn dynamic_model_limit_exhausts_only_matching_model_and_matches_any_model_cli_limit_text() {
+    use crate::agents::domain::account_limits::{AccountLimit, AccountLimitWindow, AccountLimits};
+
+    for arbitrary_model in ["Fable", "Mythos 6", "Custom Tier Pro", "Future-Model-X"] {
+        let msg = format!(
+            "You've hit your {arbitrary_model} limit · resets Dec 31, 6pm (Asia/Shanghai). Switch to another model to continue."
+        );
+        assert!(
+            super::is_quota_or_capacity_error(&msg),
+            "must recognize limit text for any model `{arbitrary_model}` without hardcoding"
+        );
+    }
+
+    let limits = AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: 1,
+        ordinary_usage_allowed: Some(true),
+        reset_credits: None,
+        limits: vec![
+            AccountLimit {
+                id: "claude".into(),
+                name: None,
+                provider_ids: Vec::new(),
+                plan_type: Some("Max 20x".into()),
+                model_id: None,
+                credits: None,
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: None,
+                windows: vec![
+                    AccountLimitWindow {
+                        id: "five_hour".into(),
+                        label: None,
+                        unit: "percent".into(),
+                        used: Some(77.0),
+                        limit: Some(100.0),
+                        remaining: Some(23.0),
+                        window_duration_minutes: Some(300),
+                        resets_at_ms: Some(1_800_010_000_000),
+                    },
+                    AccountLimitWindow {
+                        id: "seven_day".into(),
+                        label: None,
+                        unit: "percent".into(),
+                        used: Some(77.0),
+                        limit: Some(100.0),
+                        remaining: Some(23.0),
+                        window_duration_minutes: Some(10_080),
+                        resets_at_ms: Some(1_800_200_000_000),
+                    },
+                    AccountLimitWindow {
+                        id: "seven_day_custommodel".into(),
+                        label: Some("Custommodel".into()),
+                        unit: "percent".into(),
+                        used: Some(100.0),
+                        limit: Some(100.0),
+                        remaining: Some(0.0),
+                        window_duration_minutes: Some(10_080),
+                        resets_at_ms: Some(1_800_200_000_000),
+                    },
+                ],
+            },
+            AccountLimit {
+                id: "claude-model:rejected-alpha".into(),
+                name: Some("Rejected Alpha".into()),
+                provider_ids: Vec::new(),
+                plan_type: None,
+                model_id: Some("provider/rejected-alpha".into()),
+                credits: None,
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: Some("seven_day_overage_included".into()),
+                windows: vec![AccountLimitWindow {
+                    id: "model_rejected-alpha".into(),
+                    label: Some("Rejected Alpha".into()),
+                    unit: "percent".into(),
+                    used: Some(100.0),
+                    limit: Some(100.0),
+                    remaining: Some(0.0),
+                    window_duration_minutes: None,
+                    resets_at_ms: Some(1_800_200_000_000),
+                }],
+            },
+        ],
+    };
+
+    for exhausted_model in ["claude/custommodel", "claude/rejected-alpha"] {
+        let ex = super::is_account_limits_exhausted(&limits, Some(exhausted_model))
+            .unwrap_or_else(|| panic!("{exhausted_model} must be exhausted"));
+        assert!(
+            !ex.1,
+            "model-scoped exhaustion for {exhausted_model} must not mark entire agent exhausted"
+        );
+        assert_eq!(
+            super::account_limits_min_remaining_pct(&limits, Some(exhausted_model)),
+            Some(0.0)
+        );
+    }
+
+    for healthy_model in ["claude/default", "claude/other-model"] {
+        assert_eq!(
+            super::is_account_limits_exhausted(&limits, Some(healthy_model)),
+            None
+        );
+        assert_eq!(
+            super::account_limits_min_remaining_pct(&limits, Some(healthy_model)),
+            Some(23.0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_preferred_coordinator_does_not_copy_remote_pool_machine_or_fail_over() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let app_state = state();
+    let mut claude = FakeAgent::new("claude").with_sessions(&[("claude_new", 1)]);
+    claude.mcp = Some(Arc::new(Mutex::new(FakeMcp {
+        connected: true,
+        ..Default::default()
+    })));
+    app_state
+        .agent_runtime
+        .attach_for_test(claude.manager())
+        .await;
+    let mut codex = FakeAgent::new("codex").with_sessions(&[("codex_new", 1)]);
+    codex.mcp = Some(Arc::new(Mutex::new(FakeMcp {
+        connected: true,
+        ..Default::default()
+    })));
+    app_state
+        .agent_runtime
+        .attach_for_test(codex.manager())
+        .await;
+    let router = crate::orchestration::routes::mount(axum::Router::new()).with_state(app_state);
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/orchestrations")
+                .header("authorization", "Bearer token")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "client_ref": "strict-local-claude-1",
+                        "goal": "Handing over ongoing parser work",
+                        "cwd": cwd,
+                        "preferred_coordinator": "claude",
+                        "strict_preferred_coordinator": true,
+                        "shepherd_pool": [
+                            { "agent": "claude", "model": "claude/opus", "machine": "mini" },
+                            { "agent": "codex", "model": "openai/gpt-5" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        payload["run"]["request"]["coordinator"], "claude",
+        "{payload}"
+    );
+    assert!(
+        payload["run"]["request"]["machine"].is_null(),
+        "local handover must not copy remote pool machine: {payload}"
+    );
+
+    let refused = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/orchestrations")
+                .header("authorization", "Bearer token")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "client_ref": "strict-unavail-pi-1",
+                        "goal": "Handing over ongoing parser work",
+                        "cwd": cwd,
+                        "preferred_coordinator": "pi",
+                        "strict_preferred_coordinator": true,
+                        "shepherd_pool": [
+                            { "agent": "codex", "model": "openai/gpt-5" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let err_bytes = axum::body::to_bytes(refused.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let err_json: serde_json::Value = serde_json::from_slice(&err_bytes).unwrap();
+    assert_eq!(
+        err_json["error"]["code"], "coordinator_unavailable",
+        "{err_json}"
+    );
 }

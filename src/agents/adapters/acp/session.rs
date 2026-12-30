@@ -94,6 +94,15 @@ pub trait AcpProvider: Send + Sync + 'static {
     const PROMPT_SUGGESTIONS: bool = false;
     const TRANSCRIPT_USAGE: bool = false;
     const IDLE_RETIREMENT: bool = false;
+    /// Whether `prewarm_session` may launch a background standby child ahead
+    /// of user submission. Providers whose child boots a heavyweight daemon
+    /// or contends on shared home locks disable prewarming.
+    const PREWARM: bool = true;
+    /// Whether an unrequested `stopReason = "cancelled"` means the native
+    /// ACP process stopped serving `stdin` (for example Grok Build's
+    /// remote-settings stream abort + 1.5s `SessionEnd` SQLite flush) and must
+    /// be drained and parked before accepting another prompt on the session.
+    const RECYCLE_ON_UNEXPECTED_CANCEL: bool = false;
     /// How long a child stays warm after its last turn or explicit open
     /// before idle retirement is considered, unless the agent's
     /// `idle_timeout_secs` says otherwise. Longer where starting a child is
@@ -244,6 +253,13 @@ pub trait AcpProvider: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
     fn observe_usage_update(_store: &ObservedLimitsStore, _update: &Value) {}
+    fn observe_usage_update_for_model(
+        store: &ObservedLimitsStore,
+        _model_id: Option<&str>,
+        update: &Value,
+    ) {
+        Self::observe_usage_update(store, update);
+    }
     fn observe_notice(_store: &ObservedLimitsStore, _update: &Value) {}
     /// Whether an error notice proves this ACP child's in-memory model catalog
     /// lost the session's active model mapping (for example `agy acp`'s
@@ -259,6 +275,9 @@ pub trait AcpProvider: Send + Sync + 'static {
         None
     }
     fn observe_turn_end(_store: &ObservedLimitsStore) {}
+    fn observe_turn_end_for_model(store: &ObservedLimitsStore, _model_id: Option<&str>) {
+        Self::observe_turn_end(store);
+    }
     /// The agent's own out-of-quota signal in the JSON-RPC `error` it
     /// refused a prompt with, typed by the agent (never the Gateway reading
     /// its prose): `None` for any other refusal.
@@ -266,6 +285,13 @@ pub trait AcpProvider: Send + Sync + 'static {
         None
     }
     fn observe_rpc_error(_store: &ObservedLimitsStore, _error: &Value) {}
+    fn observe_model_quota_rejection(
+        _store: &ObservedLimitsStore,
+        _model_id: Option<&str>,
+        _error: Option<&Value>,
+        _text: &str,
+    ) {
+    }
     fn account_limits<'a>(
         _binary: &'a str,
         _directory: &'a str,
@@ -745,6 +771,7 @@ struct Session {
     state: Mutex<SessionState>,
     busy: AtomicBool,
     in_flight_prompts: std::sync::atomic::AtomicUsize,
+    interrupt_requested: AtomicBool,
     connected: AtomicBool,
     catalog_poisoned: AtomicBool,
     completions: mpsc::UnboundedSender<Result<Value, super::client::Rejected>>,
@@ -2248,22 +2275,17 @@ impl<P: AcpProvider> AcpDriver<P> {
         model: &str,
         effort: Option<&str>,
     ) {
-        let (model_choice, effort_choice) = {
+        let model_choice = {
             let state = session.state.lock().await;
-            let values = |key: &str| -> Vec<String> {
-                mapper::config_option(&state.config, key)
-                    .map(|option| {
-                        mapper::select_options(option)
-                            .into_iter()
-                            .filter_map(|native| native["value"].as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            (
-                mapper::recorded_choice(model, &values("model")),
-                effort.filter(|effort| values(P::EFFORT_CONFIG).iter().any(|v| v == effort)),
-            )
+            let values: Vec<String> = mapper::config_option(&state.config, "model")
+                .map(|option| {
+                    mapper::select_options(option)
+                        .into_iter()
+                        .filter_map(|native| native["value"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            mapper::recorded_choice(model, &values)
         };
         match &model_choice {
             Some(choice) => {
@@ -2280,7 +2302,21 @@ impl<P: AcpProvider> AcpDriver<P> {
                 "recorded model is not offered; keeping the agent's default"
             ),
         }
-        if let Some(effort) = effort_choice {
+        let effort_choice = {
+            let state = session.state.lock().await;
+            let values: Vec<String> = mapper::config_option(&state.config, P::EFFORT_CONFIG)
+                .map(|option| {
+                    mapper::select_options(option)
+                        .into_iter()
+                        .filter_map(|native| native["value"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            effort
+                .filter(|effort| values.iter().any(|v| v == effort))
+                .map(str::to_owned)
+        };
+        if let Some(effort) = effort_choice.as_deref() {
             if let Err(error) = self.select_config(session, P::EFFORT_CONFIG, effort).await {
                 tracing::warn!(session = id, %error, "could not restore the recorded effort");
             }
@@ -2477,7 +2513,12 @@ impl<P: AcpProvider> AcpDriver<P> {
 
         // Validate against the session's currently offered options up front
         // whenever no provider switch is needed, so invalid model/effort ids
-        // still fail immediately even while a turn is busy.
+        // still fail immediately even while a turn is busy. Effort options
+        // (`reasoning_effort` / `effort` / `thought_level`) are model-dependent
+        // in providers like Grok Build (whose initial `default` Auto model omits
+        // `reasoning_effort` from `configOptions` until `model` switches to a
+        // reasoning-capable model such as `gemini-4-neon`), so `state.config`
+        // can only validate effort up front when `model` is already selected.
         {
             let state = session.state.lock().await;
             let same_provider = !P::PROVIDER_CONFIG
@@ -2487,19 +2528,45 @@ impl<P: AcpProvider> AcpDriver<P> {
                     .as_ref()
                     .is_some_and(|m| m.provider_id == model.provider_id);
             if same_provider {
-                let _ = mapper::resolve_model_value(&state.config, &model.model_id)?;
-                if let Some(effort) = &model.variant {
-                    if mapper::config_option(&state.config, P::EFFORT_CONFIG).is_none() {
-                        return Err(AgentError::Unsupported(format!(
-                            "ACP {} selection",
-                            P::EFFORT_CONFIG
-                        )));
+                let resolved_model = mapper::resolve_model_value(&state.config, &model.model_id)?;
+                let same_model = mapper::config_option(&state.config, "model")
+                    .and_then(|o| o["currentValue"].as_str())
+                    == Some(resolved_model.as_str());
+                if same_model {
+                    if let Some(effort) = &model.variant {
+                        if mapper::config_option(&state.config, P::EFFORT_CONFIG).is_none() {
+                            if allow_busy_defer {
+                                return Err(AgentError::Unsupported(format!(
+                                    "ACP {} selection",
+                                    P::EFFORT_CONFIG
+                                )));
+                            }
+                        } else if !mapper::offers_config_value(
+                            &state.config,
+                            P::EFFORT_CONFIG,
+                            effort,
+                        ) {
+                            return Err(AgentError::InvalidRequest(format!(
+                                "ACP {} choice is not offered by this session",
+                                P::EFFORT_CONFIG
+                            )));
+                        }
                     }
-                    if !mapper::offers_config_value(&state.config, P::EFFORT_CONFIG, effort) {
-                        return Err(AgentError::InvalidRequest(format!(
-                            "ACP {} choice is not offered by this session",
-                            P::EFFORT_CONFIG
-                        )));
+                } else if let Some(effort) = &model.variant {
+                    if let Some(known_variants) = state
+                        .catalog
+                        .models
+                        .iter()
+                        .find(|m| m.id == resolved_model)
+                        .and_then(|m| m.variants.as_ref())
+                        .filter(|v| !v.is_empty())
+                    {
+                        if !known_variants.iter().any(|v| v.id == *effort) {
+                            return Err(AgentError::InvalidRequest(format!(
+                                "ACP {} choice is not offered by this session",
+                                P::EFFORT_CONFIG
+                            )));
+                        }
                     }
                 }
             }
@@ -2524,9 +2591,28 @@ impl<P: AcpProvider> AcpDriver<P> {
                 changed = true;
             }
             if let Some(effort) = &model.variant {
-                if Self::select_config_locked(session, mirror, tx, P::EFFORT_CONFIG, effort).await?
-                {
-                    changed = true;
+                let has_effort_option = {
+                    let state = session.state.lock().await;
+                    mapper::config_option(&state.config, P::EFFORT_CONFIG).is_some()
+                };
+                if has_effort_option {
+                    if Self::select_config_locked(session, mirror, tx, P::EFFORT_CONFIG, effort)
+                        .await?
+                    {
+                        changed = true;
+                    }
+                } else if !allow_busy_defer {
+                    tracing::info!(
+                        provider = P::KIND,
+                        model = %native_model,
+                        effort,
+                        "selected ACP model exposes no effort option; ignoring variant on session creation"
+                    );
+                } else {
+                    return Err(AgentError::Unsupported(format!(
+                        "ACP {} selection",
+                        P::EFFORT_CONFIG
+                    )));
                 }
             }
             Ok(())
@@ -2582,7 +2668,25 @@ impl<P: AcpProvider> AcpDriver<P> {
     }
 
     async fn select_model(&self, session: &Session, model: &ModelRef) -> Result<(), AgentError> {
-        let result = Self::apply_model_on(session, &self.mirror, &self.tx, model, true).await;
+        self.select_model_with(session, model, true).await
+    }
+
+    async fn select_model_on_create(
+        &self,
+        session: &Session,
+        model: &ModelRef,
+    ) -> Result<(), AgentError> {
+        self.select_model_with(session, model, false).await
+    }
+
+    async fn select_model_with(
+        &self,
+        session: &Session,
+        model: &ModelRef,
+        allow_busy_defer: bool,
+    ) -> Result<(), AgentError> {
+        let result =
+            Self::apply_model_on(session, &self.mirror, &self.tx, model, allow_busy_defer).await;
         match result {
             Ok(true) => {
                 self.invalidate_session_lists().await;
@@ -3586,7 +3690,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             self.save_launch_bypass(&id, true).await;
         }
         if let Some(model) = model {
-            if let Err(error) = self.select_model(&session, model).await {
+            if let Err(error) = self.select_model_on_create(&session, model).await {
                 let id = session.state.lock().await.info.asid.0.clone();
                 return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but model selection failed: {error}; do not retry creation")));
             }
@@ -4014,6 +4118,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             state: Mutex::new(state),
             busy: AtomicBool::new(false),
             in_flight_prompts: std::sync::atomic::AtomicUsize::new(0),
+            interrupt_requested: AtomicBool::new(false),
             connected: AtomicBool::new(true),
             catalog_poisoned: AtomicBool::new(false),
             completions,
@@ -4407,7 +4512,12 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         match params["update"]["sessionUpdate"].as_str() {
             Some("usage_update") => {
-                P::observe_usage_update(&session.limits_store, &params["update"])
+                let active_model = state.info.model.as_ref().map(|m| m.model_id.clone());
+                P::observe_usage_update_for_model(
+                    &session.limits_store,
+                    active_model.as_deref(),
+                    &params["update"],
+                )
             }
             Some("notice") => {
                 P::observe_notice(&session.limits_store, &params["update"]);
@@ -4722,19 +4832,29 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             AcpEvent::Disconnected { reason } => {
                 session.connected.store(false, Ordering::Release);
-                Self::status(
-                    session,
-                    mirror,
-                    tx,
-                    AgentSessionStatus::Unknown,
-                    Some(AgentErrorInfo {
-                        name: "AcpDisconnected".into(),
-                        message: format!("{reason}; prompt delivery will not be retried"),
-                        status: None,
-                        retry_after_ms: None,
-                    }),
-                )
-                .await;
+                let preserve_unexpected_cancel = session
+                    .state
+                    .lock()
+                    .await
+                    .info
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.name == "AcpUnexpectedCancel");
+                if !preserve_unexpected_cancel {
+                    Self::status(
+                        session,
+                        mirror,
+                        tx,
+                        AgentSessionStatus::Unknown,
+                        Some(AgentErrorInfo {
+                            name: "AcpDisconnected".into(),
+                            message: format!("{reason}; prompt delivery will not be retried"),
+                            status: None,
+                            retry_after_ms: None,
+                        }),
+                    )
+                    .await;
+                }
                 Self::clear_permissions(session, mirror, tx).await;
                 return false;
             }
@@ -5197,6 +5317,9 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         if prompt.command {
             session.client.protect_unverified_live_work();
+        }
+        if session.in_flight_prompts.load(Ordering::Acquire) == 0 {
+            session.interrupt_requested.store(false, Ordering::Release);
         }
         session.in_flight_prompts.fetch_add(1, Ordering::AcqRel);
         let request = session
@@ -6130,25 +6253,77 @@ impl<P: AcpProvider> AcpDriver<P> {
                         };
                         if remaining > 0 {
                             if let Err(rejected) = result {
-                                session.state.lock().await.steered_prompt_error =
-                                    Some(prompt_failed::<P>(&rejected));
+                                let mut state = session.state.lock().await;
+                                let active_model =
+                                    state.info.model.as_ref().map(|m| m.model_id.clone());
+                                if rejected
+                                    .error
+                                    .as_ref()
+                                    .and_then(P::quota_of_rpc_error)
+                                    .is_some()
+                                    || crate::orchestration::is_quota_or_capacity_error(
+                                        &rejected.text,
+                                    )
+                                {
+                                    P::observe_model_quota_rejection(
+                                        &session.limits_store,
+                                        active_model.as_deref(),
+                                        rejected.error.as_ref(),
+                                        &rejected.text,
+                                    );
+                                }
+                                state.steered_prompt_error = Some(prompt_failed::<P>(&rejected));
                             }
                             continue;
                         }
                         let normal_end = result.as_ref().is_ok_and(|value| value["stopReason"].as_str() == Some("end_turn"));
-                        if normal_end {
-                            P::observe_turn_end(&session.limits_store);
-                        }
-                        let (refused_permission, steered_error) = {
+                        let (refused_permission, steered_error, active_model) = {
                             let mut state = session.state.lock().await;
                             (
                                 state.refused_permission.take(),
                                 state.steered_prompt_error.take(),
+                                state.info.model.as_ref().map(|m| m.model_id.clone()),
                             )
                         };
+                        if normal_end && steered_error.is_none() {
+                            P::observe_turn_end_for_model(
+                                &session.limits_store,
+                                active_model.as_deref(),
+                            );
+                        }
+                        let mut unexpected_cancel = false;
                         let (status, error) = match result {
                             Ok(value) => match value["stopReason"].as_str() {
-                                Some("cancelled") => (AgentSessionStatus::Interrupted, None),
+                                Some("cancelled") => {
+                                    if session.interrupt_requested.swap(false, Ordering::AcqRel) {
+                                        (AgentSessionStatus::Interrupted, None)
+                                    } else {
+                                        unexpected_cancel = true;
+                                        let asid =
+                                            session.state.lock().await.info.asid.0.clone();
+                                        tracing::warn!(
+                                            provider = P::KIND,
+                                            session = %asid,
+                                            pid = ?session.client.process_id(),
+                                            client_stop_reason = ?session.client.stop_reason(),
+                                            exit_detail = ?session.client.exit_detail(),
+                                            interrupt_source = "native_unrequested",
+                                            "ACP session returned stopReason=cancelled without a Gateway interrupt request"
+                                        );
+                                        (
+                                            AgentSessionStatus::Failed,
+                                            Some(AgentErrorInfo {
+                                                name: "AcpUnexpectedCancel".into(),
+                                                message: format!(
+                                                    "{} ended its turn with stopReason=cancelled without a stop request from Muqun (native process stopped serving or received an external signal); not retried automatically",
+                                                    P::LABEL
+                                                ),
+                                                status: None,
+                                                retry_after_ms: None,
+                                            }),
+                                        )
+                                    }
+                                }
                                 // A tool the Gateway refused unseen (or a steered prompt the
                                 // agent rejected mid-turn) is not a quiet turn.
                                 Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => match refused_permission.or(steered_error) {
@@ -6157,8 +6332,29 @@ impl<P: AcpProvider> AcpDriver<P> {
                                 },
                                 _ => (AgentSessionStatus::Unknown, Some(AgentErrorInfo { name: "AcpUnknownStop".into(), message: "ACP returned no recognized stop reason".into(), status: None, retry_after_ms: None })),
                             },
-                            Err(rejected) => (AgentSessionStatus::Failed, Some(prompt_failed::<P>(&rejected))),
+                            Err(rejected) => {
+                                if rejected
+                                    .error
+                                    .as_ref()
+                                    .and_then(P::quota_of_rpc_error)
+                                    .is_some()
+                                    || crate::orchestration::is_quota_or_capacity_error(
+                                        &rejected.text,
+                                    )
+                                {
+                                    P::observe_model_quota_rejection(
+                                        &session.limits_store,
+                                        active_model.as_deref(),
+                                        rejected.error.as_ref(),
+                                        &rejected.text,
+                                    );
+                                }
+                                (AgentSessionStatus::Failed, Some(prompt_failed::<P>(&rejected)))
+                            }
                         };
+                        if unexpected_cancel && P::RECYCLE_ON_UNEXPECTED_CANCEL {
+                            session.connected.store(false, Ordering::Release);
+                        }
                         Self::clear_permissions(&session, &mirror, &tx).await;
                         if session.connected.load(Ordering::Acquire) {
                             let deferred = session
@@ -6211,6 +6407,18 @@ impl<P: AcpProvider> AcpDriver<P> {
                             .flatten();
                         let Some(item) = next else {
                             session.busy.store(false, Ordering::Release);
+                            if unexpected_cancel && P::RECYCLE_ON_UNEXPECTED_CANCEL {
+                                drop(gate);
+                                let _ = session
+                                    .client
+                                    .wait_for_exit(Duration::from_millis(2200))
+                                    .await;
+                                (dormant_kind, ended) = (
+                                    DormantKind::Parked,
+                                    "ACP session process recycled after unrequested native cancel",
+                                );
+                                break;
+                            }
                             if can_recycle_poisoned && session.queue().next(&id).is_none() {
                                 (dormant_kind, ended) = (
                                     DormantKind::Parked,
@@ -6296,9 +6504,25 @@ impl<P: AcpProvider> AcpDriver<P> {
                 );
             }
             match dormant_kind {
-                DormantKind::Parked => tracing::info!(session = %id, "{ended}"),
+                DormantKind::Parked => {
+                    if let Some(exit_detail) = session.client.exit_detail() {
+                        tracing::info!(
+                            provider = P::KIND,
+                            session = %id,
+                            pid = ?session.client.process_id(),
+                            %exit_detail,
+                            "{ended}"
+                        );
+                    } else {
+                        tracing::info!(session = %id, "{ended}");
+                    }
+                }
                 DormantKind::Unexpected => tracing::warn!(
+                    provider = P::KIND,
                     session = %id,
+                    pid = ?session.client.process_id(),
+                    client_stop_reason = ?session.client.stop_reason(),
+                    exit_detail = ?session.client.exit_detail(),
                     reason = state.info.error.as_ref().map(|error| error.message.as_str()).unwrap_or("-"),
                     "ACP session process ended"
                 ),
@@ -6512,6 +6736,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
         auto_approve: bool,
     ) -> AgentFuture<'a, ()> {
         Box::pin(async move {
+            if !P::PREWARM {
+                return Ok(());
+            }
             let dir = directory.unwrap_or(&self.default_directory);
             if !std::path::Path::new(dir).is_dir() {
                 return Ok(());
@@ -6677,6 +6904,35 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .await
         })
     }
+    fn try_steer_active_turn<'a>(&'a self, id: &'a str, text: &'a str) -> AgentFuture<'a, bool> {
+        Box::pin(async move {
+            if self.terminal_live(id).await.is_some()
+                || text.trim().is_empty()
+                || text.trim_start().starts_with('/')
+            {
+                return Ok(false);
+            }
+            let Some(session) = self.retained(id) else {
+                return Ok(false);
+            };
+            drop(session.retirement.lock().await);
+            if !session.connected.load(Ordering::Acquire)
+                || !session.busy.load(Ordering::Acquire)
+                || !session.supports_any_steering::<P>()
+                || session.client.has_pending_server_requests()
+            {
+                return Ok(false);
+            }
+            {
+                let state = session.state.lock().await;
+                if !state.permissions.is_empty() || !state.forms.is_empty() {
+                    return Ok(false);
+                }
+            }
+            let prepared = operations::prompt_parts(text, &[], session.prompt_capabilities).await?;
+            self.steer_queued_and_prompt(&session, id, &prepared).await
+        })
+    }
     fn interrupt<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             if let Some(live) = self.terminal_live(id).await {
@@ -6689,6 +6945,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 return Err(AgentError::NotAvailable("ACP connection ended".into()));
             }
             let acp_id = session.state.lock().await.acp_id().to_owned();
+            session.interrupt_requested.store(true, Ordering::Release);
             session
                 .client
                 .notify("session/cancel", json!({"sessionId": acp_id}))
@@ -6704,13 +6961,26 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             let Some(session) = self.retained(id) else {
                 return Ok(());
             };
+            // When a session already failed (for example after an external
+            // signal triggered Grok's 1.5s SessionEnd flush), wait briefly for
+            // natural exit so its native SQLite write settles and its real
+            // exit status/signal is recorded before SIGKILL.
+            let already_failed =
+                session.state.lock().await.info.status == AgentSessionStatus::Failed;
             {
                 let _retirement = session.retirement.lock().await;
                 if !session.connected.load(Ordering::Acquire) {
                     return Ok(());
                 }
+                if already_failed && !session.busy.load(Ordering::Acquire) {
+                    let _ = session
+                        .client
+                        .wait_for_exit(Duration::from_millis(2200))
+                        .await;
+                }
                 if session.busy.load(Ordering::Acquire) {
                     let acp_id = session.state.lock().await.acp_id().to_owned();
+                    session.interrupt_requested.store(true, Ordering::Release);
                     let _ = session
                         .client
                         .notify("session/cancel", json!({"sessionId": acp_id}))
@@ -9729,5 +9999,137 @@ for line in sys.stdin:
             deferred[2]["update"]["currentModeId"].as_str(),
             Some("plan")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_dependent_reasoning_effort_is_applied_after_model_switch_and_ignored_when_target_model_has_none(
+    ) {
+        struct TestGrokProvider;
+        impl AcpProvider for TestGrokProvider {
+            const KIND: &'static str = "grok";
+            const LABEL: &'static str = "Grok Build";
+            const ARGS: &'static [&'static str] = &[];
+            const REQUIRE_MESSAGE_ID: bool = false;
+            const MODEL_SELECTION: bool = true;
+            const PROVIDER_CONFIG: bool = false;
+            const EFFORT_CONFIG: &'static str = "reasoning_effort";
+        }
+        type TestGrokDriver = AcpDriver<TestGrokProvider>;
+
+        let script = r#"
+import json, sys
+current_model = "default"
+current_effort = "high"
+MODELS = [
+    {"value": "default", "name": "Auto"},
+    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+    {"value": "composer-2.5", "name": "Composer 2.5"},
+]
+EFFORTS = [
+    {"value": "low", "name": "Low"},
+    {"value": "medium", "name": "Medium"},
+    {"value": "high", "name": "High"},
+    {"value": "xhigh", "name": "Extra High"},
+]
+def config_options():
+    opts = [{"id": "model", "name": "Model", "type": "select", "currentValue": current_model, "options": MODELS}]
+    if current_model == "gemini-4-neon":
+        opts.append({"id": "reasoning_effort", "name": "Reasoning Effort", "type": "select", "currentValue": current_effort, "options": EFFORTS})
+    return opts
+
+n = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}}
+    elif method == "session/new":
+        n += 1
+        current_model = "default"
+        current_effort = "high"
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"grok-ses-{n}", "configOptions": config_options()}}
+    elif method == "session/set_config_option":
+        p = req["params"]
+        if p["configId"] == "model":
+            current_model = p["value"]
+            if current_model == "gemini-4-neon":
+                current_effort = "high"
+        elif p["configId"] == "reasoning_effort":
+            current_effort = p["value"]
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"configOptions": config_options()}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        let dir = std::env::temp_dir().join(format!("muqun-grok-effort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-grok.py");
+        std::fs::write(&bin, format!("#!/usr/bin/env python3\n{script}")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (tx, _rx) = broadcast::channel(64);
+        let mirror = Arc::new(crate::agents::adapters::memory_mirror::MemoryMirror::new());
+        let driver = TestGrokDriver::new(
+            bin.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+            mirror,
+            tx,
+        );
+
+        // 1. `session/new` starts on `default` (no `reasoning_effort` in `configOptions`);
+        //    selecting `gemini-4-neon` + `xhigh` switches model first, discovers
+        //    `reasoning_effort`, and applies `xhigh`.
+        let neon = driver
+            .create_session(
+                Some(&dir.to_string_lossy()),
+                Some(&ModelRef {
+                    provider_id: "grok".into(),
+                    model_id: "gemini-4-neon".into(),
+                    variant: Some("xhigh".into()),
+                }),
+                None,
+            )
+            .await
+            .expect("gemini-4-neon + xhigh must succeed after model switch");
+        assert_eq!(
+            neon.model,
+            Some(ModelRef {
+                provider_id: "grok".into(),
+                model_id: "gemini-4-neon".into(),
+                variant: Some("xhigh".into()),
+            })
+        );
+
+        // 2. Selecting `composer-2.5` (which exposes no `reasoning_effort` even after
+        //    model switch) with a pool `variant` ignores the inapplicable variant
+        //    instead of failing session creation.
+        let composer = driver
+            .create_session(
+                Some(&dir.to_string_lossy()),
+                Some(&ModelRef {
+                    provider_id: "grok".into(),
+                    model_id: "composer-2.5".into(),
+                    variant: Some("high".into()),
+                }),
+                None,
+            )
+            .await
+            .expect("model without effort option must ignore pool variant on create");
+        assert_eq!(
+            composer.model,
+            Some(ModelRef {
+                provider_id: "grok".into(),
+                model_id: "composer-2.5".into(),
+                variant: None,
+            })
+        );
+
+        driver.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

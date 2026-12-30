@@ -69,10 +69,12 @@ pub(crate) async fn delegate_with_auto_approve(
     let Some(peer) = state.peers.checked(state, peer).await else {
         return Err(TaskError::PeerUnauthorized(name));
     };
-    if !state.peers.reachable(&peer, now_ms()) {
-        return Err(TaskError::MachineUnreachable(name));
-    }
     let now = now_ms();
+    if !state.peers.reachable(&peer, now) {
+        return Err(TaskError::MachineUnreachable(
+            state.peers.unreachable_message(&peer, now),
+        ));
+    }
     // Kept on the mirror (the kernel's own reference, else a new one) and
     // sent with the create (see `sent_ref`): how the task over there is found
     // when the create gets no answer.
@@ -258,14 +260,26 @@ pub(crate) async fn run_command(
     let Some(peer) = state.peers.checked(state, peer).await else {
         return Err(TaskError::PeerUnauthorized(name));
     };
-    if !state.peers.reachable(&peer, now_ms()) {
-        return Err(TaskError::MachineUnreachable(name));
+    let check_now = now_ms();
+    if !state.peers.reachable(&peer, check_now) {
+        return Err(TaskError::MachineUnreachable(
+            state.peers.unreachable_message(&peer, check_now),
+        ));
     }
-    if command_name.is_some() || ready.is_some() {
-        let client = PeerClient::for_peer(&peer)
-            .map_err(|_| TaskError::MachineUnreachable(peer.name.clone()))?;
+    if (command_name.is_some() || ready.is_some())
+        && !peer
+            .capabilities
+            .iter()
+            .any(|cap| cap == crate::platform::metadata::REMOTE_NAMED_COMMANDS_CAPABILITY)
+    {
+        let client = PeerClient::for_peer(&peer).map_err(|_| {
+            TaskError::MachineUnreachable(state.peers.unreachable_message(&peer, now_ms()))
+        })?;
         let caps = match client.capabilities().await {
-            Ok(caps) => caps,
+            Ok(caps) => {
+                state.peers.mark_seen(&peer.peer_id).await;
+                caps
+            }
             Err(error) => return Err(refusal(state, &peer, error).await),
         };
         if !caps
@@ -408,6 +422,7 @@ pub(crate) async fn command_result(state: &AppState, task: &Task) -> Option<(Opt
         .read_task_detail(remote_task_id)
         .await
         .ok()?;
+    state.peers.mark_seen(peer_id).await;
     if there.state.is_terminal() {
         apply(state, task, &there).await;
     }
@@ -575,8 +590,23 @@ async fn refusal(state: &AppState, peer: &Peer, error: PeerError) -> TaskError {
 async fn refusal_detailed(state: &AppState, peer: &Peer, error: PeerCallError) -> TaskError {
     let machine = peer.name.clone();
     match error.error {
-        PeerError::Unreachable(_) | PeerError::NoAnswer(_) => {
-            TaskError::MachineUnreachable(machine)
+        PeerError::Unreachable(why) => {
+            state.peers.presence.down_with(
+                &peer.peer_id,
+                super::peers::PeerLinkStage::ConnectFailed,
+                format!("TCP connect failed ({why})"),
+            );
+            TaskError::MachineUnreachable(state.peers.unreachable_message(peer, now_ms()))
+        }
+        PeerError::NoAnswer(why) => {
+            state.peers.presence.down_with(
+                &peer.peer_id,
+                super::peers::PeerLinkStage::HttpTimeout,
+                format!(
+                    "TCP connected, but Muqun Gateway timed out answering request ({why}; machine may be under heavy load)"
+                ),
+            );
+            TaskError::MachineUnreachable(state.peers.unreachable_message(peer, now_ms()))
         }
         PeerError::Unauthorized => {
             unauthorized(state, &peer.peer_id).await;
@@ -852,14 +882,16 @@ async fn follow(state: AppState, peer_id: String) {
                 match follow_feed(&state, &client, &peer, &mut feed).await {
                     Ended::Idle => return leave(&state, &peer_id).await,
                     Ended::Forgotten => return,
-                    // The socket closing is the peer going away: unreachable
-                    // now, not once its last answer is two minutes old.
+                    // Record the WebSocket drop and immediately re-verify HTTP
+                    // reachability on the next iteration before declaring the
+                    // machine offline, so a brief load-induced WS drop does
+                    // not falsely take a compiling peer offline.
                     Ended::Socket if opened.elapsed() >= IDLE_CHECK => {
-                        state.peers.presence.down(&peer_id);
+                        state.peers.presence.socket_disconnected(&peer_id);
                         retry = RETRY_FIRST;
                         continue;
                     }
-                    Ended::Socket => state.peers.presence.down(&peer_id),
+                    Ended::Socket => state.peers.presence.socket_disconnected(&peer_id),
                 }
             }
             Err(PeerError::Unauthorized) => return unauthorized(&state, &peer_id).await,
@@ -1004,8 +1036,37 @@ async fn refresh(
         // `peer_reachable`/`peer_last_seen_ms` (§10.12) reach the phone and
         // a blocked `tasks.wait` wakes to them.
         Err(error) => {
-            if matches!(error, PeerError::Unreachable(_) | PeerError::NoAnswer(_)) {
-                state.peers.presence.down(&peer.peer_id);
+            match error {
+                PeerError::Unreachable(why) => {
+                    state.peers.presence.down_with(
+                        &peer.peer_id,
+                        super::peers::PeerLinkStage::ConnectFailed,
+                        format!("TCP connect failed ({why})"),
+                    );
+                }
+                PeerError::NoAnswer(why) => {
+                    let probe_alive = match PeerClient::for_peer_busy_probe(peer) {
+                        Ok(probe) => tokio::time::timeout(
+                            super::peer_client::BUSY_PROBE_REQUEST_TIMEOUT,
+                            probe.ping(),
+                        )
+                        .await
+                        .is_ok_and(|res| res.is_ok()),
+                        Err(_) => false,
+                    };
+                    if probe_alive {
+                        state.peers.mark_seen(&peer.peer_id).await;
+                    } else {
+                        state.peers.presence.down_with(
+                            &peer.peer_id,
+                            super::peers::PeerLinkStage::HttpTimeout,
+                            format!(
+                                "TCP connected, but Muqun Gateway timed out answering HTTP probe ({why}; machine may be under heavy load)"
+                            ),
+                        );
+                    }
+                }
+                _ => {}
             }
             state.tasks.republish(mirror).await;
             Some(false)
@@ -1090,6 +1151,11 @@ async fn open_mirrors(state: &AppState, peer_id: &str) -> Vec<Task> {
 }
 
 /// Ended delegations stay subscribed so a new turn arrives as a normal frame.
+/// Whether any non-terminal task mirror is currently watching `peer_id`.
+pub(crate) async fn has_open_mirrors(state: &AppState, peer_id: &str) -> bool {
+    !watched_mirrors(state, peer_id).await.is_empty()
+}
+
 async fn watched_mirrors(state: &AppState, peer_id: &str) -> Vec<Task> {
     // Recent history must not push an older, still-running mirror out of
     // the socket's page. Reserve the existing full page for open work.
@@ -3608,5 +3674,106 @@ mod tests {
             json!("peer_unreachable_full_result_pending"),
             "{offline}"
         );
+    }
+
+    #[tokio::test]
+    async fn overloaded_peer_answers_slow_health_check_stays_online_and_exposes_link_stage() {
+        use crate::fleet::manifest::MachineState;
+        use crate::fleet::peers::PeerLinkStage;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+        let stall_ping = Arc::new(AtomicBool::new(true));
+        let stall_flag = stall_ping.clone();
+        let router = peer_router(mini.clone()).layer(axum::middleware::from_fn(
+            move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+                let stall_flag = stall_flag.clone();
+                async move {
+                    if req.uri().path() == "/api/fleet/ping" && stall_flag.load(Ordering::SeqCst) {
+                        // Simulate load > 120 where HTTP response takes longer than the 5 s fast probe.
+                        tokio::time::sleep(Duration::from_millis(5600)).await;
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+        let live_url = serve(router).await;
+
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        let seventy_s_ago = now_ms().saturating_sub(70_000);
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &live_url, Some(seventy_s_ago)))
+            .await;
+
+        // 1. Even with >5 s ping latency during heavy compilation, `exec.run` escalates
+        //    to the busy probe (4 s TCP connect, 20 s HTTP read) and succeeds instead of
+        //    falsely failing with `machine_unreachable`.
+        let ran = run_as(&coding, "mini", "uptime", 10)
+            .await
+            .expect("overloaded peer answering within busy probe window must stay reachable");
+        assert_eq!(ran["machine"], json!("mini"));
+        assert!(!coding.peers.presence.is_down("srv-mini"));
+
+        let listed = coding.fleet.list(&coding).await;
+        let mini_summary = listed
+            .iter()
+            .find(|m| m.label == "mini")
+            .expect("mini in fleet.list");
+        assert_eq!(mini_summary.online, Some(true));
+        assert_eq!(mini_summary.state, MachineState::Online);
+        assert_eq!(mini_summary.link_stage, Some(PeerLinkStage::DegradedSlow));
+        assert!(
+            mini_summary
+                .status_detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("answered slowly"),
+            "{mini_summary:?}"
+        );
+
+        // 2. A genuinely closed TCP port still fails fast with `ConnectFailed` and
+        //    reports the specific TCP connect segment in both `fleet.list` and `exec.run`.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_url = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+        let three_min_ago = now_ms().saturating_sub(180_000);
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &closed_url, Some(three_min_ago)))
+            .await;
+
+        let started = std::time::Instant::now();
+        let err = run_as(&coding, "mini", "uptime", 5)
+            .await
+            .expect_err("closed TCP port must fail with machine_unreachable");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "closed port must fail fast, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(err["error"], json!("machine_unreachable"), "{err}");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("TCP connect failed"),
+            "expected specific connect failure segment in message: {err}"
+        );
+
+        let listed = coding.fleet.list(&coding).await;
+        let mini_offline = listed
+            .iter()
+            .find(|m| m.label == "mini")
+            .expect("mini in fleet.list");
+        assert_eq!(mini_offline.online, Some(false));
+        assert_eq!(mini_offline.state, MachineState::Offline);
+        assert_eq!(mini_offline.link_stage, Some(PeerLinkStage::ConnectFailed));
     }
 }

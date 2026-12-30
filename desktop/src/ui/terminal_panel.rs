@@ -2373,6 +2373,11 @@ impl UiState {
         rect: [f32; 4],
         scale: f32,
     ) {
+        if let Some(ti) = tile_idx {
+            if !self.tiles.get(ti).is_some_and(|t| t.is_terminal()) {
+                return;
+            }
+        }
         let Some(ti) = tile_idx.filter(|ti| self.tile_of_terminal() != Some(*ti)) else {
             self.terminal_layout(surface, rect, scale);
             return;
@@ -2388,7 +2393,9 @@ impl UiState {
             Some(tab) => tab,
             None => match self.spawn_background_tab(size) {
                 Some(tab) => {
-                    self.tiles[ti].term_tab = Some(tab);
+                    if let Some(tile) = self.tiles.get_mut(ti) {
+                        tile.term_tab = Some(tab);
+                    }
                     return;
                 }
                 None => return,
@@ -6588,5 +6595,41 @@ mod tests {
                 .any(|k| matches!(k, TermSurfaceKey::Tile(_))),
             "collapsing out of split mode must clear stale Tile surface sizes"
         );
+    }
+
+    #[test]
+    fn stale_layout_callback_for_closed_popped_lazygit_tile_is_ignored() {
+        let (tx, _rx) = commands::channel();
+        let mut state = UiState::new(tx);
+        for n in 0..3 {
+            let mut tile = super::super::Tile::session(format!("ses-{n}"));
+            tile.popped = false;
+            state.tiles.push(tile);
+        }
+        let mut lazygit_tile = super::super::Tile::empty();
+        lazygit_tile.set_terminal_tab(0);
+        lazygit_tile.popped = true;
+        state.tiles.push(lazygit_tile);
+        assert_eq!(state.tiles.len(), 4);
+
+        // Closing or replacing the popped lazygit floating tile shrinks `tiles` to len 3.
+        state.close_tile(3);
+        assert_eq!(state.tiles.len(), 3);
+        let tabs_before = state.term.tabs.len();
+
+        // A stale `on_layout` callback firing during exit animation for `tile_idx = Some(3)`
+        // must neither panic (`index out of bounds: the len is 3 but the index is 3`)
+        // nor record a ghost surface size or spawn a background shell tab.
+        state.terminal_tile_layout(
+            TermSurfaceKey::Tile(3),
+            Some(3),
+            [120.0, 80.0, 900.0, 620.0],
+            1.0,
+        );
+        assert_eq!(state.term.tabs.len(), tabs_before);
+        assert!(!state
+            .term
+            .surface_sizes
+            .contains_key(&TermSurfaceKey::Tile(3)));
     }
 }

@@ -259,6 +259,7 @@ pub(crate) async fn bind_bot(db: &SqliteStore, args: BindArgs) -> anyhow::Result
             role: req_role,
             spec: Some(candidate_spec),
             fallback: None,
+            default_shepherd: None,
             base_rev: None,
         })
         .map_err(|invalid| anyhow::anyhow!("{}", invalid.message()))?;
@@ -668,6 +669,7 @@ mod tests {
                     machine: None,
                 },
                 fallback: vec![],
+                default_shepherd: false,
             })
             .unwrap(),
             "dev-1",

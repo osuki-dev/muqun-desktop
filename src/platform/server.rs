@@ -250,9 +250,13 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     let history =
         terminal::history_sqlite::repository(&config, db.clone(), scrollback.clone()).await;
     let live_label = Arc::new(std::sync::RwLock::new(config.label.clone()));
+    let live_max_present_file_mb = Arc::new(std::sync::atomic::AtomicU64::new(
+        config.mcp.max_present_file_mb,
+    ));
     let state = AppState {
         config,
         live_label,
+        live_max_present_file_mb,
         system_op_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         pending_pairing: Arc::new(Mutex::new(None)),
         pairing_requests: Arc::new(Mutex::new(VecDeque::new())),

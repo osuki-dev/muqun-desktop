@@ -476,10 +476,22 @@ impl UiState {
         match result {
             Ok(rf) => {
                 v.name = rf.name.clone();
-                v.meta.size = rf.size.or(Some(rf.bytes.len() as u64));
                 v.kind = files::kind_of(Path::new(&rf.name), rf.mime.as_deref());
-                // Cache remote bytes locally for Save as… and image rendering.
-                let cached = cache_remote_file(&rf.name, &rf.bytes);
+                // Reuse pre-streamed local cache file when present, else write in-memory bytes.
+                let cached = rf
+                    .cached_path
+                    .clone()
+                    .filter(|p| p.is_file())
+                    .or_else(|| cache_remote_file(&rf.name, &rf.bytes));
+                v.meta.size = rf
+                    .size
+                    .or_else(|| {
+                        cached
+                            .as_deref()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .map(|m| m.len())
+                    })
+                    .or(Some(rf.bytes.len() as u64));
                 v.path = cached;
                 if v.kind.opens_in_system() {
                     let Some(local_path) = v.path.as_deref() else {
@@ -504,7 +516,15 @@ impl UiState {
                         Body::Failed("could not cache remote image".into())
                     };
                 } else if v.kind.reads_text() || v.kind == FileKind::Other {
-                    v.body = match files::load_text_bytes(&rf.bytes) {
+                    let loaded = if rf.bytes.is_empty() {
+                        v.path
+                            .as_deref()
+                            .map(files::load_text)
+                            .unwrap_or_else(|| files::load_text_bytes(&rf.bytes))
+                    } else {
+                        files::load_text_bytes(&rf.bytes)
+                    };
+                    v.body = match loaded {
                         Loaded::Text { text, truncated } => {
                             if v.kind == FileKind::Other {
                                 v.kind = FileKind::Text(None);
@@ -534,11 +554,30 @@ impl UiState {
     }
 }
 
+/// Create or verify a user-private cache directory for remote file previews.
+pub(crate) fn remote_cache_dir() -> std::io::Result<PathBuf> {
+    let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("muqun-remote-files");
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(&dir)?;
+    if !std::fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(std::io::Error::other("invalid remote file cache directory"));
+    }
+    Ok(dir)
+}
+
 /// Cache downloaded remote file bytes into a temporary file so image decoding
 /// and Save as… work identically to local files.
 fn cache_remote_file(name: &str, bytes: &[u8]) -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join("muqun-remote-files");
-    std::fs::create_dir_all(&dir).ok()?;
+    use std::io::Write as _;
+    let dir = remote_cache_dir().ok()?;
     let safe_name: String = name
         .chars()
         .map(|c| {
@@ -553,8 +592,17 @@ fn cache_remote_file(name: &str, bytes: &[u8]) -> Option<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let path = dir.join(format!("{stamp}-{safe_name}"));
-    std::fs::write(&path, bytes).ok()?;
+    let uniq = uuid::Uuid::new_v4().simple();
+    let path = dir.join(format!("{stamp}-{uniq}-{safe_name}"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).ok()?;
+    file.write_all(bytes).ok()?;
     Some(path)
 }
 
@@ -1573,6 +1621,7 @@ mod tests {
             mime: None,
             size: Some(7),
             bytes: b"content".to_vec(),
+            cached_path: None,
         };
         s.remote_file_loaded_using("another-computer", path, Ok(file()), |_| {
             panic!("a different computer must not satisfy the pending open");
@@ -1811,6 +1860,7 @@ mod tests {
                 mime: Some("text/plain".into()),
                 size: Some(15),
                 bytes: b"fn main() {}\n".to_vec(),
+                cached_path: None,
             }),
         );
         assert!(matches!(
