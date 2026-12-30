@@ -1615,14 +1615,18 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
                     .fill(k.c.bg_accent.alpha(if k.dark { 0.14 } else { 0.09 }))
                     .center()
                     .child(agent_mark);
-                let summary_md = rune_kit::Markdown::new(&summary)
-                    .selectable(true)
-                    .highlights(super::prose_accents(&summary, k))
-                    .style(
-                        super::message_style(k)
-                            .body_font(k.ty.ui_compact.lh(k.ty.ui_compact.size * 1.45)),
-                    )
-                    .build(k);
+                let summary_md =
+                    super::configure_markdown_links(rune_kit::Markdown::new(&summary), k)
+                        .selectable(true)
+                        .highlights(super::prose_accents(&summary, k))
+                        .style(
+                            super::message_style(k)
+                                .body_font(k.ty.ui_compact.lh(k.ty.ui_compact.size * 1.45)),
+                        )
+                        .on_link_tx(|s: &mut crate::ui::UiState, url: &str, tx: &mut rune::Tx| {
+                            super::open_markdown_link(s, url, tx);
+                        })
+                        .build(k);
                 let body = row()
                     .key(format!("sys-handoff-row-{id}"))
                     .w_full()

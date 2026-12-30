@@ -255,9 +255,67 @@ pub fn open_markdown_link(s: &mut UiState, url: &str, tx: &mut rune::Tx) {
     s.open_timeline_file(target);
 }
 
+/// Match a standalone web URL wrapped in inline-code backticks
+/// (e.g. `` `https://console.example.com/admin` ``) so it highlights
+/// in theme accent ink and opens directly on click, while rejecting shell
+/// snippets with whitespace or template placeholders (`<domain>`, `{id}`, `...`).
+pub(crate) fn inline_code_url(code: &str) -> Option<String> {
+    let trimmed = code.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains('<')
+        || trimmed.contains('>')
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.contains("...")
+        || trimmed.contains('…')
+    {
+        return None;
+    }
+    let rest = if trimmed.len() > 8
+        && trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else if trimmed.len() > 7
+        && trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if host.is_empty()
+        || (!host.contains('.')
+            && !host.starts_with("localhost")
+            && !host.starts_with("127.")
+            && !host.starts_with('['))
+    {
+        return None;
+    }
+    if trimmed.ends_with(['.', ',', ';', ':', ')', ']', '\'', '"']) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Enable inline-code URL autolinking (for URLs inside shell commands) plus
+/// theme-accent link highlighting for standalone backticked URLs.
+pub(crate) fn configure_markdown_links(md: Markdown, k: &Kit) -> Markdown {
+    md.autolink_code(true)
+        .code_link(k.c.text_accent, inline_code_url)
+}
+
 /// Apply theme-aware math ink, subtle inline pill highlight, and display card styling.
 pub(crate) fn apply_math_theme(style: MarkdownStyle, k: &Kit) -> MarkdownStyle {
     style
+        .link(k.c.text_accent)
+        .link_hover(k.c.text_accent)
+        .link_underline(k.c.bg_accent.alpha(0.38))
         .math_color(k.c.text_base.mix(k.c.text_accent, 0.68))
         .math_inline_bg(k.c.bg_accent.alpha(if k.dark { 0.14 } else { 0.11 }))
         .math_block(
@@ -517,7 +575,7 @@ fn prose_plain(cx: &Tcx, key: &str, body: &str) -> El {
         .map(|(range, paint)| (vec![range], paint))
         .collect();
     highlights.extend(search_highlights(cx, body));
-    let md = Markdown::new(body)
+    let md = configure_markdown_links(Markdown::new(body), cx.k)
         .highlights(highlights)
         .style(message_style(cx.k))
         .selectable(true)
@@ -1726,5 +1784,66 @@ on:
         assert_eq!(multi_accents.len(), 2);
         assert_eq!(&multi[multi_accents[0].0.clone()], "$alpha");
         assert_eq!(&multi[multi_accents[1].0.clone()], "$beta");
+    }
+
+    #[test]
+    fn inline_code_and_prose_urls_are_highlighted_and_clickable() {
+        use rune::{Env, Runtime};
+
+        assert_eq!(
+            super::inline_code_url("https://console.example.com/admin").as_deref(),
+            Some("https://console.example.com/admin")
+        );
+        assert_eq!(
+            super::inline_code_url("http://localhost:3000/api").as_deref(),
+            Some("http://localhost:3000/api")
+        );
+        assert_eq!(super::inline_code_url("https://<domain>/admin"), None);
+        assert_eq!(
+            super::inline_code_url("curl -fsSL https://muqun.dev/gateway.sh | sh"),
+            None
+        );
+        // Multibyte UTF-8 strings whose byte length >= 8 must never panic on char boundaries.
+        assert_eq!(super::inline_code_url("——status—check——"), None);
+        assert_eq!(super::inline_code_url("café—résumé—node"), None);
+        assert_eq!(
+            super::inline_code_url("https://example.com/docs/overview").as_deref(),
+            Some("https://example.com/docs/overview")
+        );
+
+        #[derive(Default)]
+        struct LinkState {
+            opened: Vec<String>,
+        }
+
+        const SRC: &str = "1. Verify domain configuration.\n2. Open `https://console.example.com/admin`, or run `curl -fsSL https://muqun.dev/gateway.sh | sh`.";
+        let mut rt = Runtime::new(
+            LinkState::default(),
+            |_: &LinkState, _: &mut rune::Cx<LinkState>| {
+                let k = super::Kit::neutral(false);
+                super::configure_markdown_links(super::Markdown::new(SRC), &k)
+                    .style(super::message_style(&k))
+                    .selectable(true)
+                    .on_link(|st: &mut LinkState, url: &str| st.opened.push(url.to_owned()))
+                    .build(&k)
+            },
+            (720.0, 240.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        let links: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "link")
+            .filter_map(|e| e.key)
+            .collect();
+        assert_eq!(
+            links,
+            [
+                "https://console.example.com/admin",
+                "https://muqun.dev/gateway.sh"
+            ]
+        );
     }
 }

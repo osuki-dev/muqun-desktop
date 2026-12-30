@@ -1308,16 +1308,19 @@ fn markdown(k: &Kit, look: &crate::theme::look::Look, source: &Arc<str>) -> El {
                     .px(32.0)
                     .py(24.0)
                     .child(
-                        Markdown::new(source.to_string())
-                            .style(crate::ui::parts::apply_math_theme(
-                                rune_kit::MarkdownStyle::from_kit(k),
-                                k,
-                            ))
-                            .selectable(true)
-                            .on_link_tx(|s: &mut UiState, url: &str, tx: &mut rune::Tx| {
-                                crate::ui::parts::open_markdown_link(s, url, tx);
-                            })
-                            .build(k),
+                        crate::ui::parts::configure_markdown_links(
+                            Markdown::new(source.to_string()),
+                            k,
+                        )
+                        .style(crate::ui::parts::apply_math_theme(
+                            rune_kit::MarkdownStyle::from_kit(k),
+                            k,
+                        ))
+                        .selectable(true)
+                        .on_link_tx(|s: &mut UiState, url: &str, tx: &mut rune::Tx| {
+                            crate::ui::parts::open_markdown_link(s, url, tx);
+                        })
+                        .build(k),
                     ),
             );
             look_copy.stylize_tree(k, &mut out);

@@ -304,7 +304,7 @@ pub fn what_block(k: &Kit, request: &PermissionRequest, subject: &str) -> Option
     }
     if let Some(message) = request.message.as_ref().filter(|m| !m.trim().is_empty()) {
         what = what.child(
-            Markdown::new(message)
+            super::configure_markdown_links(Markdown::new(message), k)
                 .style(super::apply_math_theme(
                     rune_kit::MarkdownStyle::from_kit(k),
                     k,
