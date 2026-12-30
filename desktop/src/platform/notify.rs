@@ -260,25 +260,33 @@ mod backend {
             .name("muqun-notify".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    if let Job::Show(notice) = job {
-                        // Pass title and body strictly via positional `argv` so
-                        // arbitrary quotes/newlines never interpolate into script source.
-                        let _ = Command::new("/usr/bin/osascript")
-                            .arg("-e")
-                            .arg("on run argv")
-                            .arg("-e")
-                            .arg(
-                                "display notification (item 2 of argv) with title (item 1 of argv)",
-                            )
-                            .arg("-e")
-                            .arg("end run")
-                            .arg("--")
-                            .arg(&notice.title)
-                            .arg(&notice.body)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
+                    match job {
+                        Job::Show(notice) => {
+                            // Pass title and body strictly via positional `argv` so
+                            // arbitrary quotes/newlines never interpolate into script source.
+                            let _ = Command::new("/usr/bin/osascript")
+                                .arg("-e")
+                                .arg("on run argv")
+                                .arg("-e")
+                                .arg(
+                                    "display notification (item 2 of argv) with title (item 1 of argv)",
+                                )
+                                .arg("-e")
+                                .arg("end run")
+                                .arg("--")
+                                .arg(&notice.title)
+                                .arg(&notice.body)
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                        Job::Withdraw(tag) => {
+                            tracing::trace!(
+                                %tag,
+                                "osascript notifications do not expose withdrawal by tag"
+                            );
+                        }
                     }
                 }
             })
