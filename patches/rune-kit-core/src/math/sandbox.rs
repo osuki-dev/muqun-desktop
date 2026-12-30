@@ -33,7 +33,12 @@ const MAX_LINEAR_MEMORY: usize = 16 * 1024 * 1024;
 /// Reset the healthy guest instance if its linear memory grew past 8 MiB to keep worker RSS tight.
 const RECYCLE_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum wall-clock duration allowed for one formula (parse + layout + decode + raster).
+/// Unoptimized debug builds run the `wasmi` interpreter ~10-15x slower and execute
+/// under parallel test CPU contention while `FUEL_BUDGET` remains identically enforced.
+#[cfg(not(debug_assertions))]
 const WALL_DEADLINE: Duration = Duration::from_millis(250);
+#[cfg(debug_assertions)]
+const WALL_DEADLINE: Duration = Duration::from_millis(2500);
 /// Hard ceiling when inflating `ratex-math.wasm.deflate` (actual `.wasm` is ~810 KiB).
 const MAX_WASM_INFLATE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum queued background jobs so rapid scrolling over adversarial messages never backs up RAM.
@@ -208,6 +213,9 @@ impl Sandbox {
         tex: &str,
         rasterize: impl FnOnce(&wire::DisplayList<'_>) -> Option<T>,
     ) -> Option<T> {
+        if self.slot.is_none() {
+            self.slot = self.fresh_instance();
+        }
         let started = rune::time::now();
         let bytes = self.eval_wire(tex)?;
         if started.elapsed() > WALL_DEADLINE {

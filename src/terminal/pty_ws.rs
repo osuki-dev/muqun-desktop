@@ -2106,35 +2106,60 @@ mod windows_tests {
         let mut output = String::new();
         let mut sent_cmd = false;
         let mut saw_exit = None;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, ws.next()).await {
-            if let ClientMsgWs::Text(text) = msg {
-                let val: serde_json::Value = serde_json::from_str(&text).unwrap();
-                match val["t"].as_str() {
-                    Some("output") => {
-                        let raw = base64::engine::general_purpose::STANDARD
-                            .decode(val["data"].as_str().unwrap())
-                            .unwrap();
-                        output.push_str(&String::from_utf8_lossy(&raw));
-                        if !sent_cmd && (output.contains('>') || output.contains("PS ")) {
-                            sent_cmd = true;
-                            let cmd = b"echo MUQUN_WIN_CONPTY_OK\r\nexit 0\r\n";
-                            ws.send(ClientMsgWs::text(
-                                json!({
-                                    "t": "input",
-                                    "data": base64::engine::general_purpose::STANDARD.encode(cmd),
-                                })
-                                .to_string(),
-                            ))
-                            .await
-                            .unwrap();
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(60);
+        while tokio::time::Instant::now() < deadline {
+            let step_wait = Duration::from_secs(3)
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            match tokio::time::timeout(step_wait, ws.next()).await {
+                Ok(Some(Ok(ClientMsgWs::Text(text)))) => {
+                    let val: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    match val["t"].as_str() {
+                        Some("output") => {
+                            let raw = base64::engine::general_purpose::STANDARD
+                                .decode(val["data"].as_str().unwrap())
+                                .unwrap();
+                            output.push_str(&String::from_utf8_lossy(&raw));
+                            if !sent_cmd && (output.contains('>') || output.contains("PS ")) {
+                                sent_cmd = true;
+                                let cmd = b"echo MUQUN_WIN_CONPTY_OK\r\nexit 0\r\n";
+                                ws.send(ClientMsgWs::text(
+                                    json!({
+                                        "t": "input",
+                                        "data": base64::engine::general_purpose::STANDARD.encode(cmd),
+                                    })
+                                    .to_string(),
+                                ))
+                                .await
+                                .unwrap();
+                            }
                         }
+                        Some("exit") => {
+                            saw_exit = val["code"].as_i64();
+                            break;
+                        }
+                        _ => {}
                     }
-                    Some("exit") => {
-                        saw_exit = val["code"].as_i64();
-                        break;
+                }
+                Ok(Some(Ok(_))) => {}
+                Ok(None | Some(Err(_))) => break,
+                Err(_) => {
+                    // Cold .NET `pwsh.exe` startup under parallel CI CPU load can emit
+                    // its window title and block >20s before drawing `PS >`; ConPTY buffers
+                    // stdin immediately once opened, so queue the probe after 6s quiet.
+                    if !sent_cmd && started.elapsed() >= Duration::from_secs(6) {
+                        sent_cmd = true;
+                        let cmd = b"echo MUQUN_WIN_CONPTY_OK\r\nexit 0\r\n";
+                        ws.send(ClientMsgWs::text(
+                            json!({
+                                "t": "input",
+                                "data": base64::engine::general_purpose::STANDARD.encode(cmd),
+                            })
+                            .to_string(),
+                        ))
+                        .await
+                        .unwrap();
                     }
-                    _ => {}
                 }
             }
         }
