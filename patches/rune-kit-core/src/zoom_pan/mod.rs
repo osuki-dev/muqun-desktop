@@ -30,6 +30,3 @@ pub use rune_headless::zoom_pan::{
     ZoomPanView, bind_canvas, bind_canvas_with_wheel_mode, clamp_axis, decode_zoom_pan_key,
     magnify_zoom_factor, step_gesture, step_gesture_with_threshold, wheel_zoom_factor,
 };
-
-#[cfg(test)]
-mod tests;

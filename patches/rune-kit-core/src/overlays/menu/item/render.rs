@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{
-    BoolHandler, Color, Direction, El, Key, KeyHandler, Spring, TextStyle, TxHandler, col, el,
+    BoolHandler, Color, Direction, El, KeyHandler, Spring, TextStyle, TxHandler, col, el,
     icon, row, spacer, text,
 };
 
@@ -15,7 +15,6 @@ use super::super::access_key::access_key_text;
 use super::super::state::{MenuCloser, run_item_select};
 use super::super::wiring::{
     Closers, MenuStyle, RowHover, SUBMENU_HOVER_DELAY, SUBMENU_SWITCH_DELAY, close_other_submenus,
-    plain, submenu_arrows,
 };
 use super::super::super::popover::anchored;
 use crate::{Keybind, Kit, State, headless};
@@ -90,7 +89,7 @@ impl MenuItem {
         menu_closer: Option<&MenuCloser>,
         layer: &mut Vec<El>,
     ) -> El {
-        let MenuStyle { standard, look, leading_check, trailing_slots, show_cues } = style;
+        let MenuStyle { standard, look, leading_check, trailing_slots, dual_trailing, show_cues } = style;
         let key = self.key.take().unwrap_or_else(|| format!("{menu_key}-item{index}"));
         let a11y_name = self.a11y_label.take().unwrap_or_else(|| self.label.clone());
         let c = &k.c;
@@ -150,11 +149,25 @@ impl MenuItem {
         if let Some(h) = self.help.take() {
             h_item = h_item.help(h);
         }
-        let a11y_desc = self.a11y_description.as_deref().or(self.description.as_deref());
-        match (a11y_desc, self.badge.as_deref()) {
-            (Some(d), Some(b)) => h_item = h_item.description([d, ", ", b].concat()),
-            (Some(d), None) | (None, Some(d)) => h_item = h_item.description(d),
-            (None, None) => {}
+        {
+            let a11y_desc = self.a11y_description.as_deref().or(self.description.as_deref());
+            let mut desc_parts = [a11y_desc, self.display_shortcut.as_deref(), self.badge.as_deref()]
+                .into_iter()
+                .flatten();
+            if let Some(first) = desc_parts.next() {
+                if let Some(second) = desc_parts.next() {
+                    let mut joined = String::from(first);
+                    joined.push_str(", ");
+                    joined.push_str(second);
+                    for rest in desc_parts {
+                        joined.push_str(", ");
+                        joined.push_str(rest);
+                    }
+                    h_item = h_item.description(joined);
+                } else {
+                    h_item = h_item.description(first);
+                }
+            }
         }
         if let Some((_, open)) = &self.sub {
             h_item = h_item.expanded(*open);
@@ -201,7 +214,7 @@ impl MenuItem {
         }
         let has_trailing_check = !leading_check && self.checked.is_some();
         let has_sub = self.sub.is_some();
-        let has_shortcut = self.shortcut.is_some() || self.shortcut_keybind.is_some();
+        let has_trailing_meta = self.has_trailing_meta();
         let slot = k.text_size(TRAILING_SLOT);
         if leading_check {
             if let Some(on) = self.checked {
@@ -211,10 +224,13 @@ impl MenuItem {
             }
         }
         e = e.child(content);
-        if has_shortcut || self.badge.is_some() || has_trailing_check || has_sub || trailing_slots > 0 {
+        if has_trailing_meta || has_trailing_check || has_sub || trailing_slots > 0 {
             e = e.child(spacer().a11y_hidden());
         }
-        if let Some(kb) = self.shortcut_keybind.take() {
+        if let Some(s) = self.display_shortcut.take() {
+            let st = TextStyle { line_height: k.text_size(11.0), ..k.ty.small_medium };
+            e = e.child(text(s).key("shortcut").font(st).color(c.text_faint).dir(Direction::Ltr).a11y_hidden());
+        } else if let Some(kb) = self.shortcut_keybind.take() {
             e = e.child(kb.build(k).key("shortcut").a11y_hidden());
         } else if let Some(s) = self.shortcut.take() {
             if look.keybind_shortcuts.unwrap_or(false) {
@@ -254,11 +270,7 @@ impl MenuItem {
             let sub_menu = [key.as_str(), "-sub-menu"].concat();
             let siblings = siblings.clone();
             e = e.chain_on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
-                if !plain(ev)
-                    || !(ev.key == submenu_arrows(tx).0
-                        || ev.key == Key::Enter
-                        || matches!(&ev.key, Key::Text(t) if t == " "))
-                {
+                if !headless::is_submenu_open_key(ev, tx.key_direction()) {
                     return false;
                 }
                 if let Some((index, closers)) = &siblings {
@@ -330,7 +342,7 @@ impl MenuItem {
                 if let Some(set) = &toggle {
                     let (set, row_key) = (set.clone(), key.clone());
                     surface = surface.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
-                        if !plain(ev) || !(ev.key == submenu_arrows(tx).1 || ev.key == Key::Escape) {
+                        if !headless::is_submenu_close_key(ev, tx.key_direction()) {
                             return false;
                         }
                         tx.focus(row_key.clone(), true);
@@ -341,7 +353,7 @@ impl MenuItem {
                 layer.push(anchored(k, surface, &key, self.sub_placement, self.sub_gutter));
                 layer.extend(deeper);
             }
-        } else if trailing_slots >= 2 {
+        } else if trailing_slots >= 2 || (dual_trailing && has_trailing_check) {
             e = e.child(el().key("chevron-slot").size(slot, slot).a11y_hidden());
         } else if trailing_slots == 1 && !has_trailing_check {
             e = e.child(el().key("trailing-slot").size(slot, slot).a11y_hidden());

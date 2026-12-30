@@ -1,22 +1,13 @@
 # Local rune patches
 
 `desktop/Cargo.toml` pins `anomalyco/rune` to
-`580a9f3af07c4761abebf84c6b10559a8848d0b8`. That upstream revision does not
-compile as published:
+`14fc0b718c31c02ecbe2f96a805a5f440bfec004`.
 
-- `rune-dbus` added an iterative `Drop` for `Value` without updating the
-  move-out patterns in its own crate and its workspace callers (`E0509`).
-  `patches/rune-dbus` keeps the iterative `Clone`/`PartialEq`/`Debug`
-  implementations but drops the `Drop` impl and fixes the local value
-  conversions.
-- `rune-media-av` merged Linux media changes that left a missing `Duration`
-  import, stale `unpack_frame` call sites, and an audio-duration helper whose
-  return type disagrees with `normalize_duration_ns`. `patches/rune-media-av`
-  fixes only those compile errors.
-- `rune-kit-core`'s iterative menu walker borrows `item.sub` twice in
-  `hydrate_entries`. `patches/rune-kit-core` combines the two branches into one
-  mutable borrow.
+Upstream `14fc0b718c31` resolved the earlier `rune-dbus`, `rune-media-av`, and
+`rune-kit-core` menu borrow compile fixes, so `patches/rune-dbus` and
+`patches/rune-media-av` have been removed.
 
-These are path-patched from the root `Cargo.toml` via
-`[patch."https://github.com/anomalyco/rune"]`. Remove the patch entries and
-directories once upstream fixes the revision or when moving to a fixed rev.
+`patches/rune-kit-core` is retained solely for Muqun Desktop's CJK LaTeX math
+font fallback, prewarmed raster deadlines, and theme-aware math styling builders
+(`MarkdownStyle::math_color`, `math_inline_bg`, `math_block`, and
+`math::render_rgba_for_proof`).

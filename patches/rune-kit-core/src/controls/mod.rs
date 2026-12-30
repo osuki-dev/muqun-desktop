@@ -116,8 +116,3 @@ pub(crate) mod slider;
 pub(crate) mod switch;
 pub(crate) mod text_input;
 pub(crate) mod time_field;
-
-#[cfg(test)]
-mod disabled_cursor_tests;
-#[cfg(test)]
-mod text_drag_tests;

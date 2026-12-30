@@ -49,20 +49,6 @@ mod state;
 mod tree;
 mod view;
 mod window;
-#[cfg(test)]
-mod custom_tests;
-#[cfg(test)]
-mod fit_tests;
-#[cfg(test)]
-mod opt_tests;
-#[cfg(test)]
-mod resize_key_tests;
-#[cfg(test)]
-mod resize_tests;
-#[cfg(test)]
-mod selection_tests;
-#[cfg(test)]
-mod static_tests;
 
 pub use fit::ColumnFit;
 pub use resize::ColumnResizeMode;

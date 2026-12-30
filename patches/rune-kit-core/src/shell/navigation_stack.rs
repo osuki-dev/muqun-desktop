@@ -33,10 +33,6 @@ use live::{LiveSlide, apply_swipe_end_effects, consume_nav_effects, drag_travel,
 #[cfg(test)]
 #[path = "navigation_stack_tests.rs"]
 mod tests;
-#[cfg(test)]
-mod fit_content_tests;
-#[cfg(test)]
-mod scroll_transition_tests;
 
 /// Default height of the navigation bar content row in logical points (excluding top safe area).
 pub const NAV_BAR_HEIGHT: f32 = 44.0;

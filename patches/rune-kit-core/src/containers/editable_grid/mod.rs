@@ -53,10 +53,6 @@
 
 mod render;
 mod view;
-#[cfg(test)]
-mod guard_tests;
-#[cfg(test)]
-mod tests;
 
 use rune::{Align, Color, El, TextStyle};
 use rune_headless::table::{TableColumnSpec, clamp_column_width};

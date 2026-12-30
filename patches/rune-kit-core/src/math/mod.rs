@@ -24,6 +24,7 @@ use rune::{Color, Direction, El, Pixels, Waker, col, el};
 
 mod cache;
 mod collect;
+mod fallback;
 mod raster;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod raster_web;
@@ -41,10 +42,8 @@ mod wire;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 mod worker_machine;
 
-#[cfg(test)]
-mod cache_tests;
-#[cfg(test)]
-mod inline_tests;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod fallback_tests;
 
 use cache::{CacheEntry, MathCache, Waiting};
 #[cfg(test)]

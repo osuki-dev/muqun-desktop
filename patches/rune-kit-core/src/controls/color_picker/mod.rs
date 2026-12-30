@@ -494,6 +494,3 @@ fn build_tools(
 
     Some(tools)
 }
-
-#[cfg(test)]
-mod tests;

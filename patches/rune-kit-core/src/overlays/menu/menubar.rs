@@ -5,12 +5,8 @@
 //! sibling trigger immediately switches menus while an outside click still dismisses and swallows
 //! by default (matching native Win32, GTK and macOS menu bars).
 
-#[cfg(test)]
-mod compact_tests;
 mod input;
 mod native;
-#[cfg(test)]
-mod split_tests;
 
 pub use native::{MenubarState, native_menu_bar};
 

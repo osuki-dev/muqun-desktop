@@ -32,17 +32,8 @@ const FUEL_BUDGET: u64 = 40_000_000;
 const MAX_LINEAR_MEMORY: usize = 16 * 1024 * 1024;
 /// Reset the healthy guest instance if its linear memory grew past 8 MiB to keep worker RSS tight.
 const RECYCLE_MEMORY_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum wall-clock duration allowed for guest parse + layout + wire decode.
-#[cfg(not(debug_assertions))]
+/// Maximum wall-clock duration allowed for one formula (parse + layout + decode + raster).
 const WALL_DEADLINE: Duration = Duration::from_millis(250);
-#[cfg(debug_assertions)]
-const WALL_DEADLINE: Duration = Duration::from_millis(1500);
-/// Maximum wall-clock duration allowed for host-side outline rasterization (excluding one-time
-/// font discovery/loading).
-#[cfg(not(debug_assertions))]
-const RASTER_DEADLINE: Duration = Duration::from_millis(500);
-#[cfg(debug_assertions)]
-const RASTER_DEADLINE: Duration = Duration::from_millis(2000);
 /// Hard ceiling when inflating `ratex-math.wasm.deflate` (actual `.wasm` is ~810 KiB).
 const MAX_WASM_INFLATE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum queued background jobs so rapid scrolling over adversarial messages never backs up RAM.
@@ -223,14 +214,16 @@ impl Sandbox {
             return None;
         }
         let dl = wire::decode(&bytes)?;
-        if started.elapsed() > WALL_DEADLINE {
+        let before_fonts = rune::time::now();
+        if before_fonts.saturating_duration_since(started) > WALL_DEADLINE {
             return None;
         }
-        // Exclude one-time OS font discovery / file reads from the per-formula raster deadline.
-        raster::prewarm_fonts_for(&dl);
-        let raster_started = rune::time::now();
+        // Exclude one-time cold OS fallback-font discovery (fontconfig / CoreText / DirectWrite)
+        // from the per-formula deadline so the first CJK equation is not negatively cached.
+        raster::warm_fallback_fonts(&dl);
+        let font_wait = before_fonts.elapsed();
         let rast = rasterize(&dl)?;
-        if raster_started.elapsed() > RASTER_DEADLINE {
+        if started.elapsed().saturating_sub(font_wait) > WALL_DEADLINE {
             return None;
         }
         Some(rast)
