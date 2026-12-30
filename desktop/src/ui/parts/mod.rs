@@ -1545,30 +1545,38 @@ on:
         }
         assert!(latin_ink > 100);
 
-        if rune_kit::math::render_rgba_for_proof(r"\text{中}", false, 14.0, warm_ink, 2.0).is_none()
+        if rune_kit::math::render_rgba_for_proof(
+            r"\text{比率平均部分全体基本数量}",
+            false,
+            14.0,
+            warm_ink,
+            2.0,
+        )
+        .is_none()
         {
-            // Host has no system CJK fallback font installed (e.g. minimal Ubuntu CI container);
+            // Host lacks outlines for one or more CJK codepoints in these formulas
+            // (e.g. minimal Ubuntu CI container or Japanese-only subset font);
             // graceful `None` fallback is expected so Markdown renders raw readable text instead of tofu.
             return;
         }
 
         let cases: &[(&str, bool, u32)] = &[
             (
-                r"\text{命中率}=\frac{\text{命中}}{\text{总数}}\times100\%",
+                r"\text{比率}=\frac{\text{部分}}{\text{全体}}\times100\%",
                 true,
                 250,
             ),
-            (r"(1+\text{增长率})", false, 120),
-            (r"(1-\text{增长率})", false, 120),
-            (r"\text{基准值}\times(1+20\%)", false, 200),
-            (r"\text{测量值}-\text{请求总数}", false, 190),
-            (r"\text{测量值}\div(1+20\%)", false, 200),
+            (r"(1+\text{比率})", false, 100),
+            (r"(1-\text{比率})", false, 100),
+            (r"\text{基本量}\times(1+20\%)", false, 200),
+            (r"\text{全体}-\text{基本数量}", false, 170),
+            (r"\text{基本量}\div(1+20\%)", false, 200),
             (
-                r"\text{命中率}=\frac{\text{命中}}{\text{请求总数}}\times 100\%",
+                r"\text{平均}=\frac{\text{部分}}{\text{全体基本}}\times 100\%",
                 true,
                 300,
             ),
-            (r"x_{\text{总}}+\text{耗时（秒）}", false, 160),
+            (r"x_{\text{全}}+\text{数量}", false, 120),
         ];
 
         for &(tex, display, min_px_w) in cases {
@@ -1603,10 +1611,10 @@ on:
             );
         }
 
-        // Verify the 4-character denominator (`请求总数`) renders substantially wider than the
-        // 2-character denominator (`总数`), proving CJK characters advance cleanly without overlap.
+        // Verify the 4-character denominator (`全体基本`) renders substantially wider than the
+        // 2-character denominator (`全体`), proving CJK characters advance cleanly without overlap.
         let (w_short, _, _) = rune_kit::math::render_rgba_for_proof(
-            r"\text{命中率}=\frac{\text{命中}}{\text{总数}}\times100\%",
+            r"\text{平均}=\frac{\text{部分}}{\text{全体}}\times100\%",
             true,
             14.0,
             warm_ink,
@@ -1614,7 +1622,7 @@ on:
         )
         .expect("short denominator renders");
         let (w_long, _, _) = rune_kit::math::render_rgba_for_proof(
-            r"\text{命中率}=\frac{\text{命中}}{\text{请求总数}}\times 100\%",
+            r"\text{平均}=\frac{\text{部分}}{\text{全体基本}}\times 100\%",
             true,
             14.0,
             warm_ink,
@@ -1681,7 +1689,7 @@ on:
         }
 
         let has_cjk_font = rune_kit::math::render_rgba_for_proof(
-            r"\text{中}",
+            r"\text{比率平均部分全体基本}",
             false,
             14.0,
             rune::Color::srgb_u8(148, 52, 42),
@@ -1690,13 +1698,13 @@ on:
         .is_some();
         let body = if has_cjk_font {
             concat!(
-                "设基数为 $1$，系数为 $(1+\\text{增长率})$，核心公式：\n\n",
-                "$$\\text{命中率}=\\frac{\\text{命中}}{\\text{请求总数}}\\times 100\\%$$"
+                "基本 $1$，比例 $(1+\\text{比率})$，公式：\n\n",
+                "$$\\text{平均}=\\frac{\\text{部分}}{\\text{全体基本}}\\times 100\\%$$"
             )
         } else {
             concat!(
-                "Let base price be $1$, factor be $(1+\\text{rate})$, core formula:\n\n",
-                "$$\\text{Margin}=\\frac{\\text{Profit}}{\\text{ActualCost}}\\times 100\\%$$"
+                "Let base value be $1$, factor be $(1+\\text{rate})$, core formula:\n\n",
+                "$$\\text{Average}=\\frac{\\text{Part}}{\\text{TotalBase}}\\times 100\\%$$"
             )
         };
         let client = rune_kit::math::Client::default();
@@ -1746,7 +1754,7 @@ on:
             "display math bounds should be non-trivial: {:?}",
             display_math.rect
         );
-        // 2 inline math formulas ($1$ and $(1+\text{增长率})$) + 1 display math formula = 3 image quads.
+        // 2 inline math formulas ($1$ and $(1+\text{比率})$) + 1 display math formula = 3 image quads.
         let image_quads = rt
             .instances
             .iter()

@@ -5048,17 +5048,36 @@ async fn move_agent_session(
         ));
     }
     require_directory(Some(directory))?;
-    manager
-        .agent()
-        .move_session(&asid, directory)
-        .await
-        .map_err(agent_error)?;
-    crate::orchestration::bots::cwd_tracker::note_explicit_move(
-        &state.generation,
-        &asid,
-        directory,
-        false,
-    );
+    match manager.agent().move_session(&asid, directory).await {
+        Ok(()) => {
+            let native_matches = manager
+                .agent()
+                .get_session(&asid)
+                .await
+                .ok()
+                .and_then(|n| n.directory)
+                .as_deref()
+                == Some(directory);
+            crate::orchestration::bots::cwd_tracker::note_explicit_move(
+                &state.generation,
+                &asid,
+                directory,
+                !native_matches,
+            );
+        }
+        Err(crate::agents::ports::agent::AgentError::Unsupported(_))
+            if crate::orchestration::bots::store::is_bot_home(&state.db, &asid).await =>
+        {
+            crate::orchestration::bots::cwd_tracker::set_active_cwd_override(&asid, directory);
+            crate::orchestration::bots::cwd_tracker::note_explicit_move(
+                &state.generation,
+                &asid,
+                directory,
+                true,
+            );
+        }
+        Err(err) => return Err(agent_error(err)),
+    }
     sync_session_cwd_bindings(&state, &asid, directory).await;
     let info = manager
         .sessions()

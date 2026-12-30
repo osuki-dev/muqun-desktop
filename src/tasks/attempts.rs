@@ -1547,9 +1547,28 @@ impl TaskService {
             }
             (SessionEnd::Interrupted { .. }, Mark::None) => None,
             (SessionEnd::Failed(error), Mark::Resumed | Mark::None) => {
-                let end = quota(error?)?;
-                self.end_attempt(state, Some(&run), &row, &end).await;
-                Some(between(&row, "ended: quota"))
+                let error = error?;
+                if let Some(end) = quota(error) {
+                    self.end_attempt(state, Some(&run), &row, &end).await;
+                    return Some(between(&row, "ended: quota"));
+                }
+                if error.name == "AcpUnexpectedCancel"
+                    && self.used_unexpected_cancel_auto_resume(&task.id)
+                    && crate::orchestration::kernel::effects::has_alternative_bot_candidate(
+                        state,
+                        &run,
+                        &row.task_id,
+                        &row,
+                    )
+                    .await
+                {
+                    let end = AttemptEnd::Failed {
+                        reason: error.message.clone(),
+                    };
+                    self.end_attempt(state, Some(&run), &row, &end).await;
+                    return Some(between(&row, "ended: failed"));
+                }
+                None
             }
         }
     }
@@ -1603,6 +1622,9 @@ impl TaskService {
     /// rework continue in the same session until the run itself ends
     /// ([`Self::end_run_attempts`]) or a failover attempt replaces it.
     pub(super) async fn on_task_settled(&self, task: &Task) {
+        if matches!(task.state, TaskState::Done | TaskState::Cancelled) {
+            self.clear_unexpected_cancel_auto_resume(&task.id);
+        }
         let reason = match task.state {
             TaskState::Done => None,
             TaskState::Failed => Some(end_reason(&AttemptEnd::Failed {
@@ -2851,7 +2873,11 @@ impl TaskService {
     /// session `asid` (a failed start included), and whether that session
     /// no longer works on the task: a later attempt replaced it, or its
     /// start failed.
-    async fn attempt_of(&self, task: &Task, asid: &str) -> Option<(String, AttemptRow, bool)> {
+    pub(super) async fn attempt_of(
+        &self,
+        task: &Task,
+        asid: &str,
+    ) -> Option<(String, AttemptRow, bool)> {
         let run = self.run_of(&task.id).await.ok().flatten()?;
         let now = self.store.get(&task.id).await.ok().flatten()?;
         if now.state.is_terminal() {

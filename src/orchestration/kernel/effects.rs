@@ -318,6 +318,61 @@ async fn pick(
     }
 }
 
+/// Whether `run_id` has a distinct available pool candidate to take over
+/// non-Lead Bot item `task_id` if its current attempt (`row`) ends as failed.
+pub(crate) async fn has_alternative_bot_candidate(
+    state: &AppState,
+    run_id: &str,
+    task_id: &str,
+    row: &crate::tasks::attempts::AttemptRow,
+) -> bool {
+    let Ok(Some(run)) = crate::orchestration::store::read(&state.db, run_id.to_owned()).await
+    else {
+        return false;
+    };
+    let is_lead = run.task_id.as_deref() == Some(task_id)
+        || run.state.lead_task_id.as_deref() == Some(task_id);
+    if is_lead {
+        return false;
+    }
+    let Some(item) = run.state.items.iter().find(|i| i.task_id == task_id) else {
+        return false;
+    };
+    if item.role != Role::Bot || item.spec.purpose == super::types::WorkPurpose::Review {
+        return false;
+    }
+    let tier = item.spec.tier.unwrap_or(Tier::Fast);
+    let mut exclude = run.state.exhausted_candidates.clone();
+    for failed in &run.state.gates.failed_agents {
+        if failed.task_id == task_id && !exclude.contains(&failed.agent) {
+            exclude.push(failed.agent.clone());
+        }
+    }
+    if let Some(spec) = &item.agent {
+        let key = crate::orchestration::candidate_key(spec);
+        if !exclude.contains(&key) {
+            exclude.push(key);
+        }
+    }
+    let row_spec = ReviewerSpec {
+        agent: row.agent.clone(),
+        model: row.model.clone(),
+        variant: row.variant.clone(),
+        machine: row.machine.clone(),
+    };
+    let row_key = crate::orchestration::candidate_key(&row_spec);
+    if !exclude.contains(&row_key) {
+        exclude.push(row_key);
+    }
+    matches!(
+        pick(state, &run, task_id, tier, &exclude).await,
+        ActionOutcome::Picked {
+            spec: Some(next),
+            ..
+        } if next.agent != row.agent || next.model != row.model || next.variant != row.variant
+    )
+}
+
 /// Final gate reviews must remain independent even after a model-pool edit.
 async fn select_independent_reviewer(
     state: &AppState,

@@ -494,20 +494,32 @@ for line in sys.stdin:
         "{}",
         err.message
     );
-    // Give the child process time to finish its 0.2s SessionEnd flush and
-    // confirm recycling neither SIGKILLs it early nor clobbers `Failed` /
+    // Wait up to 5s for the child process to finish its 0.2s SessionEnd flush
+    // (avoiding fixed-sleep races on loaded macOS runners) and confirm
+    // recycling neither SIGKILLs it early nor clobbers `Failed` /
     // `AcpUnexpectedCancel`.
-    tokio::time::sleep(Duration::from_millis(320)).await;
+    let flush_path = root.0.join("flushed-pids.txt");
+    let flushed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(&flush_path) {
+                if contents.contains(&format!("{s1}:")) {
+                    break contents;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("SessionEnd flush must complete before teardown");
     let after_exit = driver.get_session(&s1).await.unwrap();
     assert_eq!(after_exit.status, AgentSessionStatus::Failed);
     assert_eq!(
         after_exit.error.as_ref().map(|e| e.name.as_str()),
         Some("AcpUnexpectedCancel")
     );
-    let flushed = std::fs::read_to_string(root.0.join("flushed-pids.txt")).unwrap();
     assert!(
         flushed.contains(&format!("{s1}:")),
-        "SessionEnd flush must complete before teardown: {flushed}"
+        "SessionEnd flush must record {s1}: {flushed}"
     );
 
     // Resuming immediately while the cancelled child is still inside its 0.2s

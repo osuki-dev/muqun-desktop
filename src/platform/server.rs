@@ -960,6 +960,12 @@ pub(crate) fn body_read_error(error: axum::Error) -> (StatusCode, Json<serde_jso
     }
 }
 
+pub(crate) fn is_bot_avatar_upload_path(path: &str) -> bool {
+    path.strip_prefix("/api/orchestrations/bots/")
+        .and_then(|rest| rest.strip_suffix("/avatar"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
 pub(crate) fn plaintext_body_limit(path: &str) -> usize {
     if path == UPLOADS_PATH {
         super::uploads::MAX_UPLOAD_BODY_BYTES
@@ -971,6 +977,14 @@ pub(crate) fn plaintext_body_limit(path: &str) -> usize {
         crate::MAX_PROMPT_BODY_BYTES
     } else {
         MAX_REQUEST_BODY_BYTES
+    }
+}
+
+pub(crate) fn plaintext_body_limit_for(method: &axum::http::Method, path: &str) -> usize {
+    if *method == axum::http::Method::PUT && is_bot_avatar_upload_path(path) {
+        crate::orchestration::bots::avatar::MAX_AVATAR_BODY_BYTES
+    } else {
+        plaintext_body_limit(path)
     }
 }
 
@@ -990,7 +1004,7 @@ pub(crate) async fn large_body_after_auth(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let plaintext_limit = plaintext_body_limit(request.uri().path());
+    let plaintext_limit = plaintext_body_limit_for(request.method(), request.uri().path());
     if plaintext_limit <= MAX_REQUEST_BODY_BYTES {
         return next.run(request).await;
     }
@@ -1202,7 +1216,7 @@ pub(crate) async fn decrypt_transport_request(
     // refused before a byte of it is read, and the read is bounded in time
     // and throughput as well as size so a stalled connection gives the
     // place back.
-    let plaintext_limit = plaintext_body_limit(parts.uri.path());
+    let plaintext_limit = plaintext_body_limit_for(&parts.method, parts.uri.path());
     let peer = peer_of(&parts.extensions);
     // Not the pool: the small pre-authentication budget, until the envelope
     // has opened and the device is verified below.
@@ -2371,6 +2385,27 @@ mod tests {
         assert_eq!(
             plaintext_body_limit(UPLOADS_PATH),
             platform::uploads::MAX_UPLOAD_BODY_BYTES
+        );
+        assert_eq!(
+            plaintext_body_limit_for(
+                &axum::http::Method::PUT,
+                "/api/orchestrations/bots/b_1/avatar"
+            ),
+            crate::orchestration::bots::avatar::MAX_AVATAR_BODY_BYTES
+        );
+        assert_eq!(
+            plaintext_body_limit_for(
+                &axum::http::Method::GET,
+                "/api/orchestrations/bots/b_1/avatar"
+            ),
+            MAX_REQUEST_BODY_BYTES
+        );
+        assert_eq!(
+            plaintext_body_limit_for(
+                &axum::http::Method::PUT,
+                "/api/orchestrations/bots/b_1/avatar/crop"
+            ),
+            MAX_REQUEST_BODY_BYTES
         );
         for path in [
             "/api/sessions/default/panes/%1/send-text",

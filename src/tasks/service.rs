@@ -241,6 +241,19 @@ struct Live {
     /// Latest `task.seq` for which a peer mirror's full completion detail
     /// (`answer`, `WorkResult`, `report`) has been hydrated and cached locally.
     peer_hydrated_seq: HashMap<TaskId, u64>,
+    /// Bounded 1/1 automatic same-session recovery state for delegated sub-tasks
+    /// whose ACP turn ended with an unrequested `stopReason = "cancelled"`
+    /// (`AcpUnexpectedCancel`).
+    unexpected_cancel_auto_resume: HashMap<TaskId, AutoResumePhase>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoResumePhase {
+    /// Background task is recycling/reopening the session and submitting the
+    /// single automatic continuation prompt.
+    InFlight,
+    /// Single automatic continuation has been consumed for this unfinished task.
+    Used,
 }
 
 /// Compact summary of a settled child task whose latest outcome has not yet
@@ -876,6 +889,11 @@ fn step(event: &AgentDomainEvent, asid: &str) -> Step {
             AgentSessionStatus::Idle => Step::Idle,
             AgentSessionStatus::Failed => Step::Failed(error.clone()),
             AgentSessionStatus::Interrupted => Step::Interrupted,
+            AgentSessionStatus::Unknown
+                if error.as_ref().is_some_and(|e| e.name == "AcpDisconnected") =>
+            {
+                Step::Failed(error.clone())
+            }
             AgentSessionStatus::Unknown => Step::Stay,
         },
         // A permission request prefers the Bot's assistant text in this turn
@@ -1541,6 +1559,188 @@ impl TaskService {
             }
         }
         false
+    }
+
+    pub(crate) fn used_unexpected_cancel_auto_resume(&self, task_id: &TaskId) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.unexpected_cancel_auto_resume.get(task_id).copied())
+            == Some(AutoResumePhase::Used)
+    }
+
+    pub(crate) fn clear_unexpected_cancel_auto_resume(&self, task_id: &TaskId) {
+        if let Ok(mut live) = self.live.lock() {
+            live.unexpected_cancel_auto_resume.remove(task_id);
+        }
+    }
+
+    /// On the first unrequested `AcpUnexpectedCancel` (non-429) of an active
+    /// `Working` delegated sub-task, hold `Working` and spawn a single
+    /// automatic same-session continuation (`1/1`) after the ACP driver
+    /// finishes recycling/parking the cancelled process.
+    pub(crate) async fn claim_or_hold_unexpected_cancel_auto_resume(
+        &self,
+        state: &AppState,
+        task: &Task,
+        asid: &str,
+        error: Option<&AgentErrorInfo>,
+    ) -> bool {
+        let Some(err) = error else {
+            return false;
+        };
+        if err.name != "AcpUnexpectedCancel" || err.status == Some(429) {
+            return false;
+        }
+        if task.state != TaskState::Working
+            || (task.origin != TaskOrigin::Mcp && !self.is_delegated_subtask(state, task).await)
+        {
+            return false;
+        }
+        if let Some((_, row, replaced)) = self.attempt_of(task, asid).await {
+            if replaced || row.ended_ms.is_some() || row.end_requested.is_some() {
+                return false;
+            }
+        }
+        let agent_id = match &task.binding {
+            TaskBinding::AgentSession {
+                agent_id,
+                asid: bound_asid,
+            } if bound_asid == asid => agent_id.clone(),
+            _ => return false,
+        };
+        {
+            let Ok(mut live) = self.live.lock() else {
+                return false;
+            };
+            match live.unexpected_cancel_auto_resume.get(&task.id).copied() {
+                Some(AutoResumePhase::InFlight) => return true,
+                Some(AutoResumePhase::Used) => return false,
+                None => {
+                    live.unexpected_cancel_auto_resume
+                        .insert(task.id.clone(), AutoResumePhase::InFlight);
+                }
+            }
+        }
+
+        let state_clone = state.clone();
+        let task_id = task.id.clone();
+        let asid_owned = asid.to_owned();
+        let original_err = err.clone();
+        self.note_progress(
+            state,
+            &task_id,
+            "Auto-resuming interrupted turn in same session (1/1) after unrequested cancel",
+        )
+        .await;
+        tokio::spawn(async move {
+            let resume_outcome = tokio::time::timeout(Duration::from_secs(30), async {
+                let manager = state_clone
+                    .agent_runtime
+                    .manager_for_agent(&agent_id)
+                    .await
+                    .ok_or_else(|| format!("agent `{agent_id}` is unavailable"))?;
+                manager
+                    .agent()
+                    .prepare_selected_session(&asid_owned)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let Some(current) = state_clone.tasks.task(&task_id).await.ok().flatten() else {
+                    return Ok::<bool, String>(false);
+                };
+                if current.state != TaskState::Working {
+                    return Ok(false);
+                }
+                if let Some((_, row, replaced)) =
+                    state_clone.tasks.attempt_of(&current, &asid_owned).await
+                {
+                    if replaced || row.ended_ms.is_some() || row.end_requested.is_some() {
+                        return Ok(false);
+                    }
+                }
+                let display = "[Muqun automatic recovery (1/1): continuing interrupted turn]";
+                let wire = "[Muqun automatic recovery (1/1): your previous turn ended unexpectedly with stopReason=cancelled without a stop request. Continue the assigned task from your current progress in this conversation, verify any partial changes, and call tasks.complete (outcome \"done\" or \"blocked\") when finished.]";
+                let sid = AgentSessionId(asid_owned.clone());
+                manager
+                    .prompts()
+                    .send_prompt_with_display(&sid, wire, display, &[], None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            })
+            .await;
+
+            if let Ok(mut live) = state_clone.tasks.live.lock() {
+                live.unexpected_cancel_auto_resume
+                    .insert(task_id.clone(), AutoResumePhase::Used);
+            }
+
+            let err_detail = match resume_outcome {
+                Ok(Ok(true)) => {
+                    state_clone.tasks.on_turn_sent(&task_id).await;
+                    None
+                }
+                Ok(Ok(false)) => None,
+                Ok(Err(e)) => Some(e),
+                Err(_) => Some("timed out after 30s waiting to reopen session".to_owned()),
+            };
+            if let Some(resume_err) = err_detail {
+                let Some(current) = state_clone.tasks.task(&task_id).await.ok().flatten() else {
+                    return;
+                };
+                if current.state != TaskState::Working {
+                    return;
+                }
+                let combined_err = AgentErrorInfo {
+                    name: original_err.name.clone(),
+                    message: format!(
+                        "{}; automatic same-session resume (1/1) failed: {resume_err}",
+                        original_err.message
+                    ),
+                    status: original_err.status,
+                    retry_after_ms: original_err.retry_after_ms,
+                };
+                let to = match state_clone
+                    .tasks
+                    .on_session_end(
+                        &state_clone,
+                        &current,
+                        &asid_owned,
+                        super::attempts::SessionEnd::Failed(Some(&combined_err)),
+                    )
+                    .await
+                {
+                    Some(to) if to.to != current.state => to,
+                    Some(_) => return,
+                    None => match state_clone
+                        .agent_runtime
+                        .manager_for_session(&asid_owned)
+                        .await
+                    {
+                        Some(manager) => {
+                            failed_change(&manager, &current, Some(&combined_err)).await
+                        }
+                        None => failed(
+                            session_failure(None, Some(&combined_err), &asid_owned, 0).await,
+                            Some(combined_err),
+                        ),
+                    },
+                };
+                if let Ok(now) = state_clone
+                    .tasks
+                    .settle(&current, sourced(to, FOLLOWER))
+                    .await
+                {
+                    if matches!(now.state, TaskState::Failed | TaskState::IdleUnconfirmed) {
+                        state_clone
+                            .tasks
+                            .ensure_interrupted_handoff_report(&state_clone, &now)
+                            .await;
+                    }
+                }
+            }
+        });
+        true
     }
 
     pub(crate) fn mark_task_session(&self, asid: &str) {
@@ -2367,6 +2567,15 @@ impl TaskService {
             return None;
         }
         let first = &rows[0];
+        let switched_executor = rows.iter().skip(1).any(|r| {
+            r.agent != first.agent
+                || r.model != first.model
+                || r.variant != first.variant
+                || r.machine != first.machine
+        });
+        if !switched_executor {
+            return None;
+        }
         let current = rows.last()?;
         Some(json!({
             "attempts_count": rows.len(),
@@ -3402,18 +3611,31 @@ impl TaskService {
                     }
                     turn_end(&turn_timeline(&manager, asid, &task).await)
                 }
-                Step::Failed(error) => match self
-                    .on_session_end(
-                        state,
-                        &task,
-                        asid,
-                        super::attempts::SessionEnd::Failed(error.as_ref()),
-                    )
-                    .await
-                {
-                    Some(to) => to,
-                    None => failed_change(&manager, &task, error.as_ref()).await,
-                },
+                Step::Failed(error) => {
+                    if self
+                        .claim_or_hold_unexpected_cancel_auto_resume(
+                            state,
+                            &task,
+                            asid,
+                            error.as_ref(),
+                        )
+                        .await
+                    {
+                        continue;
+                    }
+                    match self
+                        .on_session_end(
+                            state,
+                            &task,
+                            asid,
+                            super::attempts::SessionEnd::Failed(error.as_ref()),
+                        )
+                        .await
+                    {
+                        Some(to) => to,
+                        None => failed_change(&manager, &task, error.as_ref()).await,
+                    }
+                }
                 Step::Permission {
                     action,
                     tool,
@@ -4600,7 +4822,7 @@ impl TaskService {
                     } else {
                         clean.to_owned()
                     };
-                    manager
+                    let mut send_result = manager
                         .prompts()
                         .send_prompt_with_display(
                             &session_id,
@@ -4609,8 +4831,50 @@ impl TaskService {
                             &[],
                             Some(delivery_mode),
                         )
-                        .await
-                        .map_err(TaskError::from)?;
+                        .await;
+                    if matches!(
+                        send_result,
+                        Err(crate::agents::ports::agent::AgentError::OpenRequired(_))
+                    ) {
+                        send_result = match manager.agent().prepare_selected_session(asid).await {
+                            Ok(()) => {
+                                manager
+                                    .prompts()
+                                    .send_prompt_with_display(
+                                        &session_id,
+                                        &wire_prompt,
+                                        clean,
+                                        &[],
+                                        Some(delivery_mode),
+                                    )
+                                    .await
+                            }
+                            Err(prepare_err) => Err(prepare_err),
+                        };
+                    }
+                    if let Err(err) = send_result {
+                        if task.state == TaskState::Working
+                            && !manager
+                                .sessions()
+                                .get_session(asid)
+                                .await
+                                .is_ok_and(|info| is_running(info.status))
+                        {
+                            let _ = self
+                                .settle(
+                                    &task,
+                                    TaskChange {
+                                        to: TaskState::Failed,
+                                        source: "tasks_send".into(),
+                                        summary: Some(err.to_string()),
+                                        note: Some(err.to_string()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                        }
+                        return Err(TaskError::from(err));
+                    }
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
                     self.on_turn_sent(&task.id).await;
                     let effective_delivery_state = if task.state == TaskState::Waiting {
@@ -4864,15 +5128,13 @@ impl TaskService {
                         .prompts()
                         .send_prompt_with_display(&session_id, &wire_prompt, clean, &[], None)
                         .await;
-                    if was_terminal
-                        && matches!(
-                            send_result,
-                            Err(crate::agents::ports::agent::AgentError::OpenRequired(_))
-                        )
-                    {
-                        // Reopening an already-settled task explicitly starts a new
-                        // turn after the failure was recorded; prepare the dormant
-                        // session once before delivering the follow-up prompt.
+                    if matches!(
+                        send_result,
+                        Err(crate::agents::ports::agent::AgentError::OpenRequired(_))
+                    ) {
+                        // Prepare a dormant or unexpectedly exited session once
+                        // before delivering the follow-up prompt, regardless of
+                        // whether the task was terminal or paused (`IdleUnconfirmed`).
                         send_result = match manager.agent().prepare_selected_session(asid).await {
                             Ok(()) => {
                                 manager
@@ -4904,6 +5166,25 @@ impl TaskService {
                                     TaskChange {
                                         to: TaskState::Failed,
                                         source: "tasks_send".into(),
+                                        note: Some(err.to_string()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                        } else if !was_terminal {
+                            let rollback_to = if task.state == TaskState::IdleUnconfirmed {
+                                TaskState::IdleUnconfirmed
+                            } else {
+                                TaskState::Failed
+                            };
+                            let _ = self
+                                .move_to(
+                                    &reopened.id,
+                                    TaskChange {
+                                        to: rollback_to,
+                                        source: "tasks_send".into(),
+                                        summary: (rollback_to == TaskState::Failed)
+                                            .then(|| err.to_string()),
                                         note: Some(err.to_string()),
                                         ..Default::default()
                                     },
@@ -5407,8 +5688,14 @@ impl TaskService {
                     | AgentSessionStatus::Failed
                     | AgentSessionStatus::Interrupted,
                 ..
-            }
-            | AgentDomainEvent::PermissionPending { asid, .. }
+            } => asid,
+            AgentDomainEvent::StatusChanged {
+                asid,
+                status: AgentSessionStatus::Unknown,
+                error: Some(err),
+                ..
+            } if err.name == "AcpDisconnected" => asid,
+            AgentDomainEvent::PermissionPending { asid, .. }
             | AgentDomainEvent::FormPending { asid, .. }
             | AgentDomainEvent::PermissionResolved { asid, .. }
             | AgentDomainEvent::FormResolved { asid, .. } => asid,
@@ -5478,25 +5765,50 @@ impl TaskService {
                     None => asking(&title),
                 }
             }
-            Step::Failed(error) => match self
-                .on_session_end(
-                    state,
-                    &task,
-                    &asid.0,
-                    super::attempts::SessionEnd::Failed(error.as_ref()),
-                )
-                .await
-            {
-                Some(to) if to.to != task.state => to,
-                Some(_) => return false,
-                None => match state.agent_runtime.manager_for_session(&asid.0).await {
-                    Some(manager) => failed_change(&manager, &task, error.as_ref()).await,
-                    None => failed(
-                        session_failure(None, error.as_ref(), &asid.0, 0).await,
-                        error,
-                    ),
-                },
-            },
+            Step::Failed(error) => {
+                if error.as_ref().is_some_and(|e| e.name == "AcpDisconnected") {
+                    let blocked = task.state == TaskState::Waiting
+                        && self.blocked_at(&task.id).await.is_some();
+                    let active_or_prompt_waiting = matches!(
+                        task.state,
+                        TaskState::Queued | TaskState::Dispatching | TaskState::Working
+                    ) || (task.state == TaskState::Waiting
+                        && !blocked);
+                    if !active_or_prompt_waiting {
+                        return false;
+                    }
+                }
+                if self
+                    .claim_or_hold_unexpected_cancel_auto_resume(
+                        state,
+                        &task,
+                        &asid.0,
+                        error.as_ref(),
+                    )
+                    .await
+                {
+                    return false;
+                }
+                match self
+                    .on_session_end(
+                        state,
+                        &task,
+                        &asid.0,
+                        super::attempts::SessionEnd::Failed(error.as_ref()),
+                    )
+                    .await
+                {
+                    Some(to) if to.to != task.state => to,
+                    Some(_) => return false,
+                    None => match state.agent_runtime.manager_for_session(&asid.0).await {
+                        Some(manager) => failed_change(&manager, &task, error.as_ref()).await,
+                        None => failed(
+                            session_failure(None, error.as_ref(), &asid.0, 0).await,
+                            error,
+                        ),
+                    },
+                }
+            }
             Step::Interrupted => match self
                 .on_session_end(
                     state,
@@ -10832,5 +11144,213 @@ mod tests {
         assert_eq!(progress["uncommitted_files_count"], serde_json::json!(1));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unexpected_cancel_auto_resumes_same_session_once_then_settles_failed_on_second_cancel()
+    {
+        let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+        let open_required = agent.open_required_sessions.clone();
+        let prompts = agent.prompts.clone();
+        let prep_log = Arc::new(Mutex::new(Vec::new()));
+        agent.preparation_log = Some(prep_log.clone());
+        let (state, id) = delegated(agent).await;
+
+        // Simulate recycled ACP process requiring `prepare_selected_session` before the next prompt.
+        open_required.lock().unwrap().insert(ASID.into());
+        let unexpected_cancel = AgentDomainEvent::StatusChanged {
+            asid: AgentSessionId(ASID.into()),
+            status: AgentSessionStatus::Failed,
+            error: Some(AgentErrorInfo {
+                name: "AcpUnexpectedCancel".into(),
+                message: "Grok Build ended its turn with stopReason=cancelled without a stop request from Muqun (stderr_hint=connection_reset)".into(),
+                status: None,
+                retry_after_ms: None,
+            }),
+            seq: 10,
+        };
+
+        // First unrequested cancel holds `Working` and spawns 1/1 same-session auto-resume.
+        assert!(!state.tasks.follow(&state, &unexpected_cancel).await);
+        assert_eq!(
+            state.tasks.get_for_test(&id).await.state,
+            TaskState::Working
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if state.tasks.used_unexpected_cancel_auto_resume(&id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("1/1 auto-resume must complete");
+
+        assert!(
+            prep_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(explicit, s)| *explicit && s == ASID),
+            "prepare_selected_session must reopen same ASID"
+        );
+        assert!(
+            prompts
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|p| p.contains("Muqun automatic recovery (1/1)")),
+            "continuation prompt must be sent to the same session"
+        );
+        assert_eq!(
+            state.tasks.get_for_test(&id).await.state,
+            TaskState::Working
+        );
+
+        // Second unrequested cancel on the same unfinished task must NOT loop; it settles Failed immediately.
+        assert!(state.tasks.follow(&state, &unexpected_cancel).await);
+        let settled = state.tasks.get_for_test(&id).await;
+        assert_eq!(settled.state, TaskState::Failed);
+        assert!(
+            settled
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.contains("stderr_hint=connection_reset")),
+            "expected diagnostic hint in summary, got {:?}",
+            settled.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_disconnected_fails_working_task_and_tasks_send_reopens_open_required_session() {
+        let agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+        let open_required = agent.open_required_sessions.clone();
+        let prompts = agent.prompts.clone();
+        let (state, id) = delegated(agent).await;
+
+        let disconnect = AgentDomainEvent::StatusChanged {
+            asid: AgentSessionId(ASID.into()),
+            status: AgentSessionStatus::Unknown,
+            error: Some(AgentErrorInfo {
+                name: "AcpDisconnected".into(),
+                message: "stdout_closed; prompt delivery will not be retried".into(),
+                status: None,
+                retry_after_ms: None,
+            }),
+            seq: 20,
+        };
+
+        // 1. Mid-turn `AcpDisconnected` transitions `Working` -> `Failed` instead of leaving `Working` stuck.
+        assert!(state.tasks.follow(&state, &disconnect).await);
+        assert_eq!(state.tasks.get_for_test(&id).await.state, TaskState::Failed);
+
+        // 2. Follow-up `tasks.send` on `Failed` when the session requires explicit reopen calls `prepare_selected_session` and succeeds.
+        open_required.lock().unwrap().insert(ASID.into());
+        let (reopened_view, delivery) = state
+            .tasks
+            .send_to_task_with_delivery(
+                &state,
+                &assistant("a"),
+                false,
+                &id,
+                "continue part 2",
+                None,
+            )
+            .await
+            .expect("tasks.send on Failed must reopen OpenRequired session");
+        assert_eq!(reopened_view.state, TaskState::Working);
+        assert_eq!(delivery, "started_new_turn");
+        assert!(!open_required.lock().unwrap().contains(ASID));
+
+        // 2b. `tasks.send` while task is `Working` and process became `OpenRequired` also reopens cleanly.
+        open_required.lock().unwrap().insert(ASID.into());
+        let (working_view, _) = state
+            .tasks
+            .send_to_task_with_delivery(
+                &state,
+                &assistant("a"),
+                false,
+                &id,
+                "nudge active work",
+                None,
+            )
+            .await
+            .expect("tasks.send on Working must reopen OpenRequired session");
+        assert_eq!(working_view.state, TaskState::Working);
+        assert!(!open_required.lock().unwrap().contains(ASID));
+
+        // 3. Once a turn is paused at `IdleUnconfirmed`, an idle process exit leaves `IdleUnconfirmed`
+        // intact, and a subsequent `tasks.send` also reopens cleanly!
+        state
+            .tasks
+            .move_to(&id, change(TaskState::IdleUnconfirmed))
+            .await
+            .unwrap();
+        assert!(!state.tasks.follow(&state, &disconnect).await);
+        assert_eq!(
+            state.tasks.get_for_test(&id).await.state,
+            TaskState::IdleUnconfirmed
+        );
+
+        open_required.lock().unwrap().insert(ASID.into());
+        let (resumed_idle, _) = state
+            .tasks
+            .send_to_task_with_delivery(
+                &state,
+                &assistant("a"),
+                false,
+                &id,
+                "continue part 3",
+                None,
+            )
+            .await
+            .expect("tasks.send on IdleUnconfirmed must reopen OpenRequired session");
+        assert_eq!(resumed_idle.state, TaskState::Working);
+        assert!(prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("continue part 3")));
+
+        // 4. `task_failover_json` omits bogus same-executor reopen notes (`grok -> grok`)
+        // while reporting genuine executor failovers (`grok -> antigravity`).
+        let failover_id = TaskId("t_failover_check".into());
+        let sql = state.tasks.sql().unwrap();
+        let tid = failover_id.0.clone();
+        sql.call(move |c| {
+            c.execute(
+                "INSERT INTO task_attempts(task_id, n, agent, model, asid, started_ms, ended_ms, end_reason) \
+                 VALUES (?1, 1, 'grok', 'grok/default', 's_same', 100, 200, 'failed'), \
+                        (?1, 2, 'grok', 'grok/default', 's_same', 201, NULL, NULL)",
+                rusqlite::params![tid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            state.tasks.task_failover_json(&failover_id).await.is_none(),
+            "in-place reopen on identical executor must not emit bogus switch metadata"
+        );
+        let tid2 = failover_id.0.clone();
+        sql.call(move |c| {
+            c.execute(
+                "INSERT INTO task_attempts(task_id, n, agent, model, asid, started_ms) \
+                 VALUES (?1, 3, 'antigravity', 'google/gemini-3-pro', 's_next', 300)",
+                rusqlite::params![tid2],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let failover = state
+            .tasks
+            .task_failover_json(&failover_id)
+            .await
+            .expect("genuine executor switch must report failover metadata");
+        assert_eq!(failover["initial_agent"], "grok");
+        assert_eq!(failover["current_agent"], "antigravity");
     }
 }

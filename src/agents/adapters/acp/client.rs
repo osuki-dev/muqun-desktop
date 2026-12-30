@@ -87,6 +87,9 @@ struct State {
     stop_reason: Mutex<Option<&'static str>>,
     exit_success: Mutex<Option<bool>>,
     exit_detail: Mutex<Option<String>>,
+    /// Credential-safe classified diagnostic hint inferred from stderr without
+    /// ever retaining or echoing raw stderr bytes.
+    stderr_hint: Mutex<Option<&'static str>>,
     stdout_drained: CancellationToken,
     stderr_drained: CancellationToken,
     events: broadcast::Sender<AcpEvent>,
@@ -114,6 +117,90 @@ impl State {
 
 /// The `Disconnected` reason of a process the Gateway itself stopped.
 pub(crate) const LOCAL_SHUTDOWN: &str = "local_shutdown";
+
+/// Classify a stderr byte window into a fixed, credential-safe diagnostic
+/// category without ever retaining or echoing raw stderr text.
+fn classify_stderr_hint(bytes: &[u8]) -> Option<&'static str> {
+    let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+    let has = |needle: &[u8]| {
+        !needle.is_empty()
+            && lower.len() >= needle.len()
+            && lower.windows(needle.len()).any(|w| w == needle)
+    };
+    if has(b"heap out of memory")
+        || has(b"out of memory")
+        || has(b"cannot allocate memory")
+        || has(b"enomem")
+    {
+        Some("out_of_memory")
+    } else if has(b"too many requests")
+        || has(b"rate limit")
+        || has(b"rate_limit")
+        || has(b"resource_exhausted")
+        || has(b"resource exhausted")
+        || has(b"status 429")
+        || has(b"status: 429")
+        || has(b"http 429")
+        || has(b"code 429")
+        || has(b"code: 429")
+        || has(b"error 429")
+        || has(b"429 too many")
+    {
+        Some("rate_limited_429")
+    } else if has(b"insufficient_quota")
+        || has(b"quota exceeded")
+        || has(b"quota exhausted")
+        || has(b"credit balance")
+    {
+        Some("quota_exhausted")
+    } else if has(b"unauthorized")
+        || has(b"unauthenticated")
+        || has(b"invalid api key")
+        || has(b"token expired")
+        || has(b"status 401")
+        || has(b"status: 401")
+        || has(b"http 401")
+        || has(b"401 unauthorized")
+    {
+        Some("auth_failed_401")
+    } else if has(b"403 forbidden") || has(b"status 403") || has(b"status: 403") || has(b"http 403")
+    {
+        Some("forbidden_403")
+    } else if has(b"502 bad gateway")
+        || has(b"503 service unavailable")
+        || has(b"504 gateway")
+        || has(b"bad gateway")
+        || has(b"service unavailable")
+        || has(b"internal server error")
+        || has(b"upstream error")
+        || has(b"overloaded")
+    {
+        Some("upstream_5xx")
+    } else if has(b"etimedout")
+        || has(b"esockettimedout")
+        || has(b"headers timeout")
+        || has(b"connect timeout")
+        || has(b"request timeout")
+        || has(b"deadline exceeded")
+        || has(b"timed out")
+    {
+        Some("network_timeout")
+    } else if has(b"econnreset")
+        || has(b"socket hang up")
+        || has(b"connection reset")
+        || has(b"premature close")
+        || has(b"econnrefused")
+        || has(b"epipe")
+        || has(b"broken pipe")
+    {
+        Some("connection_reset")
+    } else if has(b"enetunreach") || has(b"ehostunreach") || has(b"eai_again") || has(b"enotfound")
+    {
+        Some("network_unreachable")
+    } else {
+        None
+    }
+}
 
 fn format_exit_status(status: std::process::ExitStatus) -> String {
     #[cfg(unix)]
@@ -405,6 +492,7 @@ impl AcpClient {
             stop_reason: Mutex::new(None),
             exit_success: Mutex::new(None),
             exit_detail: Mutex::new(None),
+            stderr_hint: Mutex::new(None),
             stdout_drained: CancellationToken::new(),
             stderr_drained: CancellationToken::new(),
             events,
@@ -483,8 +571,10 @@ impl AcpClient {
         let diagnostics = state.clone();
         tokio::spawn(async move {
             // Drain into a fixed scratch buffer. Native diagnostics can include
-            // credentials and user content, so they never enter logs or errors.
+            // credentials and user content, so raw bytes never enter logs or
+            // errors; only fixed static failure categories are recorded.
             let mut buffer = [0_u8; 4096];
+            let mut carry = Vec::<u8>::with_capacity(256);
             loop {
                 tokio::select! {
                     biased;
@@ -497,7 +587,17 @@ impl AcpClient {
                             }
                             break;
                         }
-                        Ok(_) => {},
+                        Ok(n) => {
+                            let mut window = Vec::with_capacity(carry.len() + n);
+                            window.extend_from_slice(&carry);
+                            window.extend_from_slice(&buffer[..n]);
+                            if let Some(hint) = classify_stderr_hint(&window) {
+                                *locked(&diagnostics.stderr_hint) = Some(hint);
+                            }
+                            carry.clear();
+                            let keep = window.len().min(128);
+                            carry.extend_from_slice(&window[window.len() - keep..]);
+                        }
                     }
                 }
             }
@@ -596,6 +696,10 @@ impl AcpClient {
 
     pub(crate) fn exit_detail(&self) -> Option<String> {
         locked(&self.state.exit_detail).clone()
+    }
+
+    pub(crate) fn stderr_hint(&self) -> Option<&'static str> {
+        *locked(&self.state.stderr_hint)
     }
 
     pub(crate) async fn wait_for_exit(&self, timeout: Duration) -> bool {
@@ -1757,5 +1861,51 @@ mod tests {
         client.shutdown().await;
         assert!(client.state.exited.is_cancelled());
         std::fs::remove_dir(cwd).unwrap();
+    }
+
+    #[test]
+    fn classify_stderr_hint_maps_static_categories_without_false_positives_or_leaks() {
+        assert_eq!(
+            classify_stderr_hint(b"worker pid=14290 port=4012 bytes=4032 secret-token"),
+            None
+        );
+        assert_eq!(
+            classify_stderr_hint(b"HTTP 429 Too Many Requests from upstream"),
+            Some("rate_limited_429")
+        );
+        assert_eq!(
+            classify_stderr_hint(b"FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory"),
+            Some("out_of_memory")
+        );
+        assert_eq!(
+            classify_stderr_hint(b"fetch failed: ECONNRESET socket hang up"),
+            Some("connection_reset")
+        );
+        assert_eq!(
+            classify_stderr_hint(b"upstream request timed out (ETIMEDOUT)"),
+            Some("network_timeout")
+        );
+
+        let rpc_val = json!({
+            "stopReason": "cancelled",
+            "_meta": {
+                "x.ai/cancelReason": "stream_disconnected_by_upstream"
+            }
+        });
+        let extracted = super::super::session::extract_unexpected_cancel_rpc_reason(&rpc_val);
+        assert_eq!(
+            extracted.as_deref(),
+            Some("stream_disconnected_by_upstream")
+        );
+        let summary = super::super::session::format_unexpected_cancel_diagnostics(
+            extracted.as_deref(),
+            Some("connection_reset"),
+            Some("stdout_closed"),
+            Some("code=0"),
+        );
+        assert_eq!(
+            summary,
+            "native_reason=stream_disconnected_by_upstream, stderr_hint=connection_reset, transport=stdout_closed, exit=code=0"
+        );
     }
 }

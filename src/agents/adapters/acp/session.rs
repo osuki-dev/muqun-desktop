@@ -82,6 +82,84 @@ pub(crate) fn prompt_failed<P: AcpProvider>(rejected: &super::client::Rejected) 
     }
 }
 
+/// Extract an optional redacted, bounded reason reported by the native ACP
+/// `session/prompt` reply alongside `stopReason = "cancelled"`.
+pub(crate) fn extract_unexpected_cancel_rpc_reason(value: &Value) -> Option<String> {
+    const KEYS: &[&str] = &[
+        "reason",
+        "cancelReason",
+        "cancel_reason",
+        "detail",
+        "message",
+        "error",
+        "x.ai/cancelReason",
+        "x.ai/stopDetail",
+        "x.ai/reason",
+        "x.ai/error",
+        "code",
+        "status",
+    ];
+    let pick_from = |obj: &Value| -> Option<String> {
+        let map = obj.as_object()?;
+        for key in KEYS {
+            let Some(v) = map.get(*key) else {
+                continue;
+            };
+            let raw = match v {
+                Value::String(s) => s.trim().to_owned(),
+                Value::Number(n) => format!("{key}={n}"),
+                Value::Object(inner) => inner
+                    .get("message")
+                    .or_else(|| inner.get("reason"))
+                    .or_else(|| inner.get("code"))
+                    .and_then(|field| match field {
+                        Value::String(s) => Some(s.trim().to_owned()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+                _ => continue,
+            };
+            if !raw.is_empty() && raw != "cancelled" {
+                let (redacted, _) = crate::mcp::reducer::redact_secrets(&raw);
+                let compact = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+                let bounded: String = compact.chars().take(160).collect();
+                if !bounded.is_empty() {
+                    return Some(bounded);
+                }
+            }
+        }
+        None
+    };
+    pick_from(value).or_else(|| value.get("_meta").and_then(pick_from))
+}
+
+pub(crate) fn format_unexpected_cancel_diagnostics(
+    rpc_reason: Option<&str>,
+    stderr_hint: Option<&str>,
+    stop_reason: Option<&str>,
+    exit_detail: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(reason) = rpc_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("native_reason={reason}"));
+    }
+    if let Some(hint) = stderr_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("stderr_hint={hint}"));
+    }
+    if let Some(stop) = stop_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("transport={stop}"));
+    }
+    if let Some(exit) = exit_detail.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("exit={exit}"));
+    }
+    if parts.is_empty() {
+        "native process returned stopReason=cancelled without extra reason".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
 pub trait AcpProvider: Send + Sync + 'static {
     const KIND: &'static str;
     const LABEL: &'static str;
@@ -6340,24 +6418,60 @@ impl<P: AcpProvider> AcpDriver<P> {
                                         unexpected_cancel = true;
                                         let asid =
                                             session.state.lock().await.info.asid.0.clone();
+                                        if !session.client.is_running()
+                                            && session.client.exit_detail().is_none()
+                                        {
+                                            let _ = session
+                                                .client
+                                                .wait_for_exit(Duration::from_millis(80))
+                                                .await;
+                                        }
+                                        let stop_reason = session.client.stop_reason();
+                                        let exit_detail = session.client.exit_detail();
+                                        let stderr_hint = session.client.stderr_hint();
+                                        let rpc_reason = extract_unexpected_cancel_rpc_reason(&value);
+                                        if matches!(
+                                            stderr_hint,
+                                            Some("rate_limited_429" | "quota_exhausted")
+                                        ) {
+                                            P::observe_model_quota_rejection(
+                                                &session.limits_store,
+                                                active_model.as_deref(),
+                                                None,
+                                                "429 rate limit exceeded",
+                                            );
+                                        }
                                         tracing::warn!(
                                             provider = P::KIND,
                                             session = %asid,
                                             pid = ?session.client.process_id(),
-                                            client_stop_reason = ?session.client.stop_reason(),
-                                            exit_detail = ?session.client.exit_detail(),
+                                            client_stop_reason = ?stop_reason,
+                                            exit_detail = ?exit_detail,
+                                            stderr_hint = ?stderr_hint,
+                                            rpc_reason = ?rpc_reason,
                                             interrupt_source = "native_unrequested",
                                             "ACP session returned stopReason=cancelled without a Gateway interrupt request"
                                         );
+                                        let detail_summary = format_unexpected_cancel_diagnostics(
+                                            rpc_reason.as_deref(),
+                                            stderr_hint,
+                                            stop_reason,
+                                            exit_detail.as_deref(),
+                                        );
+                                        let quota_status = matches!(
+                                            stderr_hint,
+                                            Some("rate_limited_429" | "quota_exhausted")
+                                        )
+                                        .then_some(429);
                                         (
                                             AgentSessionStatus::Failed,
                                             Some(AgentErrorInfo {
                                                 name: "AcpUnexpectedCancel".into(),
                                                 message: format!(
-                                                    "{} ended its turn with stopReason=cancelled without a stop request from Muqun (native process stopped serving or received an external signal); not retried automatically",
+                                                    "{} ended its turn with stopReason=cancelled without a stop request from Muqun ({detail_summary})",
                                                     P::LABEL
                                                 ),
-                                                status: None,
+                                                status: quota_status,
                                                 retry_after_ms: None,
                                             }),
                                         )
