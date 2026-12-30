@@ -1514,16 +1514,32 @@ async fn claimed_checks(state: &AppState, run: &Run) -> String {
             continue;
         };
         for claim in &result.verification {
-            let said = match claim.passed {
-                Some(true) => "passed",
-                Some(false) => "failed",
-                None => "no outcome given",
+            let said = if claim.skipped {
+                "skipped (environment)"
+            } else {
+                match claim.passed {
+                    Some(true) => "passed",
+                    Some(false) => "failed",
+                    None => "no outcome given",
+                }
             };
-            lines.push(format!(
-                "- {}: `{}` {said}",
-                item.title.trim(),
-                claim.command.trim()
-            ));
+            let note = claim
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match note {
+                Some(note) => lines.push(format!(
+                    "- {}: `{}` {said} ({note})",
+                    item.title.trim(),
+                    claim.command.trim()
+                )),
+                None => lines.push(format!(
+                    "- {}: `{}` {said}",
+                    item.title.trim(),
+                    claim.command.trim()
+                )),
+            }
         }
     }
     if lines.is_empty() {

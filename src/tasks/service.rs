@@ -6734,6 +6734,60 @@ impl TaskService {
         self.finish(id, to).await
     }
 
+    /// Merge and persist `incoming` verification/files metadata onto a Shepherd
+    /// Lead task `id` (`tasks.result_json`) without transitioning `id`'s state
+    /// or closing the Lead session.
+    pub(crate) async fn record_lead_work_result(
+        &self,
+        id: &TaskId,
+        incoming: &crate::orchestration::kernel::types::WorkResult,
+    ) -> Result<crate::orchestration::kernel::types::WorkResult, TaskError> {
+        let mut merged = self.result_of(id).await.ok().flatten().unwrap_or_default();
+        for file in &incoming.files {
+            if !merged.files.contains(file) && merged.files.len() < 100 {
+                merged.files.push(file.clone());
+            }
+        }
+        let norm_cmd = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        for claim in &incoming.verification {
+            let key = norm_cmd(&claim.command);
+            merged
+                .verification
+                .retain(|existing| norm_cmd(&existing.command) != key);
+            merged.verification.push(claim.clone());
+        }
+        if merged.verification.len() > 16 {
+            let drop_count = merged.verification.len() - 16;
+            merged.verification.drain(0..drop_count);
+        }
+        if !incoming.open_issues.is_empty() {
+            merged.open_issues = incoming.open_issues.clone();
+        }
+        if incoming.review.is_some() {
+            merged.review = incoming.review.clone();
+        }
+        let json =
+            serde_json::to_string(&merged).map_err(|error| TaskError::Store(error.into()))?;
+        let sql = self
+            .store
+            .sqlite()
+            .ok_or_else(|| TaskError::Store(anyhow::anyhow!("the task store keeps no results")))?;
+        let id_str = id.0.clone();
+        sql.call(move |c| {
+            let changed = c.execute(
+                "UPDATE tasks SET result_json = ?2 WHERE id = ?1",
+                rusqlite::params![id_str, json],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| TaskError::NotFound)?;
+        Ok(merged)
+    }
+
     /// A sentence naming task `id`'s sub-tasks that have not ended, if any:
     /// `mini is still on 'Checking Xcode version'; wait for it or cancel it.`
     async fn open_children(&self, id: &TaskId) -> Option<String> {

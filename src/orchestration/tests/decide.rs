@@ -2522,6 +2522,7 @@ fn commands_only_a_bot_reported_are_never_run() {
         verification: vec![VerifyClaim {
             command: "cargo test".into(),
             passed: Some(true),
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -2553,6 +2554,7 @@ fn a_check_a_bot_reported_failing_fails_the_verification_until_it_reports_otherw
             verification: vec![VerifyClaim {
                 command: "cargo clippy".into(),
                 passed: Some(passed),
+                ..Default::default()
             }],
             ..Default::default()
         })
@@ -3126,6 +3128,7 @@ fn nothing_is_dropped_silently() {
                 verification: vec![VerifyClaim {
                     command: long,
                     passed: Some(false),
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),
@@ -3489,6 +3492,7 @@ fn a_state_stored_before_these_fields_still_loads_and_runs() {
                 verification: vec![VerifyClaim {
                     command: "cargo test".into(),
                     passed: Some(true),
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),
@@ -3917,6 +3921,7 @@ fn a_confirmation_that_brings_something_new_runs_the_gate_again() {
             verification: vec![VerifyClaim {
                 command: "cargo test".into(),
                 passed: Some(passed),
+                ..Default::default()
             }],
             ..Default::default()
         }),
@@ -4116,6 +4121,7 @@ fn bot_failing_claim_is_cleared_when_final_gate_or_lead_proves_it_passes_on_inte
                 verification: vec![VerifyClaim {
                     command: "bun run api:check".into(),
                     passed: Some(false),
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),
@@ -4172,6 +4178,7 @@ fn bot_failing_claim_is_cleared_when_final_gate_or_lead_proves_it_passes_on_inte
                 verification: vec![VerifyClaim {
                     command: "bun run api:check".into(),
                     passed: Some(false),
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),
@@ -4192,6 +4199,7 @@ fn bot_failing_claim_is_cleared_when_final_gate_or_lead_proves_it_passes_on_inte
                 verification: vec![VerifyClaim {
                     command: "bun run api:check".into(),
                     passed: Some(true),
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),
@@ -4205,6 +4213,110 @@ fn bot_failing_claim_is_cleared_when_final_gate_or_lead_proves_it_passes_on_inte
         "Lead's passing verification claim on integrated branch must supersede Bot's failing claim"
     );
     assert_eq!(find(&lead_verified.state, "lead").fix_rounds, 0);
+}
+
+#[test]
+fn environment_skipped_bot_claim_does_not_fail_verification_gate_and_mid_turn_lead_record_clears_failure(
+) {
+    // 1. A Bot check marked `skipped: true` (e.g. missing DB access in sandbox)
+    //    must be recorded in `gates.reported` without creating a `FailingClaim`,
+    //    even if the caller also passed `passed: Some(false)`.
+    let mut env_blocked = running_run();
+    env_blocked.items[0].status = ItemStatus::Settled {
+        state: "done".into(),
+    };
+    let bot_skipped = decide(
+        &env_blocked,
+        &Input::TaskSettled {
+            task_id: "bot".into(),
+            state: "done".into(),
+            summary: Some("Unit tests passed; 9 DB tests skipped without Postgres access".into()),
+            result: Some(WorkResult {
+                verification: vec![VerifyClaim {
+                    command: "bun test --isolate plugins/platform/orders".into(),
+                    passed: Some(false),
+                    skipped: true,
+                    note: Some("9 PostgreSQL tests skipped: no DB permission in sandbox".into()),
+                }],
+                ..Default::default()
+            }),
+            turn: Some("b-skip".into()),
+            fingerprint: None,
+        },
+        10,
+    );
+    assert!(
+        bot_skipped.state.gates.failing_claims.is_empty(),
+        "environment-skipped check must never create a FailingClaim"
+    );
+    assert!(bot_skipped
+        .state
+        .gates
+        .reported
+        .contains(&"bun test --isolate plugins/platform/orders".to_string()));
+
+    // 2. When a Bot genuinely reported `passed: Some(false)` (`skipped: false`),
+    //    `Input::LeadVerificationRecorded` during the Lead's live turn clears
+    //    `failing_claims` immediately while keeping Lead `Running` (`fix_rounds == 0`).
+    let mut with_fail = running_run();
+    with_fail.items[0].status = ItemStatus::Running;
+    let bot_failed = decide(
+        &with_fail,
+        &Input::TaskSettled {
+            task_id: "bot".into(),
+            state: "done".into(),
+            summary: Some("Reported check failure before integration".into()),
+            result: Some(WorkResult {
+                verification: vec![VerifyClaim {
+                    command: "bun test --isolate plugins/platform/orders".into(),
+                    passed: Some(false),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            turn: Some("b-fail".into()),
+            fingerprint: None,
+        },
+        15,
+    );
+    assert_eq!(bot_failed.state.gates.failing_claims.len(), 1);
+
+    let mid_turn_recorded = decide(
+        &bot_failed.state,
+        &Input::LeadVerificationRecorded {
+            task_id: "lead".into(),
+            result: WorkResult {
+                verification: vec![VerifyClaim {
+                    command: "bun test  --isolate plugins/platform/orders".into(),
+                    passed: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        },
+        18,
+    );
+    assert_eq!(mid_turn_recorded.cause, "verification_recorded");
+    assert!(
+        mid_turn_recorded.actions.is_empty(),
+        "recording Lead verification mid-turn must plan zero actions"
+    );
+    assert_eq!(
+        find(&mid_turn_recorded.state, "lead").status,
+        ItemStatus::Running
+    );
+    assert!(
+        mid_turn_recorded.state.gates.failing_claims.is_empty(),
+        "Lead mid-turn verification record must immediately clear matching Bot failing_claims"
+    );
+
+    let lead_finished = decide(
+        &mid_turn_recorded.state,
+        &settled("lead", "idle_unconfirmed"),
+        22,
+    );
+    assert_eq!(find(&lead_finished.state, "lead").fix_rounds, 0);
+    assert_ne!(lead_finished.state.gates.verification, GateStatus::Failed);
 }
 
 #[test]

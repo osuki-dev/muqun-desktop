@@ -1233,6 +1233,19 @@ pub(crate) async fn run_overview_json(
             "independent_reviewer_available": independent_reviewer_available,
             "trigger": "Runs once automatically after the Lead finishes its turn with all sub-tasks settled (when a Shepherd model distinct from the coding authors is available). A pass completes the run directly; changes_requested returns findings to the Lead.",
             "verification_gate": run.state.gates.verification,
+            "failing_claims": run
+                .state
+                .gates
+                .failing_claims
+                .iter()
+                .filter(|c| !c.answered)
+                .map(|c| {
+                    json!({
+                        "task_id": c.task_id,
+                        "command": c.command,
+                    })
+                })
+                .collect::<Vec<_>>(),
             "review_gate": run.state.gates.review,
             "review_rounds": run.state.gates.review_rounds,
             "max_review_rounds": run.state.max_rounds,

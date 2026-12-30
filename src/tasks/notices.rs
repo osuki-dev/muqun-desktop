@@ -1098,10 +1098,24 @@ fn append_work_result(
         .verification
         .iter()
         .filter(|v| !v.command.trim().is_empty() && !body.contains(v.command.trim()))
-        .map(|v| match v.passed {
-            Some(true) => format!("`{}` (passed)", v.command.trim()),
-            Some(false) => format!("`{}` (**failed**)", v.command.trim()),
-            None => format!("`{}`", v.command.trim()),
+        .map(|v| {
+            let cmd = v.command.trim();
+            let note = v.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if v.skipped {
+                match note {
+                    Some(note) => format!("`{cmd}` (skipped: {note})"),
+                    None => format!("`{cmd}` (skipped)"),
+                }
+            } else {
+                match (v.passed, note) {
+                    (Some(true), Some(note)) => format!("`{cmd}` (passed — {note})"),
+                    (Some(true), None) => format!("`{cmd}` (passed)"),
+                    (Some(false), Some(note)) => format!("`{cmd}` (**failed** — {note})"),
+                    (Some(false), None) => format!("`{cmd}` (**failed**)"),
+                    (None, Some(note)) => format!("`{cmd}` ({note})"),
+                    (None, None) => format!("`{cmd}`"),
+                }
+            }
         })
         .collect();
     if !missing_verify.is_empty() {
@@ -2111,6 +2125,7 @@ mod tests {
                         verification: vec![VerifyClaim {
                             command: format!("bun test bot_{idx}"),
                             passed: Some(true),
+                            ..Default::default()
                         }],
                         ..Default::default()
                     }),

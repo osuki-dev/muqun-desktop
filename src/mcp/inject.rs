@@ -58,7 +58,9 @@ pub(crate) const TASK_SENTENCE: &str = "You were started for a Muqun task: use t
     invoke discovered tools with hub.call_tool using their returned schemas. Tool names may appear as \
     tasks.complete, tasks_complete, or muqun_tasks_complete depending on your host: use the actual \
     registered tool, not a shell HTTP request. Read your assignment with tasks.read; when finished call \
-    tasks.complete with a summary and verification/review results (outcome blocked if you need the user). \
+    tasks.complete with a summary and verification/review results (outcome blocked if you need the user; \
+    in result.verification use passed: false only for real test/code failures, and skipped: true with note \
+    when a check could not run due to missing sandbox/DB/network access). \
     Each completion notifies the Lead immediately; do not wait for other Bots. Never guess API routes, \
     inspect credential files, print tokens, or substitute an admin/device token to repair MCP access. \
     If Muqun tools are missing, report that limitation and end with MUQUN_TASK_DONE: <summary> or \

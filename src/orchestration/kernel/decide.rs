@@ -436,6 +436,18 @@ impl Step {
                 turn,
                 state,
             } => self.heard(task_id, turn.as_deref(), state),
+            Input::LeadVerificationRecorded { task_id, result } => {
+                if self.finished() {
+                    return "ignored";
+                }
+                match self.lead_id() {
+                    Some(ref lead) if lead != task_id => return "ignored",
+                    None => self.state.lead_task_id = Some(task_id.clone()),
+                    Some(_) => {}
+                }
+                self.record_reported(task_id, Some(result));
+                "verification_recorded"
+            }
             Input::LeadLost {} => {
                 // A Lead the run has an item for drives it; a stored id
                 // whose task is gone does not.
@@ -573,7 +585,7 @@ impl Step {
             .filter_map(|claim| {
                 let item = self.item(&claim.task_id)?;
                 Some(format!(
-                    "Verification failed: {} reported that `{}` did not pass (if it passes on the integrated branch, record `{}` with `passed: true` in `tasks.complete`).",
+                    "Verification failed: {} reported that `{}` did not pass (if it passes on the integrated branch, record `{}` with `passed: true` in `tasks.complete` `result.verification` — this records the check without closing your Lead session — then finish your turn).",
                     item.title.trim(),
                     claim.command.trim(),
                     claim.command.trim()
@@ -644,13 +656,18 @@ impl Step {
             if command.is_empty() {
                 continue;
             }
-            if is_lead && claim.passed == Some(true) {
+            if is_lead && claim.passed == Some(true) && !claim.skipped {
                 gates
                     .failing_claims
                     .retain(|existing| !claim_command_matches(&existing.command, command));
             }
-            // A failure counts whatever its length: it is kept shortened.
-            if claim.passed == Some(false) && gates.failing_claims.len() < MAX_REPORTED {
+            // A real failure counts whatever its length: it is kept shortened.
+            // Environment-skipped checks (`skipped: true`, e.g. missing DB or
+            // sandbox permissions) are not code failures and do not block the gate.
+            if !claim.skipped
+                && claim.passed == Some(false)
+                && gates.failing_claims.len() < MAX_REPORTED
+            {
                 let shown = shortened_claim_command(command);
                 gates.failing_claims.push(FailingClaim {
                     task_id: task_id.into(),
@@ -3304,10 +3321,16 @@ fn shortened_claim_command(command: &str) -> String {
     }
 }
 
+fn normalize_claim_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn claim_command_matches(stored: &str, command: &str) -> bool {
     let command = command.trim();
     let stored = stored.trim();
-    stored == command || stored == shortened_claim_command(command)
+    stored == command
+        || stored == shortened_claim_command(command)
+        || normalize_claim_whitespace(stored) == normalize_claim_whitespace(command)
 }
 
 fn requirement_text(text: &str) -> String {

@@ -696,6 +696,40 @@ pub(crate) async fn own_task(
     None
 }
 
+/// Whether `binding` points to an `AgentSession` currently running a native
+/// subagent tool (`Agent`, `Task`, `dispatch_agent`, `invoke_subagent`) without
+/// `call` itself running on that session's top-level timeline. Prevents a
+/// native subagent sharing the parent session's credential from completing or
+/// recording results on the parent task.
+pub(crate) async fn session_blocked_by_running_subagent(
+    state: &AppState,
+    binding: &TaskBinding,
+    call: &Call<'_>,
+) -> bool {
+    let TaskBinding::AgentSession { agent_id, asid } = binding else {
+        return false;
+    };
+    let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
+        return false;
+    };
+    let items = session_items(&manager, asid).await;
+    let has_running_subagent = items.iter().any(|item| {
+        matches!(
+            &item.part,
+            AgentPart::Tool(part)
+                if part.state == ToolCallStatus::Running
+                    && matches!(
+                        part.name.as_str(),
+                        "Agent" | "Task" | "dispatch_agent" | "invoke_subagent"
+                    )
+        )
+    });
+    has_running_subagent
+        && !items
+            .iter()
+            .any(|item| runs(item, call) || runs_with_omitted_args(item, call))
+}
+
 /// The open tasks `session` could be calling from (see the module docs).
 async fn fitting(state: &AppState, session: &AssistantSession, call: &Call<'_>) -> Vec<Task> {
     let binding = &session.binding;
@@ -717,31 +751,11 @@ async fn fitting(state: &AppState, session: &AssistantSession, call: &Call<'_>) 
         else {
             return Vec::new();
         };
-        if call.tool == "tasks.complete" {
-            if let (TokenBinding::Run { agent_id, .. }, TaskBinding::AgentSession { asid, .. }) =
-                (binding, &task.binding)
-            {
-                if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
-                    let items = session_items(&manager, asid).await;
-                    let has_running_subagent = items.iter().any(|item| {
-                        matches!(
-                            &item.part,
-                            AgentPart::Tool(part)
-                                if part.state == ToolCallStatus::Running
-                                    && matches!(
-                                        part.name.as_str(),
-                                        "Agent"
-                                            | "Task"
-                                            | "dispatch_agent"
-                                            | "invoke_subagent"
-                                    )
-                        )
-                    });
-                    if has_running_subagent && !items.iter().any(|item| runs(item, call)) {
-                        return Vec::new();
-                    }
-                }
-            }
+        if call.tool == "tasks.complete"
+            && matches!(binding, TokenBinding::Run { .. })
+            && session_blocked_by_running_subagent(state, &task.binding, call).await
+        {
+            return Vec::new();
         }
         return vec![task];
     }

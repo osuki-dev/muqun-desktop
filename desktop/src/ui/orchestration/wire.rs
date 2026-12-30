@@ -60,6 +60,10 @@ pub struct MaoWorkSpec {
 pub struct MaoVerifyClaim {
     pub command: String,
     pub passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -385,6 +389,8 @@ fn item(v: &Value) -> MaoItem {
                     .map(|c| MaoVerifyClaim {
                         command: text(c, "command"),
                         passed: c.get("passed").and_then(Value::as_bool),
+                        skipped: c.get("skipped").and_then(Value::as_bool).unwrap_or(false),
+                        note: opt_text(c, "note"),
                     })
                     .collect(),
                 open_issues: strings(r, "open_issues"),

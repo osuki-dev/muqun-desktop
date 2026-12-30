@@ -869,6 +869,7 @@ const MAX_VERIFY_BYTES: usize = 4 * 1024;
 const MAX_TEXT_BYTES: usize = 8 * 1024;
 const MAX_FILES: usize = 100;
 const MAX_CLAIMS: usize = 16;
+const MAX_CLAIM_NOTE_BYTES: usize = 512;
 const MAX_OPEN_ISSUES: usize = 20;
 const MAX_NOTE_BYTES: usize = 2 * 1024;
 const MAX_REVIEW_ISSUES: usize = 50;
@@ -1192,9 +1193,17 @@ pub(crate) struct ResultArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClaimArgs {
+    /// Shell command that was run or attempted.
     pub command: String,
+    /// `true` when the command passed; `false` ONLY for a real code/test failure; omit or `null` when skipped due to missing sandbox/environment access (set `skipped: true`).
     #[serde(default)]
     pub passed: Option<bool>,
+    /// Set `true` when the command could not run (or part of it could not connect) because of missing sandbox/environment capabilities (e.g. no DB, network, or credentials) rather than a code failure. Environment-skipped checks do not fail Shepherd's verification gate.
+    #[serde(default)]
+    pub skipped: bool,
+    /// Optional short explanation (up to 512 bytes), e.g. why a check was skipped due to environment permissions.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1329,13 +1338,23 @@ impl CompleteArgs {
             .verification
             .into_iter()
             .map(|claim| {
+                let note = match claim.note {
+                    Some(text) if !text.trim().is_empty() => Some(bounded_text(
+                        "result.verification note",
+                        text,
+                        MAX_CLAIM_NOTE_BYTES,
+                    )?),
+                    _ => None,
+                };
                 Ok(VerifyClaim {
                     command: bounded_text(
                         "result.verification command",
                         claim.command,
                         MAX_VERIFY_BYTES,
                     )?,
-                    passed: claim.passed,
+                    passed: if claim.skipped { None } else { claim.passed },
+                    skipped: claim.skipped,
+                    note,
                 })
             })
             .collect::<Result<Vec<_>, CallToolResult>>()?;
@@ -2612,6 +2631,126 @@ impl MuqunMcp {
             }
         }
         (caller, caller_parent_asid)
+    }
+
+    /// Identify the caller's live Shepherd Lead `(run_id, lead_task_id, lead_task)`
+    /// when `tasks.complete` is called by the Lead to record integrated-branch
+    /// verification results (`result.verification`). Rejects non-Lead scopes,
+    /// finished runs, mismatched `wanted` (`args.task_id`), and calls originating
+    /// while a native subagent tool (`Agent`, `Task`, `dispatch_agent`,
+    /// `invoke_subagent`) is actively running without `tasks.complete` on the
+    /// Lead session's own timeline.
+    async fn resolve_lead_verification_target(
+        &self,
+        call: &lineage::Call<'_>,
+        wanted: Option<&TaskId>,
+    ) -> Option<(String, TaskId, crate::tasks::domain::Task)> {
+        if self.scope != super::run_tokens::ToolScope::All {
+            return None;
+        }
+        let run_caller = super::run_tokens::run_caller(&self.state, &self.session, call).await;
+        if let Some(ref rc) = run_caller {
+            if rc.role != crate::orchestration::kernel::types::Role::Lead {
+                return None;
+            }
+        }
+        let mut asid = run_caller.as_ref().map(|rc| rc.asid.clone());
+        if asid.is_none() {
+            asid = self.caller_lead_session(call).await.map(|(_, a)| a);
+        }
+        if asid.is_none() {
+            asid = self.caller_lead_asid_fast().await;
+        }
+        let standing =
+            admission::standing(&self.state, run_caller.as_ref(), asid.as_deref(), None).await?;
+        if !standing.lead || crate::orchestration::attention::finished(&standing.run) {
+            return None;
+        }
+        let lead_id_str = standing
+            .run
+            .state
+            .lead_task_id
+            .as_deref()
+            .or(standing.run.task_id.as_deref())
+            .or_else(|| run_caller.as_ref().map(|rc| rc.task_id.as_str()))?;
+        let lead_id = TaskId(lead_id_str.to_owned());
+        if wanted.is_some_and(|w| w != &lead_id) {
+            return None;
+        }
+        let lead_task = self.state.tasks.task(&lead_id).await.ok()??;
+        if lineage::session_blocked_by_running_subagent(&self.state, &lead_task.binding, call).await
+        {
+            return None;
+        }
+        Some((standing.run.id, lead_id, lead_task))
+    }
+
+    /// Record `work_result` (`result.verification` / `files` / `open_issues`) on
+    /// Shepherd Lead task `lead_id` and immediately update `run_id`'s
+    /// `gates.failing_claims` without closing or ending the Lead session.
+    async fn record_lead_verification(
+        &self,
+        run_id: &str,
+        lead_id: &TaskId,
+        lead_task: &crate::tasks::domain::Task,
+        work_result: &WorkResult,
+        report: Option<String>,
+        report_path: Option<String>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let report_body =
+            match resolve_completion_report(&self.state, lead_id, report, report_path).await {
+                Ok(text) => text,
+                Err(refused) => return Ok(refused),
+            };
+        if let Some(ref body) = report_body {
+            if let Err(err) = self.state.tasks.save_report(lead_id, body).await {
+                return Ok(task_error(err));
+            }
+        }
+        let merged = match self
+            .state
+            .tasks
+            .record_lead_work_result(lead_id, work_result)
+            .await
+        {
+            Ok(merged) => merged,
+            Err(err) => return Ok(task_error(err)),
+        };
+        let remaining_failing_claims = match crate::orchestration::kernel::submit(
+            &self.state,
+            run_id,
+            crate::orchestration::kernel::types::Input::LeadVerificationRecorded {
+                task_id: lead_id.0.clone(),
+                result: merged,
+            },
+            None,
+        )
+        .await
+        {
+            Ok(updated) => updated
+                .state
+                .gates
+                .failing_claims
+                .into_iter()
+                .filter(|c| !c.answered)
+                .map(|c| {
+                    json!({
+                        "task_id": c.task_id,
+                        "command": c.command,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
+        Ok(ok(json!({
+            "task_id": lead_id.0,
+            "run_id": run_id,
+            "state": lead_task.state,
+            "verification_recorded": true,
+            "session_stays_open": true,
+            "failing_claims": remaining_failing_claims,
+            "note": "Verification recorded on the Shepherd Lead run without closing your Lead session. verification_gate stays \"pending\" while your Lead turn is active and runs automatically once your turn ends.",
+        })))
     }
 
     /// A delegation admitted to run `run_id` from its Lead's session `asid`
@@ -5067,7 +5206,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.complete",
-        description = "Report your active Muqun task finished (outcome \"done\") or blocked on the user (\"blocked\") with a one-line summary; add result (files changed, verification run, open issues, a review verdict) when you have one, and with \"blocked\" the question you need answered. If task_not_found is returned, report a missing task binding to the Lead instead of retrying or looking for credentials.",
+        description = "Report your active Muqun task finished (outcome \"done\") or blocked on the user (\"blocked\") with a one-line summary; add result (files changed, verification run, open issues, a review verdict) when you have one, and with \"blocked\" the question you need answered. In result.verification, set passed: false only for real code/test failures; use skipped: true (with note) when a check could not run due to missing sandbox/DB/network permissions. A Shepherd Lead session does not call tasks.complete to close its session, except with result.verification to record integrated-branch verification results without closing the Lead session. If task_not_found is returned, report a missing task binding to the Lead instead of retrying or looking for credentials.",
         annotations(
             title = "Complete task",
             read_only_hint = false,
@@ -5095,8 +5234,42 @@ impl MuqunMcp {
             call.args.push(("task_id", id));
         }
         let wanted = args.task_id.clone().map(TaskId);
-        let own = lineage::own_task(&self.state, &self.session, &call, wanted.as_ref()).await;
+        let own = if is_run_lead(&self.session) {
+            None
+        } else {
+            lineage::own_task(&self.state, &self.session, &call, wanted.as_ref()).await
+        };
         let Some(id) = own else {
+            let lead_target = self
+                .resolve_lead_verification_target(&call, wanted.as_ref())
+                .await;
+            if args.outcome == Outcome::Done {
+                if let (Some(ref work_result), Some((run_id, lead_id, lead_task))) =
+                    (&result, lead_target.as_ref())
+                {
+                    if !work_result.verification.is_empty() {
+                        return self
+                            .record_lead_verification(
+                                run_id,
+                                lead_id,
+                                lead_task,
+                                work_result,
+                                args.report.take(),
+                                args.report_path.take(),
+                            )
+                            .await;
+                    }
+                }
+            }
+            if lead_target.is_some() || is_run_lead(&self.session) {
+                return Ok(fail(
+                    "task_not_found",
+                    "Shepherd Lead sessions stay open across turns and finish by replying directly \
+                     in chat. Do not call tasks.complete to close a Lead session; only pass \
+                     result.verification to tasks.complete when recording integrated-branch \
+                     verification checks.",
+                ));
+            }
             return Ok(fail(
                 "task_not_found",
                 "No active Muqun task could be identified for this call. If you were assigned \
@@ -6522,7 +6695,7 @@ pub(crate) fn lead_instructions_for(fleet: Option<&str>, underscore_tool_names: 
          Never spend dozens of tool calls reading every source file or running web searches yourself while zero Bots are working. \
          Use exec.run (with name and ready for long-running servers/watchers) for shell commands, tasks.read(task_id, what=\"changes\") to review each settled Bot's diff, and tasks.send to steer or request rework. \
          Use hub.search_tools and hub.call_tool to discover and invoke external MCP servers configured in Muqun's unified MCP Hub, and skills.read for playbooks. \
-         Do not call tasks.complete to close your own Lead session; once all delegated sub-tasks have settled and you have reviewed them, reply directly in chat (Shepherd runs final verification and independent review automatically when your turn ends). \
+         Do not call tasks.complete to close your own Lead session (only call tasks.complete with result.verification when recording integrated-branch verification results to supersede a sub-task's failed check, which keeps your Lead session open); once all delegated sub-tasks have settled and you have reviewed them, reply directly in chat (Shepherd runs final verification and independent review automatically when your turn ends). \
          Never guess API routes, read credential files, print tokens, or restate the completion protocol in a delegated goal.{fleet}"
     );
     if underscore_tool_names {
@@ -9705,6 +9878,7 @@ for line in sys.stdin:
                     verification: vec![VerifyClaim {
                         command: "cargo test parser".into(),
                         passed: Some(true),
+                        ..Default::default()
                     }],
                     open_issues: vec!["error codes undecided".into()],
                     review: None,
