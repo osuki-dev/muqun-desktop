@@ -141,6 +141,25 @@ pub struct CommandInfo {
     pub template: Option<String>,
 }
 
+/// Whether `text` begins with a direct `/command` token rather than a
+/// filesystem path (`/path/to/file`, `/dir/`), URL/comment (`//...`,
+/// `/*...`), or prose starting with `/` punctuation.
+pub fn looks_like_slash_command(text: &str) -> bool {
+    let Some(token) = text.split_whitespace().next() else {
+        return false;
+    };
+    let Some(name) = token.strip_prefix('/') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= 256
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && !name.contains(['/', '\\'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+}
+
 /// What a new session gets when the app does not pick: the choice last made
 /// in that folder (or on this computer) when the gateway remembers one, else
 /// the agent's own default.
@@ -192,7 +211,43 @@ pub struct AgentCatalog {
 
 #[cfg(test)]
 mod tests {
-    use super::order_efforts;
+    use super::{looks_like_slash_command, order_efforts};
+
+    #[test]
+    fn slash_command_detection_distinguishes_commands_from_paths_and_comments() {
+        for command in [
+            "/compact",
+            " \t /extension-command arguments",
+            "/rename /workspace/docs/proposal.pdf",
+            "/skill:code-review",
+            "/plugin:task",
+            "/mcp.status --verbose",
+        ] {
+            assert!(
+                looks_like_slash_command(command),
+                "expected slash command: {command:?}"
+            );
+        }
+
+        for prompt in [
+            "",
+            "/",
+            "/workspace/docs/proposal.pdf",
+            "  /Users/alice/Downloads/report.html please review",
+            "/etc/hosts",
+            "/tmp/",
+            "// comment line",
+            "/* block comment */",
+            "/.env",
+            "/regex/gi",
+            "plain text /compact",
+        ] {
+            assert!(
+                !looks_like_slash_command(prompt),
+                "expected ordinary prompt: {prompt:?}"
+            );
+        }
+    }
 
     #[test]
     fn efforts_run_low_to_high_with_unknown_levels_last_in_original_order() {

@@ -5127,7 +5127,8 @@ impl<P: AcpProvider> AcpDriver<P> {
                         session.connected.load(Ordering::Acquire)
                             && session.busy.load(Ordering::Acquire)
                     });
-                    let is_command = native_command || text.trim_start().starts_with('/');
+                    let is_command =
+                        native_command || crate::agents::domain::looks_like_slash_command(text);
                     match running {
                         Some(session) if session.supports_any_steering::<P>() && !is_command => {
                             let prepared = operations::prompt_parts(
@@ -5233,7 +5234,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             attachments: !attachments.is_empty(),
             // Direct prompt delivery can carry the same native slash command
             // as run_command; catalogs may be stale or omit extension commands.
-            command: native_command || text.trim_start().starts_with('/'),
+            command: native_command || crate::agents::domain::looks_like_slash_command(text),
         })
     }
 
@@ -7086,7 +7087,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
         Box::pin(async move {
             if self.terminal_live(id).await.is_some()
                 || text.trim().is_empty()
-                || text.trim_start().starts_with('/')
+                || crate::agents::domain::looks_like_slash_command(text)
             {
                 return Ok(false);
             }
@@ -9341,6 +9342,68 @@ mod inbox_tests {
         );
         steering.set_session_store(|| None);
         run(&fixture, &steering).await;
+    }
+
+    #[tokio::test]
+    async fn an_absolute_file_path_prompt_steers_into_an_active_turn_unlike_a_slash_command() {
+        let fixture = Fixture::new().await;
+        let (tx, _) = broadcast::channel(256);
+        let driver = AcpDriver::<SteeringProvider>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            tx,
+        );
+        driver.set_session_store(|| None);
+        let info = driver.create_session(None, None, None).await.unwrap();
+        let id = info.asid.0.as_str();
+
+        driver.send_prompt(id, "approval", &[], None).await.unwrap();
+        until("permission asked", async || {
+            !driver.get_pending_permissions(id).await.unwrap().is_empty()
+        })
+        .await;
+
+        let path_prompt = "/workspace/docs/proposal-comparison/overview.pdf";
+        let path_with_note = "  /etc/hosts check this entry";
+        driver
+            .send_prompt(id, path_prompt, &[], None)
+            .await
+            .unwrap();
+        driver
+            .send_prompt(id, path_with_note, &[], Some("steer"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            received(&fixture, id),
+            ["approval", path_prompt, path_with_note],
+            "prompts starting with filesystem paths must steer straight into the active turn"
+        );
+        assert!(driver.get_inbox(id).await.unwrap().is_empty());
+
+        driver.send_prompt(id, "/compact", &[], None).await.unwrap();
+        let inbox = driver.get_inbox(id).await.unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["payload"]["text"].as_str(), Some("/compact"));
+        assert_eq!(inbox[0]["delivery"].as_str(), Some("steer"));
+
+        let permission = driver.get_pending_permissions(id).await.unwrap();
+        driver
+            .reply_permission(id, &permission[0].id, PermissionDecision::Allow, None)
+            .await
+            .unwrap();
+        until("turn ended and queued command ran", async || {
+            received(&fixture, id) == ["approval", path_prompt, path_with_note, "/compact"]
+                && driver.get_session(id).await.unwrap().status == AgentSessionStatus::Idle
+        })
+        .await;
+        assert!(driver.get_inbox(id).await.unwrap().is_empty());
+        driver.shutdown().await;
     }
 
     /// A mode switch publishes only the mode: a turn whose end was published
