@@ -670,7 +670,9 @@ fn glob_body(cx: &Tcx, groups: &[tv::PathGroup]) -> El {
                         ),
                 )
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut UiState| s.open_timeline_file(&path)),
+                .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+                    s.open_timeline_file_with(&path, None, super::prefer_source_mods(tx));
+                }),
             );
         }
         if group.files.len() > 12 {
@@ -699,7 +701,9 @@ fn grep_body(cx: &Tcx, groups: &[tv::GrepFile]) -> El {
                     .w_full(),
             )
             .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut UiState| s.open_timeline_file(&path)),
+            .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+                s.open_timeline_file_with(&path, None, super::prefer_source_mods(tx));
+            }),
         );
         for (li, (n, line)) in group.lines.iter().take(8).enumerate() {
             block = block.child(

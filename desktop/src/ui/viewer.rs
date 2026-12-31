@@ -47,6 +47,8 @@ pub struct Viewer {
     pub read: Option<crate::model::commands::Command>,
     /// Optional 1-based line number from a linked reference (`:line`, `#L123`).
     pub target_line: Option<usize>,
+    /// Remote HTML opened for interactive preview: launch local browser once cached.
+    pub open_in_browser_on_load: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +84,15 @@ impl UiState {
     }
 
     pub fn open_file_at(&mut self, target: impl Into<FileRef>, line: Option<usize>) {
+        self.open_file_with(target, line, true);
+    }
+
+    pub fn open_file_with(
+        &mut self,
+        target: impl Into<FileRef>,
+        line: Option<usize>,
+        prefer_source: bool,
+    ) {
         let target = target.into();
         let active_comp = self.active_session_computer();
         if Self::is_remote_computer_id(&active_comp) {
@@ -95,24 +106,54 @@ impl UiState {
                     path: path.clone(),
                 })
             });
-            self.show_remote_at(&active_comp, raw_path, line, &target, read);
+            self.show_remote_with(&active_comp, raw_path, line, prefer_source, &target, read);
             return;
         }
-        self.open_file_here_at(target, line);
+        self.open_file_here_with(target, line, prefer_source);
     }
 
     /// Show `target` from this computer, whichever computer the session
     /// runs on.
-    pub(crate) fn open_file_here_at(&mut self, target: FileRef, line: Option<usize>) {
-        self.open_file_here_at_using(target, line, crate::platform::shell::open_path);
+    pub(crate) fn open_file_here_with(
+        &mut self,
+        target: FileRef,
+        line: Option<usize>,
+        prefer_source: bool,
+    ) {
+        self.open_file_here_with_using(
+            target,
+            line,
+            prefer_source,
+            crate::platform::shell::open_path,
+            crate::platform::shell::open_in_browser,
+        );
     }
 
+    #[cfg(test)]
     fn open_file_here_at_using(
         &mut self,
         target: FileRef,
         line: Option<usize>,
         open_system: impl FnOnce(&Path),
     ) {
+        self.open_file_here_with_using(
+            target,
+            line,
+            true,
+            open_system,
+            crate::platform::shell::open_in_browser,
+        );
+    }
+
+    fn open_file_here_with_using(
+        &mut self,
+        target: FileRef,
+        line: Option<usize>,
+        prefer_source: bool,
+        open_system: impl FnOnce(&Path),
+        open_browser: impl FnOnce(&Path),
+    ) {
+        let line = line.filter(|&n| n > 0);
         let path = target.resolve();
         if let Some(folder) = path.as_deref().filter(|path| path.is_dir()) {
             crate::platform::shell::open_folder(folder);
@@ -127,6 +168,12 @@ impl UiState {
         if kind.opens_in_system() {
             if let Some(path) = path.as_deref() {
                 open_system(path);
+                return;
+            }
+        }
+        if kind.is_html() && line.is_none() && !prefer_source {
+            if let Some(path) = path.as_deref() {
+                open_browser(path);
                 return;
             }
         }
@@ -163,7 +210,8 @@ impl UiState {
             image_pan_start: None,
             source: false,
             read: None,
-            target_line: line.filter(|&n| n > 0),
+            target_line: line,
+            open_in_browser_on_load: false,
         });
         self.show_file_window();
     }
@@ -176,21 +224,39 @@ impl UiState {
     }
 
     pub fn open_computer_file_at(&mut self, computer: &str, path: &str, line: Option<usize>) {
+        self.open_computer_file_with(computer, path, line, true);
+    }
+
+    pub fn open_computer_file_with(
+        &mut self,
+        computer: &str,
+        path: &str,
+        line: Option<usize>,
+        prefer_source: bool,
+    ) {
         let target = FileRef::Path(PathBuf::from(path));
         let read = crate::model::commands::Command::ReadComputerFile {
             computer: computer.to_string(),
             path: path.to_string(),
         };
-        self.show_remote_at(computer, Some(path.to_string()), line, &target, Some(read));
+        self.show_remote_with(
+            computer,
+            Some(path.to_string()),
+            line,
+            prefer_source,
+            &target,
+            Some(read),
+        );
     }
 
     /// The viewer for a file on another computer: `read` fetches it (its
     /// answer fills the viewer); without a path there is nothing to show.
-    fn show_remote_at(
+    fn show_remote_with(
         &mut self,
         computer: &str,
         raw_path: Option<String>,
         line: Option<usize>,
+        prefer_source: bool,
         target: &FileRef,
         read: Option<crate::model::commands::Command>,
     ) {
@@ -212,6 +278,7 @@ impl UiState {
                 source: false,
                 read: None,
                 target_line: line,
+                open_in_browser_on_load: false,
             });
             self.show_file_window();
             return;
@@ -222,7 +289,8 @@ impl UiState {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| target.display_name());
         let kind = files::kind_of(Path::new(&name), target.mime());
-        if self.cfg.general.files_in_editor && kind.reads_text() {
+        let open_in_browser_on_load = kind.is_html() && line.is_none() && !prefer_source;
+        if !open_in_browser_on_load && self.cfg.general.files_in_editor && kind.reads_text() {
             if let Some(editor) = crate::platform::editors::resolve_terminal_editor(
                 self.cfg.general.editor_command.as_deref(),
                 Some(self.cfg.general.editor),
@@ -256,6 +324,7 @@ impl UiState {
             source: false,
             read,
             target_line: line,
+            open_in_browser_on_load,
         });
         self.show_file_window();
     }
@@ -305,6 +374,7 @@ impl UiState {
             source: false,
             read: None,
             target_line: None,
+            open_in_browser_on_load: false,
         }));
     }
 
@@ -455,15 +525,39 @@ impl UiState {
         path: &str,
         result: Result<crate::hub::RemoteFile, String>,
     ) {
-        self.remote_file_loaded_using(computer, path, result, crate::platform::shell::open_path);
+        self.remote_file_loaded_with(
+            computer,
+            path,
+            result,
+            crate::platform::shell::open_path,
+            crate::platform::shell::open_in_browser,
+        );
     }
 
+    #[cfg(test)]
     fn remote_file_loaded_using(
         &mut self,
         computer: &str,
         path: &str,
         result: Result<crate::hub::RemoteFile, String>,
         open_system: impl FnOnce(&Path),
+    ) {
+        self.remote_file_loaded_with(
+            computer,
+            path,
+            result,
+            open_system,
+            crate::platform::shell::open_in_browser,
+        );
+    }
+
+    fn remote_file_loaded_with(
+        &mut self,
+        computer: &str,
+        path: &str,
+        result: Result<crate::hub::RemoteFile, String>,
+        open_system: impl FnOnce(&Path),
+        open_browser: impl FnOnce(&Path),
     ) {
         let Some(v) = self.viewer.as_mut().filter(|v| {
             v.remote_path.as_deref() == Some(path) && v.remote_computer.as_deref() == Some(computer)
@@ -505,6 +599,14 @@ impl UiState {
                         open_system(local_path);
                     }
                     return;
+                }
+                if v.open_in_browser_on_load && v.kind.is_html() {
+                    v.open_in_browser_on_load = false;
+                    if v.read.take().is_some() {
+                        if let Some(local_path) = v.path.as_deref() {
+                            open_browser(local_path);
+                        }
+                    }
                 }
                 if v.kind == FileKind::Image {
                     if v.zoom.is_none() {
@@ -926,6 +1028,20 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
         return bar;
     }
     if let (Some(rpath), Some(comp)) = (v.remote_path.clone(), v.remote_computer.clone()) {
+        if v.kind.is_html() {
+            if let Some(cached) = v.path.clone() {
+                bar = bar.child(
+                    Button::new(tr_ref(language, "Open in Browser"))
+                        .icon(&OPEN_EXTERNAL)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |_: &mut UiState| {
+                            crate::platform::shell::open_in_browser(&cached);
+                        })
+                        .build(k)
+                        .key("viewer-open-browser"),
+                );
+            }
+        }
         let editor = crate::platform::editors::resolve_terminal_editor(
             s.cfg.general.editor_command.as_deref(),
             Some(s.cfg.general.editor),
@@ -963,6 +1079,19 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
             );
         }
     } else if let Some(path) = v.path.clone() {
+        if v.kind.is_html() {
+            let browser_path = path.clone();
+            bar = bar.child(
+                Button::new(tr_ref(language, "Open in Browser"))
+                    .icon(&OPEN_EXTERNAL)
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |_: &mut UiState| {
+                        crate::platform::shell::open_in_browser(&browser_path);
+                    })
+                    .build(k)
+                    .key("viewer-open-browser"),
+            );
+        }
         let open = path.clone();
         let reveal = path.clone();
         let is_text = v.kind.reads_text();
@@ -1885,6 +2014,133 @@ mod tests {
         assert_eq!(
             tab.pending_command.as_deref(),
             Some("nvim '/Users/mini/work/lib.rs'\n")
+        );
+    }
+
+    #[test]
+    fn html_opens_in_browser_by_default_and_in_source_viewer_or_editor_on_line_or_modifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let html_path = dir.path().join("interactive-preview.html");
+        std::fs::write(&html_path, b"<!doctype html><h1>Demo</h1>").unwrap();
+        let canonical = html_path.canonicalize().unwrap();
+
+        // 1. Plain click (`prefer_source = false`, no line): launches browser even when Neovim is configured.
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.general.files_in_editor = true;
+        s.cfg.general.editor = crate::platform::editors::Editor::Neovim;
+        let mut browser_opened = None;
+        s.open_file_here_with_using(
+            FileRef::Path(html_path.clone()),
+            None,
+            false,
+            |_| panic!("HTML must use browser opener, not generic system opener"),
+            |p| browser_opened = Some(p.to_owned()),
+        );
+        assert_eq!(browser_opened.as_ref(), Some(&canonical));
+        assert!(s.viewer.is_none());
+        assert!(
+            !s.term.open,
+            "plain HTML preview click must not open code editor"
+        );
+
+        // 2. Line-targeted click (`index.html:12`): opens editor at line 12 instead of browser.
+        s.open_file_here_with_using(
+            FileRef::Path(html_path.clone()),
+            Some(12),
+            false,
+            |_| panic!("unexpected system open"),
+            |_| panic!("line-targeted HTML reference must not open browser"),
+        );
+        assert!(
+            s.term.open,
+            "line-targeted HTML reference should open configured editor"
+        );
+
+        // 3. Ctrl/Cmd + Click (`prefer_source = true`) with `files_in_editor = false`:
+        // opens built-in syntax viewer and exposes the "Open in Browser" toolbar button.
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.general.files_in_editor = false;
+        s.open_file_here_with_using(
+            FileRef::Path(html_path.clone()),
+            None,
+            true,
+            |_| panic!("unexpected system open"),
+            |_| panic!("Ctrl/Cmd+Click must open built-in viewer, not browser"),
+        );
+        let v = s.viewer.as_ref().expect("HTML opened in built-in viewer");
+        assert!(v.kind.is_html());
+        let mut rt = rune::Runtime::new(
+            s,
+            |st: &UiState, _: &mut rune::Cx<UiState>| {
+                let k = Kit::neutral(false);
+                let mut menus = Vec::new();
+                let body = viewer_content(st, st.viewer.as_ref().unwrap(), &k, 1.0, &mut menus);
+                rune_kit::root(body, menus)
+            },
+            (960.0, 600.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("viewer-open-browser")),
+            "built-in HTML viewer header must offer viewer-open-browser"
+        );
+    }
+
+    #[test]
+    fn remote_html_caches_and_launches_browser_once_unless_prefer_source_is_requested() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.general.files_in_editor = true;
+        s.cfg.general.editor = crate::platform::editors::Editor::Neovim;
+        let remote_path = "/Users/mini/work/preview.html";
+
+        // Plain click on remote HTML: skips remote nvim, downloads & opens local cached copy in browser once.
+        s.open_computer_file_with("mini", remote_path, None, false);
+        assert!(
+            !s.term.open,
+            "remote HTML preview must not open remote nvim"
+        );
+        assert!(s.viewer.as_ref().unwrap().open_in_browser_on_load);
+
+        let payload = || crate::hub::RemoteFile {
+            name: "preview.html".into(),
+            mime: Some("text/html".into()),
+            size: Some(25),
+            bytes: b"<!doctype html><p>ok</p>\n".to_vec(),
+            cached_path: None,
+        };
+        let mut opened_local = None;
+        s.remote_file_loaded_with(
+            "mini",
+            remote_path,
+            Ok(payload()),
+            |_| panic!("unexpected system open"),
+            |local| {
+                assert!(local.to_string_lossy().ends_with("preview.html"));
+                opened_local = Some(local.to_owned());
+            },
+        );
+        let cached = opened_local.expect("remote HTML opened in local browser");
+        // Duplicate response must not launch a second browser tab.
+        s.remote_file_loaded_with(
+            "mini",
+            remote_path,
+            Ok(payload()),
+            |_| panic!("unexpected system open"),
+            |_| panic!("duplicate remote response must not reopen browser"),
+        );
+        let _ = std::fs::remove_file(cached);
+
+        // Ctrl/Cmd + Click (`prefer_source = true`) on remote HTML with Neovim enabled opens remote nvim.
+        s.open_computer_file_with("mini", remote_path, None, true);
+        assert!(
+            s.term.open,
+            "Ctrl/Cmd+Click on remote HTML should open remote editor"
         );
     }
 }

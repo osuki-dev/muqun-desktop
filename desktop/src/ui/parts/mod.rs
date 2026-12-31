@@ -221,9 +221,16 @@ pub fn code(cx: &Tcx, key: &str, body: &str, language: Option<&str>, max_lines: 
     block
 }
 
+pub(crate) fn prefer_source_mods(tx: &rune::Tx) -> bool {
+    let mods = tx.mods();
+    mods.ctrl || mods.cmd || mods.logo
+}
+
 /// Open a URL or file path clicked from a Markdown link.
 /// - Web and mailto URLs (`http://`, `https://`, `mailto:`) open in the default external application.
-/// - Local files open in the built-in viewer; directories open in the system file manager.
+/// - HTML files without a `:line` / `#L<line>` target open in the system browser by default, or in the
+///   built-in viewer / configured editor when `Ctrl` / `Cmd` is held.
+/// - Other local files open in the built-in viewer / editor; directories open in the system file manager.
 pub fn open_markdown_link(s: &mut UiState, url: &str, tx: &mut rune::Tx) {
     let url = url.trim();
     if url.is_empty() {
@@ -252,7 +259,7 @@ pub fn open_markdown_link(s: &mut UiState, url: &str, tx: &mut rune::Tx) {
         Some((before, _)) => before,
         None => url,
     };
-    s.open_timeline_file(target);
+    s.open_timeline_file_with(target, None, prefer_source_mods(tx));
 }
 
 /// Match a standalone web URL wrapped in inline-code backticks
@@ -844,7 +851,9 @@ impl<'a> ToolCard<'a> {
                 "open",
                 &glyphs::OPEN,
                 cx.t("Open file"),
-                move |s: &mut UiState, _tx: &mut rune::Tx| s.open_timeline_file(&path),
+                move |s: &mut UiState, tx: &mut rune::Tx| {
+                    s.open_timeline_file_with(&path, None, prefer_source_mods(tx));
+                },
             ));
         }
         if let Some(path) = self.diff.clone().filter(|p| !p.is_empty()) {
@@ -924,7 +933,7 @@ impl<'a> ToolCard<'a> {
                     if let Some(tl) = s.timelines.get_mut(&asid) {
                         tl.selected = Some(open_id.clone());
                     }
-                    s.open_timeline_file(path);
+                    s.open_timeline_file_with(path, None, prefer_source_mods(tx));
                     return;
                 }
             }

@@ -1570,7 +1570,9 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
                     .role("button")
                     .label(label.clone())
                     .help(label)
-                    .on_press(move |s: &mut crate::ui::UiState| s.open_timeline_file(&open_path));
+                    .on_press(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
+                        s.open_timeline_file_with(&open_path, None, super::prefer_source_mods(tx));
+                    });
                 plate(k, format!("skill-{id}")).child(interactive)
             } else {
                 plate(k, format!("skill-{id}")).child(head)
@@ -2081,8 +2083,8 @@ fn handoff_context_card(
                         .child(stat_row),
                 )
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut crate::ui::UiState| {
-                    s.open_timeline_file(&open_path);
+                .on_press(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
+                    s.open_timeline_file_with(&open_path, None, super::prefer_source_mods(tx));
                 }),
             );
         }
@@ -2146,8 +2148,8 @@ fn handoff_context_card(
                         .child(file_label),
                 )
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut crate::ui::UiState| {
-                    s.open_timeline_file(&open_path);
+                .on_press(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
+                    s.open_timeline_file_with(&open_path, None, super::prefer_source_mods(tx));
                 }),
             );
         }

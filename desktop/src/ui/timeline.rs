@@ -1816,7 +1816,9 @@ fn diff_file_actions(s: &UiState, k: &Kit, file_idx: usize) -> El {
         .cursor(Cursor::Pointer)
         .role("button")
         .label("Open file".to_string())
-        .on_press(move |s: &mut UiState| s.open_timeline_file(&open_path))
+        .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+            s.open_timeline_file_with(&open_path, None, parts::prefer_source_mods(tx));
+        })
         .key(format!("hdr-open-{file_idx}"));
 
     row()
