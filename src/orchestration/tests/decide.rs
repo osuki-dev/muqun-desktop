@@ -4543,3 +4543,142 @@ fn skip_all_offered_for_multiple_failed_bots_and_skips_them_in_one_shot() {
     assert_eq!(find(&skipped_bots.state, "a").status, ItemStatus::Skipped);
     assert_eq!(find(&skipped_bots.state, "b").status, ItemStatus::Skipped);
 }
+
+#[test]
+fn session_switch_off_keeps_active_bots_and_finishes_without_review_or_rework() {
+    let mut state = gate_run(false, Some(spec("reviewer")));
+    state.items[0].status = ItemStatus::Running;
+    state.items[1].status = ItemStatus::Running;
+    state.gates.rejection = Some(ReviewVerdict {
+        outcome: ReviewOutcome::ChangesRequested,
+        summary: "Earlier round".into(),
+        issues: vec![],
+    });
+    let switched = decide(&state, &Input::SessionSwitch { enabled: false }, 10);
+    assert_eq!(switched.cause, "session_switch");
+    assert!(switched.state.session_orchestration_off);
+    assert_eq!(switched.state.gates.rejection, None);
+    assert!(switched.actions.is_empty(), "{:?}", switched.actions);
+    assert_eq!(find(&switched.state, "lead").status, ItemStatus::Running);
+    assert_eq!(find(&switched.state, "bot").status, ItemStatus::Running);
+
+    let bot_done = decide(&switched.state, &settled("bot", "done"), 20);
+    assert_eq!(
+        find(&bot_done.state, "bot").status,
+        ItemStatus::Settled {
+            state: "done".into()
+        }
+    );
+    // The Bot ended after the Lead's turn began (`unheard() > 0`), so the
+    // Lead still hears its Bot's completion turn before the run closes.
+    let waiting_lead = decide(&bot_done.state, &settled("lead", "done"), 30);
+    assert_eq!(waiting_lead.cause, "waiting_lead");
+    assert_ne!(waiting_lead.state.mao_phase, Phase::Approved);
+
+    let lead_done = lead_turn(&waiting_lead.state, 40);
+    assert_eq!(lead_done.state.mao_phase, Phase::Approved);
+    assert_eq!(lead_done.state.gates.rejection, None);
+    assert_eq!(lead_done.state.gates.review, GateStatus::Pending);
+    assert!(actions(&lead_done).iter().all(|action| !matches!(
+        action,
+        Action::Send { .. } | Action::StartReview { .. } | Action::RunVerify { .. }
+    )));
+    assert!(actions(&lead_done)
+        .iter()
+        .any(|action| matches!(action, Action::CloseRun { .. })));
+}
+
+#[test]
+fn session_switch_off_cancels_running_review_and_ignores_late_review_results() {
+    let state = reviewing();
+    let switched = decide(&state, &Input::SessionSwitch { enabled: false }, 10);
+    assert_eq!(switched.state.mao_phase, Phase::Approved);
+    assert!(switched.state.session_orchestration_off);
+    assert_eq!(switched.state.gates.rejection, None);
+    assert!(
+        actions(&switched).contains(&Action::CancelTasks {
+            task_ids: vec!["review".into()]
+        }),
+        "{:?}",
+        switched.actions
+    );
+    assert!(
+        sends_to(&switched, "lead").is_empty(),
+        "{:?}",
+        switched.actions
+    );
+
+    // A review result that lands after the switch still never sends rework.
+    let mut off = reviewing();
+    off.session_orchestration_off = true;
+    let late = decide(
+        &off,
+        &Input::TaskSettled {
+            task_id: "review".into(),
+            state: "done".into(),
+            summary: None,
+            result: verdict(ReviewOutcome::ChangesRequested),
+            turn: None,
+            fingerprint: Some("fp".into()),
+        },
+        20,
+    );
+    assert_eq!(late.state.mao_phase, Phase::Approved);
+    assert_eq!(late.state.gates.rejection, None);
+    assert!(sends_to(&late, "lead").is_empty(), "{:?}", late.actions);
+
+    // A late review start is stopped instead of becoming a review.
+    let mut started = reviewing();
+    started.session_orchestration_off = true;
+    started.gates.review_task_id = None;
+    let late_start = decide(
+        &started,
+        &done(
+            "review/run/1.1",
+            ActionOutcome::Done {
+                detail: serde_json::json!({"task_id": "late-review"}),
+            },
+        ),
+        30,
+    );
+    assert_eq!(late_start.state.mao_phase, Phase::Approved);
+    assert!(
+        actions(&late_start).contains(&Action::CancelTasks {
+            task_ids: vec!["late-review".into()]
+        }),
+        "{:?}",
+        late_start.actions
+    );
+    assert!(
+        sends_to(&late_start, "lead").is_empty(),
+        "{:?}",
+        late_start.actions
+    );
+}
+
+#[test]
+fn session_switch_off_skips_final_verification_rework() {
+    let mut state = verifying();
+    state.session_orchestration_off = true;
+    let finished = decide(&state, &done("verify/final/0", verified(1)), 40);
+    assert_eq!(finished.state.mao_phase, Phase::Approved);
+    assert_eq!(finished.state.gates.rejection, None);
+    assert!(
+        sends_to(&finished, "lead").is_empty(),
+        "{:?}",
+        finished.actions
+    );
+    assert!(actions(&finished).iter().all(|action| !matches!(
+        action,
+        Action::StartReview { .. } | Action::RunVerify { .. }
+    )));
+}
+
+#[test]
+fn session_switch_off_reports_auto_review_disabled() {
+    let mut run = as_run(running_run());
+    run.request.reviewer = Some(spec("reviewer"));
+    assert!(run.auto_review_enabled());
+    run.state.session_orchestration_off = true;
+    assert!(!run.auto_review_enabled());
+}

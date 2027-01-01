@@ -7331,3 +7331,243 @@ async fn skip_all_route_skips_all_failed_bots_in_one_request() {
         kernel::types::ItemStatus::Skipped
     );
 }
+
+async fn assert_eq_auto_review_off(state: &AppState, run_id: &str) {
+    let view = shown(state, run_id).await;
+    assert_eq!(view["auto_review"], false, "{view}");
+}
+
+#[tokio::test]
+async fn session_switch_off_keeps_active_bot_tokens_and_finishes_without_review() {
+    use crate::orchestration::kernel::types::GateStatus;
+    let state = state();
+    let claude = agent("claude");
+    let codex = agent("codex");
+    let opencode = agent("opencode");
+    let (claude_opened, opencode_opened) = (
+        claude.scoped.clone().unwrap(),
+        opencode.scoped.clone().unwrap(),
+    );
+    let lead_prompts = claude.prompts.clone();
+    state.agent_runtime.attach_for_test(claude.manager()).await;
+    state.agent_runtime.attach_for_test(codex.manager()).await;
+    state
+        .agent_runtime
+        .attach_for_test(opencode.manager())
+        .await;
+    let repo = repo();
+    let (run_id, lead) = start_reviewable(&state, repo.path()).await;
+    let run = until(&state, &run_id, "the Lead session", |run| {
+        run["state"]["coder_asid"].is_string()
+    })
+    .await;
+    let asid = run["state"]["coder_asid"].as_str().unwrap().to_owned();
+
+    // A first rejected review leaves `gates.rejection` set and prompts rework.
+    let review = lead_done_until_reviewed(&state, &run_id, &lead).await;
+    review_rejects(&state, &review, "Handle the empty flag").await;
+    until_prompted(&lead_prompts, "Handle the empty flag").await;
+    until_working(&state, &lead).await;
+    let rework_prompts = || {
+        lead_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|prompt| prompt.contains("The independent review asked for changes"))
+            .count()
+    };
+    let before_rework = rework_prompts();
+    assert!(before_rework >= 1);
+
+    let bot = TaskId(
+        try_delegate_bot_with(
+            &state,
+            &lead,
+            "Write the flag's test",
+            "opencode",
+            Some("bot-model"),
+            None,
+        )
+        .await
+        .unwrap()
+        .task_id,
+    );
+    until(&state, &run_id, "the Bot is an item", |run| {
+        item(run, &bot)["role"] == "bot" && item(run, &bot)["status"]["kind"] == "running"
+    })
+    .await;
+    let lead_token = tokens(&claude_opened).first().cloned().unwrap();
+    let bot_token = tokens(&opencode_opened).first().cloned().unwrap();
+    assert!(served(&state, &lead_token).await);
+    assert!(served(&state, &bot_token).await);
+
+    let path = format!("/api/orchestrations/sessions/{asid}");
+    let (status, body) = call(&state, "token", "PUT", &path, json!({"enabled": false})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    until(&state, &run_id, "the switch is recorded", |run| {
+        run["state"]["session_orchestration_off"] == true
+    })
+    .await;
+    assert_eq_auto_review_off(&state, &run_id).await;
+    assert_eq!(task_state(&state, &bot).await, TaskState::Working);
+    assert_eq!(task_state(&state, &lead).await, TaskState::Working);
+    assert!(
+        served(&state, &bot_token).await,
+        "the Bot token stays valid"
+    );
+    assert!(
+        served(&state, &lead_token).await,
+        "the Lead token stays valid"
+    );
+
+    state
+        .tasks
+        .move_for_test(&bot, TaskState::Done, Some("Test written"))
+        .await;
+    until(&state, &run_id, "the Bot settles", |run| {
+        item(run, &bot)["status"]["kind"] == "settled"
+    })
+    .await;
+    // The Lead ends its delegating turn (`waiting_lead`), hears its Bot's
+    // result on the next turn, and finishes without automatic review.
+    state
+        .tasks
+        .move_for_test(&lead, TaskState::IdleUnconfirmed, None)
+        .await;
+    until(
+        &state,
+        &run_id,
+        "the run waits for the Lead to hear the Bot",
+        |run| {
+            item(run, &lead)["status"]["kind"] == "settled" && run["state"]["mao_phase"] == "coding"
+        },
+    )
+    .await;
+    assert!(
+        served(&state, &lead_token).await,
+        "the Lead token stays valid while hearing its Bot"
+    );
+    state
+        .tasks
+        .move_for_test(&lead, TaskState::Working, None)
+        .await;
+    until(&state, &run_id, "the Lead works on the Bot result", |run| {
+        item(run, &lead)["status"]["kind"] == "running"
+    })
+    .await;
+    state
+        .tasks
+        .move_for_test(&lead, TaskState::Done, Some("Flag added"))
+        .await;
+    let finished = until(&state, &run_id, "finished without review", |run| {
+        phase(run) == "approved"
+    })
+    .await;
+    assert_eq!(finished["state"]["session_orchestration_off"], true);
+    assert_eq!(
+        rework_prompts(),
+        before_rework,
+        "{:?}",
+        lead_prompts.lock().unwrap()
+    );
+    let stored = store::read(&state.db, run_id).await.unwrap().unwrap();
+    assert_eq!(stored.state.gates.rejection, None);
+    assert_ne!(stored.state.gates.review, GateStatus::Running);
+}
+
+#[tokio::test]
+async fn session_switch_off_cancels_a_running_independent_review_without_rework() {
+    let state = state();
+    let claude = agent("claude");
+    let codex = agent("codex");
+    let lead_prompts = claude.prompts.clone();
+    state.agent_runtime.attach_for_test(claude.manager()).await;
+    state.agent_runtime.attach_for_test(codex.manager()).await;
+    let repo = repo();
+    let (run_id, _lead, review) = reviewing(&state, repo.path()).await;
+    let run = until(&state, &run_id, "the Lead session", |run| {
+        run["state"]["coder_asid"].is_string()
+    })
+    .await;
+    let asid = run["state"]["coder_asid"].as_str().unwrap().to_owned();
+    let before = lead_prompts.lock().unwrap().len();
+
+    let path = format!("/api/orchestrations/sessions/{asid}");
+    let (status, body) = call(&state, "token", "PUT", &path, json!({"enabled": false})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let finished = until(&state, &run_id, "finished without review", |run| {
+        phase(run) == "approved"
+    })
+    .await;
+    assert_eq!(finished["state"]["session_orchestration_off"], true);
+    assert_eq!(
+        lead_prompts.lock().unwrap().len(),
+        before,
+        "{:?}",
+        lead_prompts.lock().unwrap()
+    );
+    assert!(!prompted(
+        &lead_prompts,
+        "The independent review asked for changes"
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while task_state(&state, &review).await != TaskState::Cancelled {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the running review was not cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn preexisting_session_switch_off_skips_review_on_the_next_kernel_event() {
+    use crate::orchestration::kernel::types::GateStatus;
+    let state = state();
+    let claude = agent("claude");
+    let codex = agent("codex");
+    let lead_prompts = claude.prompts.clone();
+    state.agent_runtime.attach_for_test(claude.manager()).await;
+    state.agent_runtime.attach_for_test(codex.manager()).await;
+    let repo = repo();
+    let (run_id, lead) = start_reviewable(&state, repo.path()).await;
+    let run = until(&state, &run_id, "the Lead session", |run| {
+        run["state"]["coder_asid"].is_string()
+    })
+    .await;
+    let asid = run["state"]["coder_asid"].as_str().unwrap().to_owned();
+    let before = lead_prompts.lock().unwrap().len();
+    crate::orchestration::settings::set_session_switch(&state.db, "claude", &asid, false, "test")
+        .await
+        .unwrap();
+
+    // No route input: the next ordinary kernel event must sync the stored switch.
+    state
+        .tasks
+        .move_for_test(&lead, TaskState::Done, Some("Flag added"))
+        .await;
+    let finished = until(&state, &run_id, "finished without review", |run| {
+        phase(run) == "approved"
+    })
+    .await;
+    assert_eq!(finished["state"]["session_orchestration_off"], true);
+    assert_eq!(
+        lead_prompts.lock().unwrap().len(),
+        before,
+        "{:?}",
+        lead_prompts.lock().unwrap()
+    );
+    let stored = store::read(&state.db, run_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state.gates.rejection, None);
+    assert_ne!(stored.state.gates.review, GateStatus::Running);
+    let tasks = state.tasks.tasks_of_run(&run_id).await.unwrap();
+    assert!(
+        tasks.iter().all(|task| {
+            task.kind != crate::tasks::domain::TaskKind::Delegation || task.task_id == lead.0
+        }),
+        "{tasks:?}"
+    );
+}

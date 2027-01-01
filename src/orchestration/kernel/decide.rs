@@ -374,6 +374,7 @@ impl Step {
                 workspace_changed,
             } => self.resume(note.as_deref(), agent.as_ref(), *workspace_changed),
             Input::Requirement { text, lead_busy } => self.requirement(text, *lead_busy),
+            Input::SessionSwitch { enabled } => self.session_switch(*enabled),
             Input::LeadPromptAccepted { text } => {
                 if attention::finished_state(&self.state) {
                     return "ignored";
@@ -1352,6 +1353,52 @@ impl Step {
         "completed"
     }
 
+    /// Whether the Lead and every delegated Bot have settled with nothing
+    /// still working or unheard, so turning orchestration off may finish the
+    /// run cleanly.
+    fn lead_and_bots_settled(&self) -> bool {
+        let Some(lead_id) = self.lead_id() else {
+            return false;
+        };
+        let Some(lead) = self.item(&lead_id) else {
+            return false;
+        };
+        !is_open(lead)
+            && !self
+                .state
+                .items
+                .iter()
+                .any(|item| holds_gate(item) || matches!(item.status, ItemStatus::Failed { .. }))
+            && self.state.gates.unheard() == 0
+            && self.state.requirements.iter().all(|req| req.delivered)
+    }
+
+    fn finish_when_work_settled(&mut self, cause: &'static str) -> &'static str {
+        if self.lead_and_bots_settled() {
+            self.finish()
+        } else {
+            cause
+        }
+    }
+
+    fn session_switch(&mut self, enabled: bool) -> &'static str {
+        self.state.session_orchestration_off = !enabled;
+        if self.finished() {
+            return "ignored";
+        }
+        if enabled {
+            return "session_switch";
+        }
+        self.state.gates.rejection = None;
+        if self.gate_active() {
+            self.invalidate_gate();
+        }
+        if self.lead_and_bots_settled() {
+            return self.finish();
+        }
+        "session_switch"
+    }
+
     // --- commands --------------------------------------------------------
 
     fn pause(&mut self, mode: PauseMode, fingerprint: Option<String>) -> &'static str {
@@ -2058,12 +2105,18 @@ impl Step {
             && self.state.gates.review == GateStatus::Running
             && self.state.gates.review_task_id.is_none();
         if review_item || unplaced {
-            self.keep_review_settle(task_id, task_state, result);
             if let Some(item) = self.item_mut(task_id).filter(|_| is_turn_end(task_state)) {
                 item.status = ItemStatus::Settled {
                     state: task_state.into(),
                 };
             }
+            if self.state.session_orchestration_off {
+                self.state.gates.review = GateStatus::Pending;
+                self.state.gates.review_task_id = None;
+                self.state.gates.rejection = None;
+                return self.finish_when_work_settled("recorded");
+            }
+            self.keep_review_settle(task_id, task_state, result);
             return "recorded";
         }
         if is_lead {
@@ -2265,6 +2318,10 @@ impl Step {
     /// Step 1 of the gate (design 6.7): the final verification commands,
     /// the declared ones and those that failed before.
     fn start_gate(&mut self) -> &'static str {
+        if self.state.session_orchestration_off {
+            self.state.gates.rejection = None;
+            return self.finish();
+        }
         let stale = self.state.gates.stale;
         if stale > MAX_STALE_RESTARTS {
             return self.fail_run(format!(
@@ -2298,6 +2355,10 @@ impl Step {
     /// Step 3 of the gate: a reviewer whose model is not an author's, or the
     /// Lead's own acceptance when there is none.
     fn review_step(&mut self) -> &'static str {
+        if self.state.session_orchestration_off {
+            self.state.gates.rejection = None;
+            return self.finish();
+        }
         if self.paused() {
             return "recorded";
         }
@@ -2384,6 +2445,12 @@ impl Step {
     /// The review could not be had: the person decides (row 7 offers
     /// `rework` and `approve`).
     fn review_failed(&mut self, why: &str) -> &'static str {
+        if self.state.session_orchestration_off {
+            self.state.gates.review = GateStatus::Pending;
+            self.state.gates.review_task_id = None;
+            self.state.gates.rejection = None;
+            return self.finish_when_work_settled("recorded");
+        }
         self.state.gates.review = GateStatus::Pending;
         self.state.gates.review_task_id = None;
         self.fail_run(format!("The review could not be completed: {why}"))
@@ -2405,6 +2472,12 @@ impl Step {
             "done" | "idle_unconfirmed" | "failed" | "cancelled"
         ) {
             return "recorded";
+        }
+        if self.state.session_orchestration_off {
+            self.state.gates.review = GateStatus::Pending;
+            self.state.gates.review_task_id = None;
+            self.state.gates.rejection = None;
+            return self.finish_when_work_settled("recorded");
         }
         if self.paused() {
             self.keep_review_settle(task_id, task_state, result);
@@ -2468,6 +2541,12 @@ impl Step {
     }
 
     fn apply_review(&mut self, task_state: &str, verdict: ReviewVerdict) -> &'static str {
+        if self.state.session_orchestration_off {
+            self.state.gates.review = GateStatus::Pending;
+            self.state.gates.review_task_id = None;
+            self.state.gates.rejection = None;
+            return self.finish_when_work_settled("recorded");
+        }
         if matches!(task_state, "failed" | "cancelled") {
             return self.review_failed(&format!("the review task was {task_state}"));
         }
@@ -2791,6 +2870,22 @@ impl Step {
     /// The review task started, or could not be. A review the gate no
     /// longer waits for is stopped.
     fn review_started(&mut self, tag: &str, outcome: &ActionOutcome) -> &'static str {
+        if self.state.session_orchestration_off {
+            let task_id = match outcome {
+                ActionOutcome::Done { detail } => detail
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                _ => None,
+            };
+            if let Some(task_id) = task_id {
+                self.stop_stale_review(task_id);
+            }
+            self.state.gates.review = GateStatus::Pending;
+            self.state.gates.review_task_id = None;
+            self.state.gates.rejection = None;
+            return self.finish_when_work_settled("recorded");
+        }
         let gates = &self.state.gates;
         let current = gates.review == GateStatus::Running && tag == review_tag(gates);
         let task_id = match outcome {
@@ -3208,6 +3303,12 @@ impl Step {
             // An answer for a gate that went stale.
             return "recorded";
         }
+        if self.state.session_orchestration_off {
+            self.state.gates.verification = GateStatus::Pending;
+            self.state.gates.review = GateStatus::Pending;
+            self.state.gates.rejection = None;
+            return self.finish_when_work_settled("recorded");
+        }
         let plan = self.current_plan();
         let gates = &self.state.gates;
         let final_runs: Vec<VerifyRun> = gates
@@ -3277,6 +3378,12 @@ impl Step {
     /// `quotes_claims`, `what` quotes the failing claims that stand: each is
     /// answered by that fix turn, and a later one counts again.
     fn verification_failed(&mut self, what: String, quotes_claims: bool) -> &'static str {
+        if self.state.session_orchestration_off {
+            self.state.gates.verification = GateStatus::Pending;
+            self.state.gates.review = GateStatus::Pending;
+            self.state.gates.rejection = None;
+            return self.finish_when_work_settled("recorded");
+        }
         let Some(lead) = self.lead_item() else {
             self.state.gates.verification = GateStatus::Failed;
             return "verify_failed";

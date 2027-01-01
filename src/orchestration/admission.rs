@@ -1229,7 +1229,9 @@ pub(crate) async fn run_overview_json(
             "agent_pool": agent_health,
         },
         "auto_review": {
-            "enabled": run.request.auto_review.unwrap_or(true) && !run.state.skip_review,
+            "enabled": run.request.auto_review.unwrap_or(true)
+                && !run.state.skip_review
+                && !run.state.session_orchestration_off,
             "independent_reviewer_available": independent_reviewer_available,
             "trigger": "Runs once automatically after the Lead finishes its turn with all sub-tasks settled (when a Shepherd model distinct from the coding authors is available). A pass completes the run directly; changes_requested returns findings to the Lead.",
             "verification_gate": run.state.gates.verification,

@@ -126,6 +126,21 @@ async fn apply(
     if current.lead_task_id.is_none() {
         current.lead_task_id = read.task_id.clone();
     }
+    let lead_asid = current
+        .coder_asid
+        .clone()
+        .or_else(|| read.request.asid.clone())
+        .filter(|asid| !asid.trim().is_empty());
+    if let Some(asid) = lead_asid {
+        let agent = read.effective_coder().agent;
+        if let Some(enabled) =
+            crate::orchestration::settings::session_switch(&state.db, &agent, &asid)
+                .await
+                .map_err(KernelError::Store)?
+        {
+            current.session_orchestration_off = !enabled;
+        }
+    }
     let mut decision = (wiring.decide)(&current, &input, crate::tasks::domain::now_ms());
     if let Some(code) = decision.refused {
         return Err(KernelError::Refused(code));

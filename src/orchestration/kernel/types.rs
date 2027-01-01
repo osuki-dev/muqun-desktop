@@ -497,6 +497,12 @@ pub(crate) enum Input {
     LeadPromptAccepted {
         text: String,
     },
+    /// The per-session Smart Orchestration switch changed while this run is
+    /// open. Active Lead/Bot work keeps running; turning it off skips the
+    /// automatic final gate and stops any in-flight review.
+    SessionSwitch {
+        enabled: bool,
+    },
     Approve {
         /// The Lead tasks of the run that work on another computer, where
         /// nothing here can stop their turn: bound to one, or pinned to a
