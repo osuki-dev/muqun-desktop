@@ -172,7 +172,7 @@ async fn try_delegate_bot_spec(
             DelegateRequest {
                 computer_ids: vec![],
                 goal: goal.into(),
-                cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+                cwd: Some(super::workspace_cwd()),
                 agent_id: Some(agent.into()),
                 mode: None,
                 model: model.map(str::to_owned),

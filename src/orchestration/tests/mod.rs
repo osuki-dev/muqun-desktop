@@ -26,11 +26,20 @@ use crate::tasks::{
 use crate::test_support::{FakeAgent, FakeMcp};
 use crate::{test_device, test_state, AppState};
 
+/// A small, empty workspace directory for run requests in tests. The process
+/// temp directory can be large on developer machines, and takeover handoff
+/// scans it for repositories.
+pub(super) fn workspace_cwd() -> String {
+    let dir = crate::test_state_dir().join("workspace");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.to_string_lossy().into_owned()
+}
+
 pub(super) fn request() -> Start {
     Start {
         client_ref: "request-1".into(),
         goal: "Investigate terminal delay and verify the fix".into(),
-        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        cwd: workspace_cwd(),
         coordinator: "opencode".into(),
         preferred_coordinator: None,
         strict_preferred_coordinator: false,
