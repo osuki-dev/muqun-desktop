@@ -23,8 +23,93 @@ pub fn status(value: &Value) -> AgentSessionStatus {
     }
 }
 
+/// A non-empty trimmed string field.
+fn non_empty(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// First non-empty string under any of `keys` within a bounded source value.
+fn source_string(value: &Value, keys: &[&str], depth: u8) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if keys.contains(&key.as_str()) {
+                    if let Some(found) = non_empty(Some(child)) {
+                        return Some(found);
+                    }
+                }
+            }
+            map.values()
+                .find_map(|child| source_string(child, keys, depth + 1))
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|child| source_string(child, keys, depth + 1)),
+        _ => None,
+    }
+}
+
+fn parent_candidate(candidate: Option<String>, id: &str) -> Option<String> {
+    candidate.filter(|parent| parent != id)
+}
+
+/// Resolves the parent thread from the top-level field or the nested source
+/// shape Codex 0.180's SQLite listing returns.
+pub fn parent_id(thread: &Value, id: &str) -> Option<String> {
+    let source = &thread["source"];
+    let direct = parent_candidate(non_empty(thread.get("parentThreadId")), id);
+    direct
+        .or_else(|| {
+            parent_candidate(
+                non_empty(thread.get("attachedToThreadId"))
+                    .or_else(|| source_string(source, &["attachedToThreadId"], 0)),
+                id,
+            )
+        })
+        .or_else(|| {
+            parent_candidate(
+                source_string(source, &["parent_thread_id", "parentThreadId"], 0),
+                id,
+            )
+        })
+}
+
+/// Whether a thread is a non-interactive one-shot `codex exec` run.
+pub fn is_exec(thread: &Value) -> bool {
+    thread["source"].as_str() == Some("exec") || thread["originator"].as_str() == Some("codex_exec")
+}
+
+fn is_subagent_source(value: &Value) -> bool {
+    match value {
+        Value::String(source) => matches!(
+            source.as_str(),
+            "subAgent"
+                | "subagent"
+                | "subAgentReview"
+                | "subAgentCompact"
+                | "subAgentThreadSpawn"
+                | "subAgentOther"
+        ),
+        Value::Object(source) => source
+            .keys()
+            .any(|key| key == "subAgent" || key == "subagent"),
+        _ => false,
+    }
+}
+
 pub fn session(thread: &Value) -> Result<AgentSessionInfo, AgentError> {
     let id = string(thread, "id")?;
+    let source = &thread["source"];
+    let subagent = ["source", "threadSource"]
+        .into_iter()
+        .any(|key| is_subagent_source(&thread[key]));
     let model = if let Some(model) = thread["model"].as_str() {
         Some(ModelRef {
             provider_id: string(thread, "modelProvider")?,
@@ -41,8 +126,31 @@ pub fn session(thread: &Value) -> Result<AgentSessionInfo, AgentError> {
             boundary_type: None,
             message_id: None,
         });
+    let agent_name = non_empty(thread.get("agentNickname"))
+        .or_else(|| source_string(source, &["agent_nickname", "agentNickname"], 0));
+    let agent_role = non_empty(thread.get("agentRole"))
+        .or_else(|| source_string(source, &["agent_role", "agentRole"], 0));
+    let raw_title = non_empty(thread.get("name"))
+        .or_else(|| non_empty(thread.get("preview")))
+        .unwrap_or_default();
+    let title = if subagent && raw_title.is_empty() {
+        agent_name
+            .clone()
+            .or_else(|| {
+                non_empty(thread.get("agentPath"))
+                    .or_else(|| source_string(source, &["agent_path", "agentPath"], 0))
+                    .and_then(|path| {
+                        path.rsplit('/')
+                            .find(|leaf| !leaf.trim().is_empty())
+                            .map(|leaf| leaf.trim().to_owned())
+                    })
+            })
+            .unwrap_or_default()
+    } else {
+        raw_title
+    };
     Ok(AgentSessionInfo {
-        asid: AgentSessionId(id),
+        asid: AgentSessionId(id.clone()),
         agent_id: String::new(),
         backend_session_id: String::new(),
         runtime: None,
@@ -56,40 +164,19 @@ pub fn session(thread: &Value) -> Result<AgentSessionInfo, AgentError> {
                 .map(str::to_owned),
             ..Default::default()
         }),
-        agent_name: thread["agentNickname"].as_str().map(str::to_owned),
-        agent_role: thread["agentRole"].as_str().map(str::to_owned),
+        agent_name,
+        agent_role,
         title: crate::agents::skill_mentions::collapse_skill_blocks_to_plain(
-            crate::mcp::inject::without_discovery_briefing(
-                thread["name"]
-                    .as_str()
-                    .or_else(|| thread["preview"].as_str())
-                    .unwrap_or(""),
-            ),
+            crate::mcp::inject::without_discovery_briefing(&title),
         ),
-        mode: ["source", "threadSource"]
-            .into_iter()
-            .any(|key| {
-                matches!(
-                    thread[key].as_str(),
-                    Some(
-                        "subAgent"
-                            | "subAgentReview"
-                            | "subAgentCompact"
-                            | "subAgentThreadSpawn"
-                            | "subAgentOther"
-                    )
-                ) || thread[key]
-                    .as_object()
-                    .is_some_and(|source| source.contains_key("subAgent"))
-            })
-            .then(|| "subagent".into()),
+        mode: subagent.then(|| "subagent".into()),
         model,
         status: status(&thread["status"]),
         directory: thread["cwd"].as_str().map(str::to_owned),
         cost: None,
         tokens: None,
         limit: None,
-        parent_id: thread["parentThreadId"].as_str().map(str::to_owned),
+        parent_id: parent_id(thread, &id),
         project_id: thread["projectId"].as_str().map(str::to_owned),
         outcome: None,
         error: None,

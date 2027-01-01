@@ -135,6 +135,8 @@ pub struct CodexDriver {
     /// One-shot `cwd` override carried on the next `turn/start` (Codex keeps a
     /// turn's `cwd` for subsequent turns once accepted).
     next_cwds: std::sync::Mutex<HashMap<String, String>>,
+    /// Child thread id -> parent thread id learned from live spawn events.
+    known_children: std::sync::Mutex<HashMap<String, String>>,
 }
 
 /// Why a prompt did not reach Codex. `Unknown` means it may have: the request
@@ -421,6 +423,7 @@ impl CodexDriver {
             policies: std::sync::Mutex::new(HashMap::new()),
             cwd_overrides: std::sync::Mutex::new(HashMap::new()),
             next_cwds: std::sync::Mutex::new(HashMap::new()),
+            known_children: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -976,6 +979,173 @@ impl CodexDriver {
         tokio::task::spawn_blocking(move || super::child_usage::spawners(&home, &id))
             .await
             .unwrap_or_default()
+    }
+
+    /// Remember a live-spawned child thread for listings whose state-DB-only
+    /// query omits an empty-preview child.
+    pub(crate) fn observe_child_thread(&self, parent: &str, child: &str) {
+        let parent = parent.trim();
+        let child = child.trim();
+        if parent.is_empty() || child.is_empty() || parent == child {
+            return;
+        }
+        let mut children = self
+            .known_children
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if children.len() >= MAX_SESSIONS && !children.contains_key(child) {
+            return;
+        }
+        children.insert(child.to_owned(), parent.to_owned());
+    }
+
+    pub(crate) fn observe_subagent_item(&self, parent: &str, item: &Value) {
+        match item["type"].as_str() {
+            Some("collabAgentToolCall") => {
+                if let Some(targets) = item["receiverThreadIds"].as_array() {
+                    for target in targets.iter().filter_map(Value::as_str) {
+                        self.observe_child_thread(parent, target);
+                    }
+                }
+                if let Some(states) = item["agentsStates"].as_object() {
+                    for target in states.keys() {
+                        self.observe_child_thread(parent, target);
+                    }
+                }
+            }
+            Some("subAgentActivity") => {
+                if let Some(target) = item["agentThreadId"].as_str() {
+                    self.observe_child_thread(parent, target);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn observe_thread_started(&self, thread: &Value) {
+        if let Ok(info) = mapper::session(thread) {
+            if let Some(parent) = info.parent_id {
+                self.observe_child_thread(&parent, &info.asid.0);
+            }
+        }
+    }
+
+    /// Candidate child threads from live spawn events and Codex's state DB,
+    /// filtered to the query's parent scope and preserving newest-first order.
+    async fn extra_children(
+        &self,
+        query: &SessionQuery,
+        existing: &HashSet<String>,
+    ) -> Vec<(String, String)> {
+        let wanted = query.parent_id.as_deref();
+        if wanted == Some("null") {
+            return Vec::new();
+        }
+        let live: Vec<(String, String)> = self
+            .known_children
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(child, parent)| {
+                wanted.is_none_or(|scope| scope == parent.as_str())
+                    && *parent != *child
+                    && !parent.is_empty()
+                    && !child.is_empty()
+            })
+            .map(|(child, parent)| (parent.clone(), child.clone()))
+            .collect();
+        let cap = if wanted.is_some() { 64 } else { 24 };
+        let mut allowed: Vec<String> = existing.iter().cloned().collect();
+        for (parent, _) in &live {
+            if !allowed.contains(parent) {
+                allowed.push(parent.clone());
+            }
+        }
+        let wanted_owned = wanted.map(str::to_owned);
+        let mut db_edges = Vec::new();
+        if let Some(home) = self.client.codex_home().map(std::path::Path::to_owned) {
+            let allowed_for_query = allowed.clone();
+            if let Ok(edges) = tokio::task::spawn_blocking(move || {
+                super::child_usage::spawn_edges(
+                    &home,
+                    wanted_owned.as_deref(),
+                    &allowed_for_query,
+                    cap,
+                )
+            })
+            .await
+            {
+                db_edges = edges;
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut edges = Vec::new();
+        for (parent, child) in live.into_iter().chain(db_edges) {
+            if parent.is_empty() || child.is_empty() || parent == child {
+                continue;
+            }
+            if wanted.is_some_and(|scope| parent != scope) {
+                continue;
+            }
+            if seen.insert((parent.clone(), child.clone())) {
+                edges.push((parent, child));
+                if edges.len() >= cap {
+                    break;
+                }
+            }
+        }
+        edges
+    }
+
+    async fn append_missing_children(
+        &self,
+        query: &SessionQuery,
+        existing: &HashSet<String>,
+        out: &mut Vec<AgentSessionInfo>,
+        title_deadline: tokio::time::Instant,
+    ) {
+        for (parent, child) in self.extra_children(query, existing).await {
+            if tokio::time::Instant::now() >= title_deadline {
+                break;
+            }
+            if existing.contains(&child) || out.iter().any(|s| s.asid.0 == child) {
+                continue;
+            }
+            let Ok(thread) = self.read_thread(&child).await else {
+                continue;
+            };
+            if tokio::time::Instant::now() >= title_deadline {
+                break;
+            }
+            let Ok(mut info) = self.project_session_until(&thread, title_deadline).await else {
+                continue;
+            };
+            self.apply_usage(&mut info).await;
+            if info.parent_id.is_none() {
+                info.parent_id = Some(parent);
+            }
+            if !query.keeps_parent(info.parent_id.as_deref()) {
+                continue;
+            }
+            if query
+                .directory
+                .as_deref()
+                .is_some_and(|directory| info.directory.as_deref() != Some(directory))
+            {
+                continue;
+            }
+            if query
+                .search
+                .as_deref()
+                .is_some_and(|search| !info.title.to_lowercase().contains(&search.to_lowercase()))
+            {
+                continue;
+            }
+            if mapper::is_exec(&thread) && info.parent_id.is_none() && query.search.is_none() {
+                continue;
+            }
+            out.push(info);
+        }
     }
 
     pub(crate) async fn observe_async_questions(
@@ -2989,16 +3159,20 @@ impl CodexDriver {
                 .await?;
             out.extend(page.data);
             if query.limit.is_some_and(|n| out.len() >= n) {
-                return Ok(out);
+                break;
             }
             let Some(cursor) = page.cursor.next else {
-                return Ok(out);
+                break;
             };
             if !seen.insert(cursor.clone()) {
                 return Err(AgentError::Protocol("Codex session cursor cycle".into()));
             }
             page_query.cursor = Some(cursor);
         }
+        let existing: HashSet<String> = out.iter().map(|s| s.asid.0.clone()).collect();
+        self.append_missing_children(query, &existing, &mut out, title_deadline)
+            .await;
+        Ok(out)
     }
 
     async fn session_page(
@@ -3028,13 +3202,26 @@ impl CodexDriver {
             return Err(AgentError::Protocol("oversized Codex session page".into()));
         }
         budget.rows(rows.len())?;
+        let mut listed = HashSet::new();
         let mut data = vec![];
         for row in rows {
+            if let Some(id) = row["id"].as_str() {
+                listed.insert(id.to_owned());
+            }
             let mut info = self.project_session_until(row, title_deadline).await?;
             self.apply_usage(&mut info).await;
+            if mapper::is_exec(row) && info.parent_id.is_none() && query.search.is_none() {
+                continue;
+            }
             if query.keeps_parent(info.parent_id.as_deref()) {
                 data.push(info);
             }
+        }
+        if query.cursor.is_none() {
+            let mut existing = listed;
+            existing.extend(data.iter().map(|s| s.asid.0.clone()));
+            self.append_missing_children(query, &existing, &mut data, title_deadline)
+                .await;
         }
         let next = next_cursor(&response, &mut HashSet::new())?;
         Ok(SessionPage {

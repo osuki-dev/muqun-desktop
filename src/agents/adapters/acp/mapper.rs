@@ -25,22 +25,38 @@ pub(crate) fn session(id: &str, directory: &str, value: &Value) -> AgentSessionI
                 value["title"].as_str().unwrap_or_default(),
             ),
         ),
-        mode: value
-            .pointer("/modes/currentModeId")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        mode: value["mode"]
+            .as_str()
+            .filter(|mode| !mode.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                value
+                    .pointer("/modes/currentModeId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }),
         model: selected_model(value),
         status: AgentSessionStatus::Idle,
         runtime: None,
         context_usage: None,
         git_info: None,
         agent_name: None,
-        agent_role: None,
+        agent_role: value["agentRole"]
+            .as_str()
+            .or_else(|| value["agent_role"].as_str())
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .map(str::to_owned),
         directory: Some(directory.into()),
         cost: None,
         tokens: None,
         limit: None,
-        parent_id: None,
+        parent_id: value["parentId"]
+            .as_str()
+            .or_else(|| value["parent_id"].as_str())
+            .map(str::trim)
+            .filter(|parent| !parent.is_empty() && *parent != id)
+            .map(str::to_owned),
         project_id: None,
         outcome: None,
         error: None,

@@ -765,3 +765,131 @@ async fn switch_model_succeeds_while_session_is_busy_and_flushes_deferred_fallba
     );
     driver.shutdown().await;
 }
+
+#[cfg_attr(windows, ignore = "uses Unix-style synthetic transcript fixtures")]
+#[tokio::test]
+async fn sidechain_subagent_lists_with_parent_and_opens_offline_without_acp_load() {
+    use crate::agents::domain::{AgentPart, AgentSessionId, TimelineRole};
+    let directory =
+        crate::test_state_dir().join(format!("muqun-claude-subagent-{}", uuid::Uuid::new_v4()));
+    let cwd = "/synthetic/workspace";
+    let bucket = directory.join("projects").join("-synthetic-workspace");
+    let parent = "00000000-0000-4000-8000-000000000101";
+    let subagent = "agent-review1";
+    std::fs::create_dir_all(bucket.join(parent).join("subagents")).unwrap();
+    std::fs::write(
+        bucket.join(format!("{parent}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            json!({"parentUuid":null,"isSidechain":false,"type":"user","uuid":"pu1",
+                   "cwd":cwd,"entrypoint":"cli",
+                   "message":{"role":"user","content":"Parent prompt"}}),
+            json!({"type":"ai-title","aiTitle":"Parent session","sessionId":parent}),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        bucket
+            .join(parent)
+            .join("subagents")
+            .join(format!("{subagent}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            json!({"parentUuid":null,"isSidechain":true,"type":"user","uuid":"su1",
+                   "sessionId":parent,"cwd":cwd,"entrypoint":"cli",
+                   "message":{"role":"user","content":"Inspect the module"}}),
+            json!({"parentUuid":"su1","isSidechain":true,"type":"assistant","uuid":"sa1",
+                   "sessionId":parent,"cwd":cwd,"entrypoint":"cli",
+                   "message":{"id":"m1","role":"assistant",
+                              "content":[{"type":"text","text":"Found it"}]}}),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        bucket
+            .join(parent)
+            .join("subagents")
+            .join(format!("{subagent}.meta.json")),
+        json!({"description":"Review helper","agentType":"reviewer"}).to_string(),
+    )
+    .unwrap();
+
+    struct EnvGuard(Option<std::ffi::OsString>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
+                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+            }
+        }
+    }
+    let _guard = EnvGuard(std::env::var_os("CLAUDE_CONFIG_DIR"));
+    std::env::set_var("CLAUDE_CONFIG_DIR", &directory);
+
+    let (tx, _) = tokio::sync::broadcast::channel(64);
+    let driver: Arc<ClaudeDriver> = ClaudeDriver::new(
+        "/nonexistent/claude-agent-acp".into(),
+        cwd.into(),
+        Arc::new(MemoryMirror::for_agent("claude")),
+        tx,
+    );
+    let listed = driver
+        .list_sessions(&SessionQuery {
+            directory: Some(cwd.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let parent_row = listed
+        .iter()
+        .find(|row| row.asid.0 == parent)
+        .expect("parent listed");
+    assert!(parent_row.parent_id.is_none());
+    let child = listed
+        .iter()
+        .find(|row| row.asid.0 == subagent)
+        .expect("sidechain subagent listed");
+    assert_eq!(child.parent_id.as_deref(), Some(parent));
+    assert_eq!(child.mode.as_deref(), Some("subagent"));
+    assert_eq!(child.title, "Review helper");
+    assert_eq!(child.agent_role.as_deref(), Some("reviewer"));
+
+    let service = crate::agents::use_cases::SessionService::with_memory_mirror(
+        driver.clone(),
+        Arc::new(MemoryMirror::for_agent("claude")),
+    );
+    let asid = AgentSessionId(subagent.into());
+    let info = service.get_session(&asid.0).await.unwrap();
+    assert_eq!(info.parent_id.as_deref(), Some(parent));
+    assert_eq!(info.mode.as_deref(), Some("subagent"));
+    assert_eq!(info.agent_role.as_deref(), Some("reviewer"));
+    assert_eq!(info.directory.as_deref(), Some(cwd));
+    let preview = driver.preview_timeline(subagent, 10).await.unwrap();
+    assert!(preview.is_some_and(|items| !items.is_empty()));
+    let snapshot = service.get_snapshot(&asid).await.unwrap();
+    assert_eq!(snapshot.info.parent_id.as_deref(), Some(parent));
+    assert_eq!(snapshot.info.mode.as_deref(), Some("subagent"));
+    let texts: Vec<(TimelineRole, String)> = snapshot
+        .timeline
+        .iter()
+        .filter_map(|row| match &row.part {
+            AgentPart::Text { text } => Some((row.role, text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|(role, text)| *role == TimelineRole::User && text.contains("Inspect the module")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|(role, text)| *role == TimelineRole::Assistant && text.contains("Found it")),
+        "{texts:?}"
+    );
+    driver.shutdown().await;
+    drop(_guard);
+    let _ = std::fs::remove_dir_all(&directory);
+}

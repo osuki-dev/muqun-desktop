@@ -14,7 +14,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::native_sessions::{metadata_type, project_dirs, projects_root, valid_session_id};
+use super::native_sessions::{
+    find_subagent_transcript, metadata_type, project_dirs, projects_root, valid_session_id,
+    valid_subagent_id,
+};
 use crate::agents::adapters::acp::recovery::NativeSnapshot;
 use crate::agents::adapters::acp::session::TranscriptModel;
 use crate::agents::domain::TokensUsage;
@@ -224,6 +227,10 @@ fn is_non_chain_metadata(line: &[u8]) -> bool {
 }
 
 fn node(record: &Record) -> Node {
+    node_mode(record, false)
+}
+
+fn node_mode(record: &Record, sidechain: bool) -> Node {
     let content = record.message.as_ref().and_then(|m| m.content.as_ref());
     match record.kind.as_deref() {
         Some("user")
@@ -240,10 +247,11 @@ fn node(record: &Record) -> Node {
                     Some(text) if !text.is_empty() => Node::CompactSummary(text),
                     _ => Node::Other,
                 }
-            } else if record
-                .origin
-                .as_ref()
-                .is_some_and(|origin| origin["kind"] == "human")
+            } else if sidechain
+                || record
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin["kind"] == "human")
             {
                 match content.and_then(content_text) {
                     Some(text) if !text.is_empty() => Node::Human(text),
@@ -284,6 +292,16 @@ fn main_chain(
     id: &str,
     stop: &CancellationToken,
     settled: bool,
+) -> Result<Vec<Chained>, AgentError> {
+    main_chain_mode(path, id, stop, settled, false)
+}
+
+fn main_chain_mode(
+    path: &Path,
+    id: &str,
+    stop: &CancellationToken,
+    settled: bool,
+    sidechain: bool,
 ) -> Result<Vec<Chained>, AgentError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -332,20 +350,21 @@ fn main_chain(
             return Err(too_large());
         }
         let record: Record = serde_json::from_slice(&buffer).map_err(|_| unavailable())?;
-        if record
-            .session_id
-            .as_deref()
-            .is_some_and(|native| native != id)
+        if !sidechain
+            && record
+                .session_id
+                .as_deref()
+                .is_some_and(|native| native != id)
         {
             return Err(unavailable());
         }
         let Some(uuid) = record.uuid.clone() else {
             continue;
         };
-        if record.is_sidechain {
+        if !sidechain && record.is_sidechain {
             continue;
         }
-        let node = node(&record);
+        let node = node_mode(&record, sidechain);
         let is_compact_boundary = record.kind.as_deref() == Some("system")
             && record.subtype.as_deref() == Some("compact_boundary");
         let chained = Chained {
@@ -394,6 +413,9 @@ fn main_chain(
             return Err(unavailable());
         }
         let Some((parent, chained)) = nodes.remove(&next) else {
+            if sidechain {
+                break;
+            }
             return Err(unavailable());
         };
         chain.push(chained);
@@ -689,6 +711,47 @@ pub(crate) async fn live_timeline(
             let _ = projection.update(&update);
         }
         Ok(projection.timeline())
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+/// Render a Claude Code sidechain subagent transcript without loading it in
+/// the ACP adapter (`session/load` does not accept a subagent identity).
+pub(super) async fn offline_subagent_timeline(
+    directory: &str,
+    id: &str,
+    limit: usize,
+    stop: &CancellationToken,
+) -> Result<Option<Vec<crate::agents::domain::TimelineItem>>, AgentError> {
+    if !valid_subagent_id(id) || !Path::new(directory).is_absolute() {
+        return Ok(None);
+    }
+    let Some(root) = projects_root() else {
+        return Ok(None);
+    };
+    let (directory, id, stop) = (directory.to_owned(), id.to_owned(), stop.clone());
+    tokio::task::spawn_blocking(move || {
+        let Some(path) = find_subagent_transcript(&root, &directory, &id)? else {
+            return Ok(None);
+        };
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let chain = main_chain_mode(&path, &id, &stop, false, true)?;
+        let mut projection = crate::agents::adapters::acp::mapper::Projection::new(false);
+        for update in replay_updates(&chain) {
+            let _ = projection.update(&update);
+        }
+        let mut items = projection.timeline();
+        if limit > 0 && items.len() > limit {
+            crate::agents::domain::trim_to_newest_blocks(
+                &mut items,
+                limit,
+                crate::agents::adapters::memory_mirror::history_window::MAX_WINDOW_RAW_ROWS,
+            );
+        }
+        Ok(Some(items))
     })
     .await
     .map_err(|_| unavailable())?

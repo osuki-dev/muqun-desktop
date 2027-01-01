@@ -1997,3 +1997,369 @@ async fn codex_move_session_updates_directory_and_sends_cwd_on_next_turn_start()
     let recorded = seen_turn_cwds.lock().unwrap().clone();
     assert_eq!(recorded, vec![Some(canonical_target), None]);
 }
+
+#[test]
+fn nested_codex_source_resolves_parent_agent_identity_and_empty_subagent_titles() {
+    let mut wire = golden()["thread"].clone();
+    let id = wire["id"].as_str().unwrap().to_owned();
+    wire["parentThreadId"] = Value::Null;
+    wire["name"] = Value::Null;
+    wire["preview"] = json!("");
+    for (source, parent) in [
+        (
+            json!({"subAgent":{"thread_spawn":{"parent_thread_id":"parent-a"}}}),
+            "parent-a",
+        ),
+        (
+            json!({"subAgent":{"threadSpawn":{"parentThreadId":"parent-b"}}}),
+            "parent-b",
+        ),
+        (
+            json!({"subagent":{"thread_spawn":{"parent_thread_id":"parent-c"}}}),
+            "parent-c",
+        ),
+        (
+            json!({"subAgent":{"attachedToThreadId":"parent-d"}}),
+            "parent-d",
+        ),
+    ] {
+        wire["source"] = source;
+        let info = mapper::session(&wire).unwrap();
+        assert_eq!(info.parent_id.as_deref(), Some(parent));
+        assert_eq!(info.mode.as_deref(), Some("subagent"));
+    }
+
+    wire["source"] = json!({
+        "subAgent": {
+            "thread_spawn": {"parent_thread_id": "parent-a"},
+            "agent_nickname": "Nested Reviewer",
+            "agent_role": "reviewer"
+        }
+    });
+    let info = mapper::session(&wire).unwrap();
+    assert_eq!(info.agent_name.as_deref(), Some("Nested Reviewer"));
+    assert_eq!(info.agent_role.as_deref(), Some("reviewer"));
+    assert_eq!(info.title, "Nested Reviewer");
+
+    wire["source"] = json!({"subAgent":{"agentPath":"/root/reviewer"}});
+    let info = mapper::session(&wire).unwrap();
+    assert_eq!(info.title, "reviewer");
+    assert!(info.parent_id.is_none());
+
+    wire["source"] = json!({
+        "subAgent": {
+            "thread_spawn": {
+                "parent_thread_id": id,
+                "parentThreadId": ""
+            }
+        }
+    });
+    assert!(mapper::session(&wire).unwrap().parent_id.is_none());
+}
+
+#[tokio::test]
+async fn spawned_child_from_live_notification_is_listed_from_thread_read() {
+    let parent = golden()["thread"]["id"].as_str().unwrap().to_owned();
+    let child = "019a0000-0000-7000-8000-0000000000c1".to_owned();
+    let parent_thread = golden()["thread"].clone();
+    let mut child_thread = golden()["thread"].clone();
+    child_thread["id"] = json!(child);
+    child_thread["name"] = Value::Null;
+    child_thread["preview"] = json!("");
+    child_thread["source"] = json!({
+        "subAgent": {"thread_spawn": {"parent_thread_id": parent}}
+    });
+    child_thread["agentNickname"] = json!("Reviewer");
+    child_thread["agentRole"] = json!("reviewer");
+    child_thread["updatedAt"] = json!(200);
+    let read_child = child.clone();
+    let mut fixture = Fixture::new(move |request| match request["method"].as_str().unwrap() {
+        "thread/list" => json!({"data":[parent_thread.clone()],"nextCursor":null}),
+        "thread/read" => {
+            assert_eq!(request["params"]["threadId"], read_child);
+            assert_eq!(request["params"]["includeTurns"], false);
+            json!({"thread":child_thread.clone()})
+        }
+        other => panic!("unexpected RPC {other}"),
+    })
+    .await;
+    fixture.ready().await;
+    let driver = CodexDriver::new(fixture.client.clone());
+    driver.observe_subagent_item(
+        &parent,
+        &json!({"type":"collabAgentToolCall","receiverThreadIds":[child],"agentsStates":{}}),
+    );
+    let listed = driver
+        .list_sessions(&SessionQuery::default())
+        .await
+        .unwrap();
+    let row = listed
+        .iter()
+        .find(|row| row.asid.0 == child)
+        .expect("live child listed");
+    assert_eq!(row.parent_id.as_deref(), Some(parent.as_str()));
+    assert_eq!(row.mode.as_deref(), Some("subagent"));
+    assert_eq!(row.title, "Reviewer");
+
+    let children = driver
+        .list_sessions(&SessionQuery {
+            parent_id: Some(parent.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        children
+            .iter()
+            .map(|row| row.asid.0.as_str())
+            .collect::<Vec<_>>(),
+        [child.as_str()]
+    );
+}
+
+#[tokio::test]
+async fn spawned_child_from_codex_state_db_is_listed_from_thread_read() {
+    let home = std::env::temp_dir().join(format!("muqun-codex-edges-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL,
+             child_thread_id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL);
+         INSERT INTO thread_spawn_edges VALUES ('019a0000-0000-7000-8000-000000000001',
+             '019a0000-0000-7000-8000-0000000000d1', 'open');",
+    )
+    .unwrap();
+    drop(db);
+    let parent = "019a0000-0000-7000-8000-000000000001".to_owned();
+    let child = "019a0000-0000-7000-8000-0000000000d1".to_owned();
+    let mut parent_thread = golden()["thread"].clone();
+    parent_thread["id"] = json!(parent);
+    parent_thread["name"] = json!("Parent conversation");
+    let mut child_thread = golden()["thread"].clone();
+    child_thread["id"] = json!(child);
+    child_thread["name"] = Value::Null;
+    child_thread["preview"] = json!("");
+    child_thread["source"] = json!("subAgentThreadSpawn");
+    child_thread["agentPath"] = json!("/root/state-child");
+    let read_child = child.clone();
+    let mut fixture = Fixture::new_in_home(
+        move |request| match request["method"].as_str().unwrap() {
+            "thread/list" => json!({"data":[parent_thread.clone()],"nextCursor":null}),
+            "thread/read" => {
+                assert_eq!(request["params"]["threadId"], read_child);
+                assert_eq!(request["params"]["includeTurns"], false);
+                json!({"thread":child_thread.clone()})
+            }
+            other => panic!("unexpected RPC {other}"),
+        },
+        &home,
+    )
+    .await;
+    fixture.ready().await;
+    let driver = CodexDriver::new(fixture.client.clone());
+    let listed = driver
+        .list_sessions(&SessionQuery::default())
+        .await
+        .unwrap();
+    let row = listed
+        .iter()
+        .find(|row| row.asid.0 == child)
+        .expect("state-db child listed");
+    assert_eq!(row.parent_id.as_deref(), Some(parent.as_str()));
+    assert_eq!(row.mode.as_deref(), Some("subagent"));
+    assert_eq!(row.title, "state-child");
+    let children = driver
+        .list_sessions(&SessionQuery {
+            parent_id: Some(parent),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].asid.0, child);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn codex_exec_batch_runs_are_hidden_from_default_browses_but_searchable() {
+    let parent = "019a0000-0000-7000-8000-000000000001".to_owned();
+    let mut normal = golden()["thread"].clone();
+    normal["id"] = json!("019a0000-0000-7000-8000-0000000000b1");
+    normal["name"] = json!("Normal conversation");
+    let mut exec = golden()["thread"].clone();
+    exec["id"] = json!("019a0000-0000-7000-8000-0000000000b2");
+    exec["name"] = json!("Batch job exec");
+    exec["source"] = json!("exec");
+    exec["parentThreadId"] = Value::Null;
+    let mut origin_exec = golden()["thread"].clone();
+    origin_exec["id"] = json!("019a0000-0000-7000-8000-0000000000b3");
+    origin_exec["name"] = json!("Batch job originator");
+    origin_exec["originator"] = json!("codex_exec");
+    let mut child_exec = golden()["thread"].clone();
+    child_exec["id"] = json!("019a0000-0000-7000-8000-0000000000b4");
+    child_exec["name"] = json!("Batch child");
+    child_exec["source"] = json!("exec");
+    child_exec["parentThreadId"] = json!(parent);
+    let rows = vec![normal, exec.clone(), origin_exec, child_exec];
+    let rows_for_read = rows.clone();
+    let mut fixture = Fixture::new(move |request| match request["method"].as_str().unwrap() {
+        "thread/list" => json!({"data":rows.clone(),"nextCursor":null}),
+        "thread/read" => {
+            let id = request["params"]["threadId"].as_str().unwrap();
+            let thread = rows_for_read
+                .iter()
+                .find(|row| row["id"].as_str() == Some(id))
+                .cloned()
+                .unwrap();
+            json!({"thread":thread})
+        }
+        other => panic!("unexpected RPC {other}"),
+    })
+    .await;
+    fixture.ready().await;
+    let driver = CodexDriver::new(fixture.client.clone());
+    let ids = |rows: Vec<AgentSessionInfo>| {
+        let mut ids: Vec<_> = rows.into_iter().map(|row| row.asid.0).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        ids(driver
+            .list_sessions(&SessionQuery::default())
+            .await
+            .unwrap()),
+        [
+            "019a0000-0000-7000-8000-0000000000b1",
+            "019a0000-0000-7000-8000-0000000000b4"
+        ]
+    );
+    let page = driver
+        .list_sessions_page(&SessionQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(page.data),
+        [
+            "019a0000-0000-7000-8000-0000000000b1",
+            "019a0000-0000-7000-8000-0000000000b4"
+        ]
+    );
+    let searched = driver
+        .list_sessions(&SessionQuery {
+            search: Some("Batch".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(searched
+        .iter()
+        .any(|row| row.asid.0 == "019a0000-0000-7000-8000-0000000000b2"));
+    assert!(searched
+        .iter()
+        .any(|row| row.asid.0 == "019a0000-0000-7000-8000-0000000000b3"));
+    let opened = driver
+        .get_session("019a0000-0000-7000-8000-0000000000b2")
+        .await
+        .unwrap();
+    assert_eq!(opened.asid.0, "019a0000-0000-7000-8000-0000000000b2");
+}
+
+#[tokio::test]
+async fn unfiltered_listing_probes_only_newest_children_of_listed_parents() {
+    let home = std::env::temp_dir().join(format!("muqun-codex-newest-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let parent = "019a0000-0000-7000-8000-0000000000e1".to_owned();
+    let unlisted_parent = "019a0000-0000-7000-8000-0000000000e2".to_owned();
+    let newest = "019a0000-0000-7000-8000-0000000000f0".to_owned();
+    let unlisted = "019a0000-0000-7000-8000-0000000000f1".to_owned();
+    let oldest = "019a0000-0000-7000-8000-000000000000".to_owned();
+    {
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL DEFAULT '',
+                 updated_at INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL,
+                 child_thread_id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL);",
+        )
+        .unwrap();
+        db.execute("INSERT INTO threads VALUES (?1, '', 5000, 0)", [&newest])
+            .unwrap();
+        db.execute(
+            "INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'open')",
+            [&parent, &newest],
+        )
+        .unwrap();
+        db.execute("INSERT INTO threads VALUES (?1, '', 9000, 0)", [&unlisted])
+            .unwrap();
+        db.execute(
+            "INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'open')",
+            [&unlisted_parent, &unlisted],
+        )
+        .unwrap();
+        for index in 0..130u64 {
+            let child = format!("019a0000-0000-7000-8000-{index:012}");
+            db.execute(
+                "INSERT INTO threads VALUES (?1, '', ?2, 0)",
+                rusqlite::params![child, index as i64],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'open')",
+                rusqlite::params![parent, child],
+            )
+            .unwrap();
+        }
+        drop(db);
+    }
+    let parent_thread = {
+        let mut thread = golden()["thread"].clone();
+        thread["id"] = json!(parent);
+        thread["name"] = json!("Listed parent");
+        thread
+    };
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requested.clone();
+    let read_parent = parent.clone();
+    let mut fixture = Fixture::new_in_home(
+        move |request| match request["method"].as_str().unwrap() {
+            "thread/list" => json!({"data":[parent_thread.clone()],"nextCursor":null}),
+            "thread/read" => {
+                let id = request["params"]["threadId"].as_str().unwrap().to_owned();
+                seen.lock().unwrap().push(id.clone());
+                let mut child = golden()["thread"].clone();
+                child["id"] = json!(id);
+                child["name"] = json!(format!("Child {id}"));
+                child["source"] = json!("subAgentThreadSpawn");
+                child["parentThreadId"] = json!(read_parent);
+                json!({"thread":child})
+            }
+            other => panic!("unexpected RPC {other}"),
+        },
+        &home,
+    )
+    .await;
+    fixture.ready().await;
+    let driver = CodexDriver::new(fixture.client.clone());
+    let listed = driver
+        .list_sessions(&SessionQuery::default())
+        .await
+        .unwrap();
+    let ids: Vec<_> = listed.iter().map(|row| row.asid.0.as_str()).collect();
+    assert!(ids.contains(&parent.as_str()));
+    assert!(ids.contains(&newest.as_str()), "newest spawn edge wins");
+    assert!(
+        !ids.contains(&unlisted.as_str()),
+        "unlisted parent excluded"
+    );
+    assert!(!ids.contains(&oldest.as_str()), "oldest edge evicted");
+    let requested = requested.lock().unwrap().clone();
+    assert!(requested.iter().any(|id| id == &newest));
+    assert!(!requested.iter().any(|id| id == &unlisted));
+    assert!(!requested.iter().any(|id| id == &oldest));
+    assert!(
+        requested.len() <= 24,
+        "bounded backfill probes: {}",
+        requested.len()
+    );
+    let _ = std::fs::remove_dir_all(home);
+}
