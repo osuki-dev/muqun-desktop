@@ -1310,6 +1310,8 @@ pub(crate) struct FakeAgent {
     /// When true, `reply_permission` answers as if another client already
     /// cleared the request (G3 R4 duplicate-reply coverage).
     pub reply_permission_gone: bool,
+    /// What `reply_permission` answers instead of success, when set.
+    pub reply_permission_error: Option<agents::ports::agent::AgentError>,
     /// Same idea for forms.
     pub reply_form_gone: bool,
     /// Optional canned `account_limits` response for orchestration failover tests.
@@ -1467,6 +1469,7 @@ impl FakeAgent {
             scoped: None,
             mcp: None,
             reply_permission_gone: false,
+            reply_permission_error: None,
             reply_form_gone: false,
             account_limits: None,
             unsupported_find_files: false,
@@ -2039,6 +2042,9 @@ impl agents::ports::agent::AgentPort for FakeAgent {
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
         Box::pin(async move {
             self.record(&format!("reply_permission:{session_id}:{request_id}"));
+            if let Some(error) = self.reply_permission_error.clone() {
+                return Err(error);
+            }
             if self.reply_permission_gone {
                 return Err(agents::ports::agent::AgentError::InvalidRequest(
                     "permission is no longer pending".into(),

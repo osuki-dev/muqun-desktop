@@ -95,6 +95,10 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // 30 s of idle, at most one per 2 min per session; not for a child session
     // or a sub-task), plus `approval` and `question`.
     "native_agent_push",
+    // Native agent permission pushes carry `categoryId: "approval"`,
+    // `permission_id`, and lock-screen `options` actions so a paired App can
+    // approve or deny without opening the conversation.
+    "agent_permission_push_actions_v1",
     "agent_mcp",
     crate::mcp::files::CAPABILITY,
     crate::mcp::sessions::CAPABILITY,

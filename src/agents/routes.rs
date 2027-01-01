@@ -2815,7 +2815,7 @@ async fn do_reply_agent_permission(
             body.message.as_deref(),
         )
         .await
-        .map_err(|e| api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()))?;
+        .map_err(agent_error)?;
 
     Ok(Json(content_envelope(json!({ "replied": true }))))
 }
@@ -5862,6 +5862,52 @@ mod tests {
         let (status, Json(body)) = agent_error(AgentError::SessionNotFound("gone".into()));
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"]["code"], "session_not_found");
+    }
+
+    /// Replying to a permission the agent no longer has is the agent's own
+    /// status, not a 502: a missing session is 404, a malformed request 400,
+    /// and only a real backend failure stays 502 `agent_error`.
+    #[tokio::test]
+    async fn replying_to_a_missing_permission_keeps_the_agent_status() {
+        use super::super::ports::agent::AgentError;
+        for (error, status, code) in [
+            (
+                AgentError::SessionNotFound("ses_1".into()),
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+            ),
+            (
+                AgentError::InvalidRequest("permission reply is malformed".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                AgentError::RequestFailed("agent crashed".into()),
+                StatusCode::BAD_GATEWAY,
+                "agent_error",
+            ),
+        ] {
+            let mut agent = FakeAgent::new("opencode").with_sessions(&[("ses_1", 1)]);
+            agent.reply_permission_error = Some(error);
+            let state = state_with(vec![agent]).await;
+            let refusal = do_reply_agent_permission(
+                &state,
+                "ses_1",
+                "perm_1",
+                ReplyPermissionBody {
+                    decision: "allow".into(),
+                    message: None,
+                },
+                &device_headers(),
+            )
+            .await
+            .expect_err("the agent refused the reply");
+            assert_eq!(refusal.0, status);
+            assert_eq!(
+                crate::test_support::error_body(&refusal)["error"]["code"],
+                code
+            );
+        }
     }
 
     /// A folder that has been deleted is a 404 that names it, never a 502 --
