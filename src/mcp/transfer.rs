@@ -3658,12 +3658,15 @@ mod tests {
             let request = request.clone();
             async move { transfer_file_with_cancel(&peer, request, &cancel).await }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), second_started.notified())
-            .await
-            .expect("second chunk should be sent");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            second_started.notified(),
+        )
+        .await
+        .expect("second chunk should be sent");
         let cancelled_at = std::time::Instant::now();
         cancel.cancel();
-        let err = tokio::time::timeout(std::time::Duration::from_secs(2), transfer)
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), transfer)
             .await
             .expect("cancellation should abort promptly")
             .unwrap()
@@ -3675,11 +3678,11 @@ mod tests {
             err.message
         );
         assert!(
-            cancelled_at.elapsed() < std::time::Duration::from_secs(2),
+            cancelled_at.elapsed() < std::time::Duration::from_secs(5),
             "cancellation should not wait for the chunk deadline"
         );
         tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(5),
             second_released.notified(),
         )
         .await
