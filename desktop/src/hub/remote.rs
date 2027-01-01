@@ -71,8 +71,26 @@ const VCS_GIT_OPS_CAPABILITY: &str = "vcs_git_ops_v1";
 const VCS_PRS_CAPABILITY: &str = "vcs_prs_v1";
 /// The capability `POST /api/agent-sessions/{asid}/prompt` `computer_ids` comes with.
 const COMPUTER_CONTEXT_CAPABILITY: &str = "agent_computer_context_v1";
+/// The capability `POST /api/agent-sessions/{asid}/prompt` `client_capabilities` comes with.
+const CLIENT_CAPABILITIES_CAPABILITY: &str = "agent_client_capabilities_v1";
 /// The capability `GET /api/agent-directories?query=…` keyword search comes with.
 const DIRECTORY_SEARCH_CAPABILITY: &str = "agent_directory_search_v1";
+
+fn desktop_client_capabilities() -> muqun_gateway::agents::ClientCapabilities {
+    muqun_gateway::agents::ClientCapabilities {
+        surface: "desktop".into(),
+        renders: vec![
+            "gfm".into(),
+            "latex-math".into(),
+            "mermaid".into(),
+            "html-preview".into(),
+            "pdf-preview".into(),
+            "image-gallery".into(),
+            "skill-pills".into(),
+        ],
+        fence_languages: crate::plugin::active_markdown_fence_languages(),
+    }
+}
 
 /// Fill `image_assets` the HTTP routes would attach — Desktop never hits those.
 fn enrich_local_media(snapshot: &mut AgentSessionSnapshot) {
@@ -1871,6 +1889,14 @@ impl SessionHub for RemoteHub {
                 }
                 body["computer_ids"] = json!(computer_ids);
             }
+            if self
+                .has_capability(CLIENT_CAPABILITIES_CAPABILITY)
+                .await
+                .unwrap_or(false)
+            {
+                body["client_capabilities"] =
+                    serde_json::to_value(desktop_client_capabilities()).unwrap_or(Value::Null);
+            }
             let primary = Self::unit(
                 self.session_call(Method::POST, asid, &["prompt"], &[], Some(body))
                     .await,
@@ -2015,6 +2041,14 @@ impl SessionHub for RemoteHub {
                     )));
                 }
                 body["computer_ids"] = json!(computer_ids);
+            }
+            if self
+                .has_capability(CLIENT_CAPABILITIES_CAPABILITY)
+                .await
+                .unwrap_or(false)
+            {
+                body["client_capabilities"] =
+                    serde_json::to_value(desktop_client_capabilities()).unwrap_or(Value::Null);
             }
             let mut json = self
                 .session_call(Method::POST, source, &["handoff"], &[], Some(body))

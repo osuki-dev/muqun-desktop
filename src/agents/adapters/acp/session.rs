@@ -4481,10 +4481,15 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         match update["sessionUpdate"].as_str() {
             Some("session_info_update") => {
-                if let Some(title) = update["title"].as_str() {
+                if let Some(raw_title) = update["title"].as_str() {
+                    let cleaned = crate::agents::skill_mentions::collapse_skill_blocks_to_plain(
+                        crate::mcp::inject::without_discovery_briefing(raw_title),
+                    );
+                    let title = cleaned.trim();
                     let has_real_title = !state.info.title.trim().is_empty()
                         && state.info.title != state.info.asid.0;
-                    if !(has_real_title && is_orchestration_title_noise(title)) {
+                    if !title.is_empty() && !(has_real_title && is_orchestration_title_noise(title))
+                    {
                         state.info.title = title.into();
                     }
                 }

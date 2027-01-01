@@ -50,6 +50,8 @@ pub struct HandoffSessionBody {
     pub delivery: Option<String>,
     #[serde(default)]
     pub auto_approve: Option<bool>,
+    #[serde(default)]
+    pub client_capabilities: Option<crate::agents::domain::ClientCapabilities>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

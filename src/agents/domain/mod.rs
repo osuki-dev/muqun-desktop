@@ -10,9 +10,9 @@ pub mod tool_group;
 pub use events::{AgentDomainEvent, FormResolutionReason};
 pub use form::{FormField, FormOption, FormRequest, FormWhen};
 pub use model::{
-    looks_like_slash_command, order_efforts, AgentCatalog, CatalogDefaults, CommandInfo,
-    McpServerInfo, ModeInfo, ModelInfo, ModelVariantInfo, ProviderInfo, ProviderModelInfo,
-    SkillInfo,
+    looks_like_slash_command, order_efforts, AgentCatalog, CatalogDefaults, ClientCapabilities,
+    CommandInfo, McpServerInfo, ModeInfo, ModelInfo, ModelVariantInfo, ProviderInfo,
+    ProviderModelInfo, SkillInfo,
 };
 pub use permission::{PermissionDecision, PermissionOption, PermissionRequest};
 pub use session::{

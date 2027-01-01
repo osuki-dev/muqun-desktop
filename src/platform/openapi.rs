@@ -4,6 +4,18 @@ use serde_json::{json, Value};
 
 use crate::CONTENT_SCHEMA_VERSION;
 
+fn client_capabilities_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Optional active client rendering profile (negotiated with agent_client_capabilities_v1)",
+        "properties": {
+            "surface": { "type": "string", "enum": ["mobile-app", "desktop", "web"] },
+            "renders": { "type": "array", "maxItems": 32, "items": { "type": "string" } },
+            "fence_languages": { "type": "array", "maxItems": 32, "items": { "type": "string" } }
+        }
+    })
+}
+
 fn agents_plane_schema() -> Value {
     json!({
         "type": "object",
@@ -650,9 +662,19 @@ pub fn openapi_spec() -> Value {
                             "computer_ids": { "type": "array", "maxItems": 8, "items": { "type": "string", "minLength": 1, "maxLength": 256 }, "description": "Immutable machine IDs from the destination Gateway; names are display data only" },
                             "attachments": { "type": "array", "items": { "type": "string" }, "description": "Attachment references owned by this Gateway" },
                             "delivery": { "type": "string", "enum": ["steer", "queue"] },
-                            "client_ref": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$", "description": "Optional submission correlation, echoed on success; not a retry or deduplication guarantee" }
+                            "client_ref": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$", "description": "Optional submission correlation, echoed on success; not a retry or deduplication guarantee" },
+                            "client_capabilities": client_capabilities_schema()
                         }
                     })),
+                    "responses": ok_response()
+                }
+            },
+            "/api/skills": {
+                "get": {
+                    "summary": "List Gateway built-in and user-customizable skills (requires gateway_skills_v1)",
+                    "parameters": [
+                        query_param("trigger", "Optional UI surface trigger filter such as document-scan")
+                    ],
                     "responses": ok_response()
                 }
             },

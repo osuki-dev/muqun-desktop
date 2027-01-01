@@ -209,6 +209,25 @@ pub struct AgentCatalog {
     pub defaults: CatalogDefaults,
 }
 
+/// Active client surface and rich rendering capabilities declared with a prompt
+/// or handoff (`agent_client_capabilities_v1`), allowing Gateway to brief the
+/// session agent on what the requesting App or Desktop renders natively.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ClientCapabilities {
+    #[serde(default)]
+    pub surface: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fence_languages: Vec<String>,
+}
+
+impl ClientCapabilities {
+    pub fn is_empty(&self) -> bool {
+        self.surface.trim().is_empty() && self.renders.is_empty() && self.fence_languages.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{looks_like_slash_command, order_efforts};

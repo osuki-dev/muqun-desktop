@@ -30,6 +30,7 @@ pub(crate) struct BuiltinSkill {
     pub name: &'static str,
     pub title: &'static str,
     pub description: &'static str,
+    pub triggers: &'static [&'static str],
     pub body: &'static str,
 }
 
@@ -38,6 +39,7 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkill] = &[
         name: "fleet-and-exec",
         title: "Muqun Fleet Discovery & Command Execution",
         description: "Choose between fleet.describe, exec.run, and tasks.delegate across this computer and linked computers.",
+        triggers: &[],
         body: "\
 ---
 name: fleet-and-exec
@@ -75,6 +77,7 @@ Use this playbook before launching commands or sub-tasks on this computer or lin
         name: "parallel-tasks",
         title: "Muqun Parallel Fan-Out, Result Notices & Warm Reuse",
         description: "Run independent sub-tasks in parallel with barrier_group result coalescing, batch tasks.wait, and reuse_task_id.",
+        triggers: &[],
         body: "\
 ---
 name: parallel-tasks
@@ -102,6 +105,7 @@ Minimize turns, cold-start latency, and polling tokens when coordinating multipl
         name: "cross-machine-work",
         title: "Muqun Cross-Machine Delegation & File Sharing",
         description: "Coordinate work across linked computers safely: mentions, one-hop limits, unknown timeouts, files.present, files.transfer, and git.sync.",
+        triggers: &[],
         body: "\
 ---
 name: cross-machine-work
@@ -134,6 +138,7 @@ Follow these rules whenever a task spans multiple linked computers.
         name: "task-completion",
         title: "Muqun Task Completion & Verification Protocol",
         description: "Close Muqun tasks cleanly with tasks.complete (done or blocked) and avoid redundant protocol text in delegated goals.",
+        triggers: &[],
         body: "\
 ---
 name: task-completion
@@ -159,6 +164,7 @@ description: Close Muqun tasks cleanly with tasks.complete (done or blocked) and
         name: "desktop-plugins",
         title: "Authoring & Hot-Reloading Muqun Desktop Plugins",
         description: "Create, verify, and hot-load custom Muqun Desktop plugins (inline Markdown fence renderers, panels, background lifecycle & config sync) using @muqun/desktop.",
+        triggers: &[],
         body: "\
 ---
 name: desktop-plugins
@@ -301,6 +307,111 @@ muqun-desktop --verify-plugin ~/.config/muqun-desktop/plugins/<plugin-id>
 ```
 ",
     },
+    BuiltinSkill {
+        name: "homework-check",
+        title: "Check homework",
+        description: "Review scanned homework or exam pages in order, mark right or wrong, pinpoint where each mistake happened, and explain why.",
+        triggers: &["document-scan"],
+        body: "\
+---
+name: homework-check
+title: Check homework
+description: Review scanned homework or exam pages in order, mark right or wrong, pinpoint where each mistake happened, and explain why.
+triggers: [document-scan]
+---
+
+# Homework & Worksheet Review
+
+Review the attached or referenced homework / exam pages in page and problem order:
+
+1. **Detect language and subject automatically**: Reply in the user's message language (or the worksheet's language when the user sent no extra text).
+2. **Check every attempted problem in order**:
+   - State clearly whether each problem is **Correct** or **Needs correction**.
+   - Keep confirmed-correct items brief so attention stays on mistakes.
+   - For each mistake, quote or identify the **exact step** where the slip occurred (sign error, distribution, domain condition, grammar/tense, reading misinterpretation, etc.), explain *why* in 1-2 plain sentences, and give the corrected step and result.
+3. **Format for the active Muqun client**:
+   - Honor `<muqun-client>` rendering capabilities when present.
+   - For Math, Physics, and Chemistry formulas, always write inline `$...$` and display `$$...$$` LaTeX (never wrap formulas inside fenced code blocks).
+   - For language subjects, highlight specific phrasing, grammar, or vocabulary improvements clearly.
+4. **End with a short takeaway**: Summarize 1-3 recurring patterns or checkpoints to watch next time.
+",
+    },
+    BuiltinSkill {
+        name: "homework-hints",
+        title: "Guided hints",
+        description: "Tutor step by step through scanned homework pages with concept highlights and short hints without revealing final answers.",
+        triggers: &["document-scan"],
+        body: "\
+---
+name: homework-hints
+title: Guided hints
+description: Tutor step by step through scanned homework pages with concept highlights and short hints without revealing final answers.
+triggers: [document-scan]
+---
+
+# Socratic Homework Hints (No Final Spoilers)
+
+Guide the learner through the attached homework or worksheet pages step by step **without giving away final answers**:
+
+1. **Detect language and subject automatically**: Reply in the user's language (or the worksheet's language when no extra text was sent).
+2. **Scaffold each problem**:
+   - If work is already written on the page, confirm which initial steps are on the right track and pause right at the first questionable step with a targeted question or hint.
+   - If a problem is blank, name the **key concept / theorem / grammar rule** and give **one concrete first step** so the learner can try it themselves.
+3. **Format cleanly for the active Muqun client**:
+   - Use `$...$` and `$$...$$` LaTeX for math and science expressions (never code blocks).
+   - Keep each hint concise and encouraging, and invite the learner to reply with their next step.
+",
+    },
+    BuiltinSkill {
+        name: "mistake-notebook",
+        title: "Mistake drills",
+        description: "Distill missed problems from scanned pages into a structured mistake notebook with error causes, clean solutions, and 2 practice drills.",
+        triggers: &["document-scan"],
+        body: "\
+---
+name: mistake-notebook
+title: Mistake drills
+description: Distill missed problems from scanned pages into a structured mistake notebook with error causes, clean solutions, and 2 practice drills.
+triggers: [document-scan]
+---
+
+# Mistake Notebook & Targeted Practice Drills
+
+Build a concise, reusable mistake notebook from the missed or marked problems in the attached pages:
+
+1. **Detect language and subject automatically**: Match the user's or worksheet's language. Focus on problems marked wrong, incomplete, or uncertain.
+2. **For each missed problem, structure three parts**:
+   - **Root cause**: Pinpoint the exact misconception or slip in one clear line.
+   - **Clean solution**: Present the complete, well-structured reference solution (using `$...$` / `$$...$$` LaTeX for formulas, never code fences).
+   - **2 targeted variations**: Create 2 similar practice problems at matching difficulty that test the exact same trap. Keep their answers collapsed or at the bottom so the learner can practice first.
+3. **Optional printable / interactive export**: When the user asks for a printable sheet or interactive quiz card, generate a self-contained `.html` file and deliver it with `files.present`.
+",
+    },
+    BuiltinSkill {
+        name: "document-extract",
+        title: "Extract & structure",
+        description: "Extract text, tables, formulas, or form/receipt fields from scanned pages into clean structured Markdown.",
+        triggers: &["document-scan"],
+        body: "\
+---
+name: document-extract
+title: Extract & structure
+description: Extract text, tables, formulas, or form/receipt fields from scanned pages into clean structured Markdown.
+triggers: [document-scan]
+---
+
+# Clean Document, Table & Formula Extraction
+
+Accurately transcribe and structure the attached scanned document pages:
+
+1. **Preserve structure and fidelity**:
+   - Keep the original language, headings, numbering, and page boundaries (`## Page N` when multi-page).
+   - Reconstruct tables as clean GFM Markdown tables (keep columns compact on mobile clients).
+   - Transcribe mathematical or scientific notation as `$...$` / `$$...$$` LaTeX rather than plain-ASCII approximations or code blocks.
+   - For receipts, invoices, or forms, extract key-value summary fields clearly at the top and flag any illegible or ambiguous text explicitly (`[illegible: ...]`) rather than guessing.
+2. **File delivery when requested**: If the user asks for CSV, JSON, Markdown, or an interactive HTML view, write the file and present it via `files.present`.
+",
+    },
 ];
 
 /// One materialized skill (built-in or loaded from `<config_dir>/skills/<name>`).
@@ -310,6 +421,9 @@ pub(crate) struct ResolvedSkill {
     pub name: String,
     pub title: String,
     pub description: String,
+    pub triggers: Vec<String>,
+    pub overridden: bool,
+    pub source_location: Option<PathBuf>,
     /// Relative POSIX path (e.g. `SKILL.md`, `references/guide.md`) -> UTF-8 bytes.
     pub files: BTreeMap<String, Vec<u8>>,
 }
@@ -352,11 +466,26 @@ fn user_skills_dir() -> Option<PathBuf> {
     crate::config_dir().ok().map(|dir| dir.join("skills"))
 }
 
-pub(crate) fn all_skills() -> Vec<ResolvedSkill> {
-    all_skills_with_dir(user_skills_dir().as_deref())
+fn home_agents_skills_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|dir| dir.join(".agents").join("skills"))
 }
 
+pub(crate) fn all_skills() -> Vec<ResolvedSkill> {
+    all_skills_with_dirs(
+        user_skills_dir().as_deref(),
+        home_agents_skills_dir().as_deref(),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn all_skills_with_dir(user_dir: Option<&Path>) -> Vec<ResolvedSkill> {
+    all_skills_with_dirs(user_dir, None)
+}
+
+pub(crate) fn all_skills_with_dirs(
+    user_dir: Option<&Path>,
+    home_agents_dir: Option<&Path>,
+) -> Vec<ResolvedSkill> {
     let mut out: Vec<ResolvedSkill> = BUILTIN_SKILLS
         .iter()
         .map(|b| {
@@ -367,12 +496,38 @@ pub(crate) fn all_skills_with_dir(user_dir: Option<&Path>) -> Vec<ResolvedSkill>
                 name: b.name.to_owned(),
                 title: b.title.to_owned(),
                 description: b.description.to_owned(),
+                triggers: b.triggers.iter().map(|s| (*s).to_owned()).collect(),
+                overridden: false,
+                source_location: None,
                 files,
             }
         })
         .collect();
     if let Some(dir) = user_dir {
-        out.extend(load_user_skills(dir));
+        for mut user_skill in load_user_skills(dir, false) {
+            if let Some(existing) = out.iter_mut().find(|s| s.name == user_skill.name) {
+                user_skill.overridden = true;
+                *existing = user_skill;
+            } else {
+                out.push(user_skill);
+            }
+        }
+    }
+    if let Some(agents_dir) = home_agents_dir {
+        for agent_skill in load_user_skills(agents_dir, true) {
+            if agent_skill.triggers.is_empty() {
+                continue;
+            }
+            if let Some(existing) = out.iter_mut().find(|s| s.name == agent_skill.name) {
+                if !existing.overridden && existing.namespace == "muqun" {
+                    let mut replacement = agent_skill;
+                    replacement.overridden = true;
+                    *existing = replacement;
+                }
+            } else {
+                out.push(agent_skill);
+            }
+        }
     }
     out
 }
@@ -386,10 +541,11 @@ fn valid_skill_segment(seg: &str) -> bool {
         && !matches!(seg, "." | "..")
 }
 
-fn load_user_skills(root: &Path) -> Vec<ResolvedSkill> {
+fn load_user_skills(root: &Path, allow_symlinks_in_home: bool) -> Vec<ResolvedSkill> {
     let Ok(canonical_root) = root.canonicalize() else {
         return Vec::new();
     };
+    let canonical_home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
     let Ok(entries) = std::fs::read_dir(&canonical_root) else {
         return Vec::new();
     };
@@ -401,11 +557,19 @@ fn load_user_skills(root: &Path) -> Vec<ResolvedSkill> {
                 return None;
             }
             let sym_meta = std::fs::symlink_metadata(e.path()).ok()?;
-            if sym_meta.file_type().is_symlink() || !sym_meta.is_dir() {
+            if sym_meta.file_type().is_symlink() && !allow_symlinks_in_home {
                 return None;
             }
             let path = e.path().canonicalize().ok()?;
-            if !path.starts_with(&canonical_root) || !path.is_dir() {
+            if !path.is_dir() {
+                return None;
+            }
+            let inside_allowed = path.starts_with(&canonical_root)
+                || (allow_symlinks_in_home
+                    && canonical_home
+                        .as_ref()
+                        .is_some_and(|home| path.starts_with(home)));
+            if !inside_allowed {
                 return None;
             }
             Some((name, path))
@@ -426,25 +590,36 @@ fn load_user_skills(root: &Path) -> Vec<ResolvedSkill> {
             continue;
         };
         let body = String::from_utf8_lossy(&body_bytes);
-        let (fm_name, fm_desc) = parse_frontmatter(&body);
+        let fm = parse_frontmatter(&body);
         // SEP-2640 requires the URI parent segment to match frontmatter `name`.
-        let name = match fm_name {
+        let name = match fm.name {
             Some(n) if n == dir_name => n,
             None => dir_name.clone(),
             Some(_) => continue,
         };
-        let description = fm_desc.unwrap_or_else(|| format!("User skill {name}"));
+        let title = fm.title.unwrap_or_else(|| name.clone());
+        let description = fm
+            .description
+            .unwrap_or_else(|| format!("User skill {name}"));
         let mut files = BTreeMap::new();
         let mut visited = 0usize;
         collect_skill_files(&skill_dir, &skill_dir, "", 0, &mut visited, &mut files);
         if !files.contains_key(SKILL_MD) {
             continue;
         }
+        let source_location = if allow_symlinks_in_home {
+            Some(skill_md)
+        } else {
+            None
+        };
         out.push(ResolvedSkill {
             namespace: "user".to_owned(),
-            name: name.clone(),
-            title: name,
+            name,
+            title,
             description,
+            triggers: fm.triggers,
+            overridden: false,
+            source_location,
             files,
         });
     }
@@ -517,31 +692,85 @@ fn collect_skill_files(
     }
 }
 
-fn parse_frontmatter(body: &str) -> (Option<String>, Option<String>) {
+#[derive(Debug, Default)]
+struct ParsedFrontmatter {
+    name: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    triggers: Vec<String>,
+}
+
+fn push_trigger_token(triggers: &mut Vec<String>, raw: &str) {
+    let clean = raw
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim()
+        .to_ascii_lowercase();
+    if !clean.is_empty()
+        && clean.len() <= 48
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !triggers.contains(&clean)
+    {
+        triggers.push(clean);
+    }
+}
+
+fn parse_frontmatter(body: &str) -> ParsedFrontmatter {
     let mut lines = body.lines();
     if lines.next().map(str::trim) != Some("---") {
-        return (None, None);
+        return ParsedFrontmatter::default();
     }
-    let mut name = None;
-    let mut description = None;
+    let mut out = ParsedFrontmatter::default();
+    let mut in_triggers_list = false;
     for line in lines {
         let trimmed = line.trim();
         if trimmed == "---" {
             break;
         }
+        if in_triggers_list {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                push_trigger_token(&mut out.triggers, item);
+                continue;
+            }
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                in_triggers_list = false;
+            } else {
+                continue;
+            }
+        }
         if let Some(rest) = trimmed.strip_prefix("name:") {
             let val = rest.trim().trim_matches(['"', '\'']).trim();
             if !val.is_empty() {
-                name = Some(val.to_owned());
+                out.name = Some(val.to_owned());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("title:") {
+            let val = rest.trim().trim_matches(['"', '\'']).trim();
+            if !val.is_empty() {
+                out.title = Some(val.to_owned());
             }
         } else if let Some(rest) = trimmed.strip_prefix("description:") {
             let val = rest.trim().trim_matches(['"', '\'']).trim();
             if !val.is_empty() {
-                description = Some(val.to_owned());
+                out.description = Some(val.to_owned());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("triggers:") {
+            let val = rest.trim();
+            if val.is_empty() {
+                in_triggers_list = true;
+            } else {
+                let inner = val
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(val);
+                for part in inner.split(',') {
+                    push_trigger_token(&mut out.triggers, part);
+                }
             }
         }
     }
-    (name, description)
+    out
 }
 
 fn mime_for_path(rel: &str) -> &'static str {
@@ -713,6 +942,34 @@ fn get_skill_in(uri: &str, skills: &[ResolvedSkill]) -> Result<GetSkillResult, E
         .with_cache_scope(CacheScope::Public))
 }
 
+/// Materialize a previewable `SKILL.md` path under the public user cache directory
+/// (`<cache_dir>/muqun-gateway/skills/<name>/SKILL.md`) when the skill has no
+/// direct home-readable path, keeping `<config_dir>` private while allowing
+/// clickable `$skill` pills in Mobile App and Desktop to preview `SKILL.md`.
+pub(crate) fn public_skill_location(skill: &ResolvedSkill) -> Option<String> {
+    if let Some(ref src) = skill.source_location {
+        if src.is_file() {
+            return Some(src.to_string_lossy().into_owned());
+        }
+    }
+    if !valid_skill_segment(&skill.name) {
+        return None;
+    }
+    let bytes = skill.files.get(SKILL_MD)?;
+    let base = dirs::cache_dir().or_else(|| dirs::home_dir().map(|h| h.join(".cache")))?;
+    let dir = base.join("muqun-gateway").join("skills").join(&skill.name);
+    let target = dir.join(SKILL_MD);
+    let needs_write = match std::fs::read(&target) {
+        Ok(existing) => existing != *bytes,
+        Err(_) => true,
+    };
+    if needs_write {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&target, bytes).ok()?;
+    }
+    Some(target.to_string_lossy().into_owned())
+}
+
 /// Compact catalog returned when `skills.read` is called without a name.
 pub(crate) fn skills_catalog_json() -> Value {
     let items: Vec<Value> = all_skills()
@@ -720,14 +977,73 @@ pub(crate) fn skills_catalog_json() -> Value {
         .map(|s| {
             json!({
                 "name": s.name,
+                "title": s.title,
                 "namespace": s.namespace,
                 "uri": s.uri(),
                 "description": s.description,
+                "triggers": s.triggers,
                 "file_count": s.files.len(),
             })
         })
         .collect();
     json!({ "skills": items })
+}
+
+/// Authenticated `GET /api/skills` response (`gateway_skills_v1`), optionally
+/// filtered by `?trigger=<surface>` (e.g. `document-scan`).
+pub(crate) fn gateway_skills_api_json(trigger_filter: Option<&str>) -> Value {
+    let filter = trigger_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let user_dir = user_skills_dir().map(|p| p.to_string_lossy().into_owned());
+    let items: Vec<Value> = all_skills()
+        .into_iter()
+        .filter(|s| {
+            filter
+                .as_ref()
+                .is_none_or(|wanted| s.triggers.iter().any(|t| t == wanted))
+        })
+        .map(|s| {
+            let location = public_skill_location(&s);
+            let uri = s.uri();
+            json!({
+                "id": s.name,
+                "name": s.title,
+                "title": s.title,
+                "description": s.description,
+                "namespace": s.namespace,
+                "uri": uri,
+                "triggers": s.triggers,
+                "overridden": s.overridden,
+                "location": location,
+            })
+        })
+        .collect();
+    json!({
+        "skills": items,
+        "user_skills_dir": user_dir,
+    })
+}
+
+/// Convert Gateway skills into `SkillInfo` entries so `GET /api/agents/catalog`
+/// surfaces `$homework-check`, `$mistake-notebook`, and custom Gateway skills
+/// in Mobile App and Desktop `$` composer popups.
+pub(crate) fn gateway_catalog_skill_infos() -> Vec<crate::agents::domain::SkillInfo> {
+    all_skills()
+        .into_iter()
+        .map(|s| {
+            let location = public_skill_location(&s);
+            crate::agents::domain::SkillInfo {
+                id: s.name,
+                name: s.title,
+                description: s.description,
+                slash: false,
+                autoinvoke: false,
+                location,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -779,6 +1095,56 @@ mod tests {
         };
         assert_eq!(res.ttl_ms, Some(SKILL_CACHE_TTL_MS));
         assert_eq!(res.cache_scope, Some(CacheScope::Public));
+    }
+
+    #[test]
+    fn user_skills_override_builtins_and_filter_document_scan_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let override_dir = dir.path().join("homework-check");
+        std::fs::create_dir_all(&override_dir).unwrap();
+        std::fs::write(
+            override_dir.join("SKILL.md"),
+            "---\nname: homework-check\ntitle: Custom Math Grader\ndescription: Custom rubric\ntriggers:\n  - document-scan\n---\n# My Rubric\n",
+        )
+        .unwrap();
+
+        let hide_dir = dir.path().join("homework-hints");
+        std::fs::create_dir_all(&hide_dir).unwrap();
+        std::fs::write(
+            hide_dir.join("SKILL.md"),
+            "---\nname: homework-hints\ndescription: Hidden preset\ntriggers: []\n---\n# Hidden\n",
+        )
+        .unwrap();
+
+        let custom_dir = dir.path().join("invoice-audit");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(
+            custom_dir.join("SKILL.md"),
+            "---\nname: invoice-audit\ntitle: Audit invoice\ndescription: Extract tax and totals\ntriggers: [document-scan]\n---\n# Invoice Audit\n",
+        )
+        .unwrap();
+
+        let skills = all_skills_with_dir(Some(dir.path()));
+        assert_eq!(
+            skills.iter().filter(|s| s.name == "homework-check").count(),
+            1
+        );
+        let hw = find_skill_in("homework-check", &skills).unwrap();
+        assert!(hw.overridden);
+        assert_eq!(hw.namespace, "user");
+        assert_eq!(hw.title, "Custom Math Grader");
+        assert!(hw.skill_md_text().contains("# My Rubric"));
+
+        let scan_skills: Vec<&str> = skills
+            .iter()
+            .filter(|s| s.triggers.iter().any(|t| t == "document-scan"))
+            .map(|s| s.name.as_str())
+            .collect();
+        assert!(scan_skills.contains(&"homework-check"));
+        assert!(!scan_skills.contains(&"homework-hints"));
+        assert!(scan_skills.contains(&"mistake-notebook"));
+        assert!(scan_skills.contains(&"document-extract"));
+        assert!(scan_skills.contains(&"invoice-audit"));
     }
 
     #[cfg(unix)]

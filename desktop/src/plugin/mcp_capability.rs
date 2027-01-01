@@ -94,6 +94,7 @@ pub fn desired_registrations(
 /// Schedule an asynchronous, coalesced MCP capability sync against the local Gateway.
 /// No-op in unit tests so `UiState` tests never touch the developer's live Gateway.
 pub fn schedule_reconcile(plugins: &PluginRegistry, disabled: &BTreeSet<String>) {
+    plugins.sync_active_fence_languages(disabled);
     #[cfg(test)]
     {
         let _ = (plugins, disabled);

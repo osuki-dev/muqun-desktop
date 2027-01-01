@@ -347,6 +347,13 @@ pub struct SendAgentPromptBody {
     pub model: Option<ModelRef>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub client_capabilities: Option<crate::agents::domain::ClientCapabilities>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GatewaySkillsQuery {
+    pub trigger: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -688,6 +695,7 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
             post(revert_agent_session_global),
         )
         .route("/api/agent-catalog", get(get_global_agent_catalog))
+        .route("/api/skills", get(list_gateway_skills))
         .route("/api/agent-projects", get(list_agent_projects_global))
         .route("/api/agent-directories", get(list_agent_directories_global))
         .route(
@@ -2192,23 +2200,34 @@ async fn do_send_agent_prompt(
         state, &manager, asid, &body.text,
     )
     .await;
-    let text = if let Some(context) = context {
-        let info = manager
-            .sessions()
-            .get_session(asid)
-            .await
-            .map_err(agent_error)?;
-        super::computer_context::prepare(
-            state,
-            manager.agent().as_ref(),
-            asid,
-            info.directory.as_deref(),
+    let session_dir = if context.is_some() || body.text.contains('$') {
+        Some(
+            manager
+                .sessions()
+                .get_session(asid)
+                .await
+                .map_err(agent_error)?
+                .directory,
         )
-        .await
-        .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
-        format!("{}\n\n{}", body.text, context)
     } else {
-        body.text.clone()
+        None
+    };
+    let (expanded_user_text, display_user_text) = if body.text.contains('$') {
+        super::skill_mentions::expand_prompt_skill_mentions(
+            &body.text,
+            session_dir.as_ref().and_then(Option::as_deref),
+        )
+    } else {
+        (body.text.clone(), body.text.clone())
+    };
+    let text = if let Some(context) = context {
+        let dir = session_dir.as_ref().and_then(Option::as_deref);
+        super::computer_context::prepare(state, manager.agent().as_ref(), asid, dir)
+            .await
+            .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+        format!("{}\n\n{}", expanded_user_text, context)
+    } else {
+        expanded_user_text
     };
     let bot_injection =
         crate::orchestration::bots::runtime::prepare_direct_bot_prompt(state, &manager, asid).await;
@@ -2219,18 +2238,29 @@ async fn do_send_agent_prompt(
         Some(inj) if !inj.appendix.is_empty() => format!("{text}\n\n{}", inj.appendix),
         _ => text,
     };
+    let text = if let Some(ref client_caps) = body.client_capabilities {
+        crate::mcp::inject::brief_client_capabilities(asid, &text, client_caps)
+    } else {
+        text
+    };
     let text = if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
         let ready = if body.computer_ids.is_empty() {
-            let info = manager
-                .sessions()
-                .get_session(asid)
-                .await
-                .map_err(agent_error)?;
+            let dir = match session_dir.as_ref() {
+                Some(d) => d.clone(),
+                None => {
+                    manager
+                        .sessions()
+                        .get_session(asid)
+                        .await
+                        .map_err(agent_error)?
+                        .directory
+                }
+            };
             match super::computer_context::prepare(
                 state,
                 manager.agent().as_ref(),
                 asid,
-                info.directory.as_deref(),
+                dir.as_deref(),
             )
             .await
             {
@@ -2271,12 +2301,15 @@ async fn do_send_agent_prompt(
         .send_with_receipt(
             &session_id,
             &text,
-            &body.text,
+            &display_user_text,
             attachments,
             body.delivery.as_deref(),
         )
         .await
-        .inspect_err(|_| state.tasks.person_prompt_failed(asid, prompted))
+        .inspect_err(|_| {
+            crate::mcp::inject::forget_client_briefing(asid);
+            state.tasks.person_prompt_failed(asid, prompted);
+        })
         .map_err(|e| match e {
             super::ports::agent::AgentError::InvalidRequest(_)
             | super::ports::agent::AgentError::TerminalInteraction(_)
@@ -2305,7 +2338,7 @@ async fn do_send_agent_prompt(
         .mirror()
         .present_user_prompt(
             &session_id,
-            &body.text,
+            &display_user_text,
             origin,
             native_message_id.as_deref(),
             held_since,
@@ -2499,8 +2532,16 @@ async fn do_handoff_agent_session(
         }
     }
 
+    let (expanded_handoff_text, linked_handoff_text) = if body.text.contains('$') {
+        super::skill_mentions::expand_prompt_skill_mentions(
+            &body.text,
+            target_info.directory.as_deref(),
+        )
+    } else {
+        (body.text.clone(), body.text.clone())
+    };
     let wire_text = super::handoff::format_handoff_wire_prompt(
-        &body.text,
+        &expanded_handoff_text,
         handoff_context.as_deref(),
         comp_context.as_deref(),
     );
@@ -2517,6 +2558,11 @@ async fn do_handoff_agent_session(
         Some(inj) if !inj.appendix.is_empty() => format!("{wire_text}\n\n{}", inj.appendix),
         _ => wire_text,
     };
+    let wire_text = if let Some(ref client_caps) = body.client_capabilities {
+        crate::mcp::inject::brief_client_capabilities(&target_info.asid.0, &wire_text, client_caps)
+    } else {
+        wire_text
+    };
     let wire_text = if discover_tools {
         crate::mcp::inject::brief_session(
             target_manager.agent().as_ref(),
@@ -2530,7 +2576,7 @@ async fn do_handoff_agent_session(
     let display_text = if body.text.trim().is_empty() {
         format!("Continue from {}", source_info.title.trim())
     } else {
-        body.text.clone()
+        linked_handoff_text
     };
     let attachments = body.attachments.as_deref().unwrap_or(&[]);
     let target_sid = target_info.asid.clone();
@@ -2554,7 +2600,10 @@ async fn do_handoff_agent_session(
             body.delivery.as_deref(),
         )
         .await
-        .inspect_err(|_| state.tasks.person_prompt_failed(&target_sid.0, prompted))
+        .inspect_err(|_| {
+            crate::mcp::inject::forget_client_briefing(&target_sid.0);
+            state.tasks.person_prompt_failed(&target_sid.0, prompted);
+        })
         .map_err(|e| match e {
             super::ports::agent::AgentError::InvalidRequest(_)
             | super::ports::agent::AgentError::TerminalInteraction(_)
@@ -3720,6 +3769,17 @@ pub async fn get_global_agent_catalog(
             }
         }
         merged_mcp.extend(cat.mcp);
+    }
+
+    for gw_skill in crate::mcp::skills::gateway_catalog_skill_infos() {
+        if !merged_skills
+            .iter()
+            .any(|existing: &crate::agents::domain::SkillInfo| {
+                existing.id.eq_ignore_ascii_case(&gw_skill.id)
+            })
+        {
+            merged_skills.push(gw_skill);
+        }
     }
 
     let mut catalog = crate::agents::domain::AgentCatalog {
@@ -5184,6 +5244,17 @@ async fn commit_agent_session_revert(
     Ok(Json(content_envelope(json!({ "committed": true }))))
 }
 
+pub async fn list_gateway_skills(
+    State(state): State<AppState>,
+    Query(query): Query<GatewaySkillsQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    Ok(Json(content_envelope(
+        crate::mcp::skills::gateway_skills_api_json(query.trigger.as_deref()),
+    )))
+}
+
 /// Activate a skill by id. The activation is a message OpenCode appends to
 /// the session, so what the user sees is a timeline row, not a reply here --
 /// this answers as soon as OpenCode has accepted it.
@@ -5203,12 +5274,36 @@ async fn activate_agent_skill(
         ));
     }
     validate_text(skill)?;
-    manager
+    match manager
         .agent()
         .activate_skill(&asid, skill, body.resume)
         .await
-        .map_err(agent_error)?;
-    Ok(Json(content_envelope(json!({ "status": "ok" }))))
+    {
+        Ok(()) => Ok(Json(content_envelope(json!({ "status": "ok" })))),
+        Err(err) => {
+            if let Some(resolved) = crate::mcp::skills::find_skill(skill) {
+                let _ = do_send_agent_prompt(
+                    &state,
+                    &asid,
+                    SendAgentPromptBody {
+                        text: format!("${}", resolved.name),
+                        client_ref: None,
+                        computer_ids: Vec::new(),
+                        attachments: None,
+                        delivery: None,
+                        model: None,
+                        reasoning_effort: None,
+                        client_capabilities: None,
+                    },
+                    &headers,
+                )
+                .await?;
+                Ok(Json(content_envelope(json!({ "status": "ok" }))))
+            } else {
+                Err(agent_error(err))
+            }
+        }
+    }
 }
 
 async fn compact_agent_session(
@@ -6840,6 +6935,7 @@ mod tests {
                 delivery: None,
                 model: None,
                 reasoning_effort: None,
+                client_capabilities: None,
             },
             &device_headers(),
         )

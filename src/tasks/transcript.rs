@@ -414,9 +414,12 @@ fn is_task_instruction_notice(text: &str, description: Option<&str>) -> bool {
 }
 
 fn is_discovery_instruction_notice(text: &str, description: Option<&str>) -> bool {
-    text.trim() == crate::mcp::inject::DISCOVERY_BRIEFING
+    let trimmed = text.trim();
+    trimmed == crate::mcp::inject::DISCOVERY_BRIEFING
+        || trimmed.starts_with(crate::mcp::inject::CLIENT_BRIEFING_PREFIX)
         || description.is_some_and(|description| {
-            description.starts_with("Instructions updated") && description.contains("muqun-tools")
+            description.starts_with("Instructions updated")
+                && (description.contains("muqun-tools") || description.contains("muqun-client"))
         })
 }
 
