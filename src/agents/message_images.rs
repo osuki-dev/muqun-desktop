@@ -281,8 +281,9 @@ fn local_images() -> &'static MessageImages {
 }
 
 /// Keep Gateway transport instructions out of the user-visible transcript,
-/// while promoting uploaded paths into attachment metadata.
-fn promote_uploaded_attachment_suffix(items: &mut [TimelineItem]) {
+/// collapse expanded `<skill ...>...</skill>` blocks into clickable skill pills,
+/// and promote uploaded paths into attachment metadata.
+fn promote_uploaded_attachment_suffix(items: &mut [TimelineItem], workspace_cwd: Option<&str>) {
     for item in items {
         if item.role != TimelineRole::User {
             continue;
@@ -293,10 +294,11 @@ fn promote_uploaded_attachment_suffix(items: &mut [TimelineItem]) {
         let visible = crate::mcp::inject::without_discovery_briefing(text);
         let (body, paths) = split_uploaded_attachment_suffix(visible);
         let body = crate::mcp::inject::without_discovery_briefing(body);
-        if body == text && paths.is_empty() {
+        let collapsed =
+            crate::agents::skill_mentions::collapse_skill_blocks_to_markdown(body, workspace_cwd);
+        if collapsed == *text && paths.is_empty() {
             continue;
         }
-        let body = body.to_owned();
         let paths: Vec<String> = paths.into_iter().map(str::to_owned).collect();
         if !paths.is_empty() {
             let attachments = item.attachments.get_or_insert_with(Vec::new);
@@ -307,7 +309,7 @@ fn promote_uploaded_attachment_suffix(items: &mut [TimelineItem]) {
             }
         }
         if let AgentPart::Text { text } = &mut item.part {
-            *text = body;
+            *text = collapsed;
         }
     }
 }
@@ -362,7 +364,7 @@ pub fn enrich_timeline(asid: &str, directory: Option<&str>, items: &mut [Timelin
 }
 
 fn enrich_timeline_flat(asid: &str, directory: Option<&str>, items: &mut [TimelineItem]) {
-    promote_uploaded_attachment_suffix(items);
+    promote_uploaded_attachment_suffix(items, directory);
     let mut has_tool = false;
     for item in items.iter_mut() {
         if let AgentPart::Tool(call) = &mut item.part {
@@ -922,7 +924,14 @@ async fn attach_rows_flat(
 ) {
     // Same client-side recovery the App runs in `parseTimelineItem`, so HTTP
     // and Desktop both attach originals for ByPath handoffs.
-    promote_uploaded_attachment_suffix(items);
+    let cached_dir = match directory {
+        ImageDirectory::Snapshot(dir) => dir.map(str::to_owned),
+        ImageDirectory::Discover => state
+            .message_images
+            .root_for(asid)
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+    promote_uploaded_attachment_suffix(items, cached_dir.as_deref());
     for item in items.iter_mut() {
         if let AgentPart::Tool(call) = &mut item.part {
             tool_media::normalize_tool_call(call);
@@ -2403,10 +2412,12 @@ mod tests {
         let upload = "/tmp/muqun-gateway/uploads/7069c1ad-7691-4221-a7e3-0c0c3f02e737.jpg";
         let plain = format!("hello\n\n<muqun-tools>\n{briefing}\n</muqun-tools>");
         let photo = format!("{plain}\n\nAttached files (on this host):\n- {upload}\n");
-        let mut rows = vec![item(&plain), item(&photo), item(&plain)];
+        let skill_wire = "<skill name=\"homework-check\" location=\"/tmp/skills/homework-check/SKILL.md\">\n# Check\n</skill> Review question 2";
+        let mut rows = vec![item(&plain), item(&photo), item(&plain), item(skill_wire)];
         rows[0].role = TimelineRole::User;
         rows[1].role = TimelineRole::User;
-        promote_uploaded_attachment_suffix(&mut rows);
+        rows[3].role = TimelineRole::User;
+        promote_uploaded_attachment_suffix(&mut rows, None);
         for row in &rows[..2] {
             assert!(matches!(&row.part, AgentPart::Text { text } if text == "hello"));
         }
@@ -2416,6 +2427,9 @@ mod tests {
             Some(&[upload.to_string()][..])
         );
         assert!(matches!(&rows[2].part, AgentPart::Text { text } if text == &plain));
+        assert!(
+            matches!(&rows[3].part, AgentPart::Text { text } if text == "[$homework-check](file:///tmp/skills/homework-check/SKILL.md) Review question 2")
+        );
     }
 
     #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]

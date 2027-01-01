@@ -881,7 +881,7 @@ fn said(s: &UiState, k: &Kit, asid: Option<&str>) -> Option<El> {
                         )
                         .child(
                             col().key("said-text").grow(1.0).shrink().min_w(0.0).child(
-                                Markdown::new(shown)
+                                crate::ui::parts::configure_markdown_links(Markdown::new(shown), k)
                                     .style(crate::ui::parts::apply_math_theme(
                                         rune_kit::MarkdownStyle::from_kit(k),
                                         k,

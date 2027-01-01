@@ -172,7 +172,7 @@ async fn try_delegate_bot_spec(
             DelegateRequest {
                 computer_ids: vec![],
                 goal: goal.into(),
-                cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+                cwd: Some(super::workspace_cwd()),
                 agent_id: Some(agent.into()),
                 mode: None,
                 model: model.map(str::to_owned),
@@ -5953,6 +5953,7 @@ async fn what_a_lead_reports_is_never_run_and_with_nothing_declared_the_gate_is_
             .map(|claim| crate::orchestration::kernel::types::VerifyClaim {
                 command: (*claim).into(),
                 passed: Some(true),
+                ..Default::default()
             })
             .collect(),
         ..Default::default()
@@ -6615,6 +6616,7 @@ async fn a_bots_failing_claim_sends_the_lead_back_once_and_its_fix_goes_on_to_th
         verification: vec![crate::orchestration::kernel::types::VerifyClaim {
             command: "cargo test".into(),
             passed: Some(false),
+            ..Default::default()
         }],
         ..Default::default()
     };

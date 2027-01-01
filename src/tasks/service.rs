@@ -47,7 +47,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= MAX_NAME_BYTES
 }
 /// The largest goal a delegation takes.
-const MAX_GOAL_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_GOAL_BYTES: usize = 32 * 1024;
 /// Whether `goal` is usable: not blank, at most [`MAX_GOAL_BYTES`].
 pub(crate) fn valid_goal(goal: &str) -> bool {
     !goal.trim().is_empty() && goal.len() <= MAX_GOAL_BYTES
@@ -241,6 +241,19 @@ struct Live {
     /// Latest `task.seq` for which a peer mirror's full completion detail
     /// (`answer`, `WorkResult`, `report`) has been hydrated and cached locally.
     peer_hydrated_seq: HashMap<TaskId, u64>,
+    /// Bounded 1/1 automatic same-session recovery state for delegated sub-tasks
+    /// whose ACP turn ended with an unrequested `stopReason = "cancelled"`
+    /// (`AcpUnexpectedCancel`).
+    unexpected_cancel_auto_resume: HashMap<TaskId, AutoResumePhase>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoResumePhase {
+    /// Background task is recycling/reopening the session and submitting the
+    /// single automatic continuation prompt.
+    InFlight,
+    /// Single automatic continuation has been consumed for this unfinished task.
+    Used,
 }
 
 /// Compact summary of a settled child task whose latest outcome has not yet
@@ -366,6 +379,11 @@ pub(crate) struct TaskView {
     pub reopen_count: u64,
     /// The open task this one was started from, if any.
     pub parent_task_id: Option<String>,
+    /// Durable source conversation `asid` from which this task was dispatched
+    /// or delegated (`task_notices` `NoticeTarget::Session.asid`, including
+    /// `@Bot` dispatches from interactive user sessions without a `Task` row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_asid: Option<String>,
     pub origin: TaskOrigin,
     pub label: Option<String>,
     /// What to call the task: its label, else its agent session's own name,
@@ -376,6 +394,8 @@ pub(crate) struct TaskView {
     pub requested_by: Option<RequestedBy>,
     /// The direct children, counted by state when the view is made.
     pub children: ChildCounts,
+    /// Direct delegated Bot children (`kind = 'delegation'`), excluding `exec.run` commands.
+    pub bot_children: ChildCounts,
     /// What an open task is doing now, one line: the agent's current tool
     /// call or the start of its latest message (a session), or the pane's
     /// last prose line (a terminal agent). Absent when nothing is known yet,
@@ -796,6 +816,13 @@ impl TaskStore for Publishing<'_> {
         self.0.store.child_counts(ids)
     }
 
+    fn delegation_child_counts<'a>(
+        &'a self,
+        ids: Vec<TaskId>,
+    ) -> TaskFuture<'a, HashMap<TaskId, ChildCounts>> {
+        self.0.store.delegation_child_counts(ids)
+    }
+
     fn purge_ended<'a>(&'a self, before_ms: u64) -> TaskFuture<'a, usize> {
         self.0.store.purge_ended(before_ms)
     }
@@ -871,6 +898,11 @@ fn step(event: &AgentDomainEvent, asid: &str) -> Step {
             AgentSessionStatus::Idle => Step::Idle,
             AgentSessionStatus::Failed => Step::Failed(error.clone()),
             AgentSessionStatus::Interrupted => Step::Interrupted,
+            AgentSessionStatus::Unknown
+                if error.as_ref().is_some_and(|e| e.name == "AcpDisconnected") =>
+            {
+                Step::Failed(error.clone())
+            }
             AgentSessionStatus::Unknown => Step::Stay,
         },
         // A permission request prefers the Bot's assistant text in this turn
@@ -902,32 +934,157 @@ const STOP_LIMIT: Duration = Duration::from_secs(120);
 /// How long a stop that answered an error is tried again.
 const STOP_OWED_FOR: Duration = Duration::from_secs(10 * 60);
 
+/// Detailed report of what stopping a task's bound execution actually did.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TaskStopDetail {
+    pub interrupted_work: bool,
+    pub session_released: bool,
+    pub cleared_inbox_items: usize,
+}
+
+impl TaskStopDetail {
+    pub(crate) fn did_anything(&self) -> bool {
+        self.interrupted_work || self.session_released || self.cleared_inbox_items > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelStopKind {
+    /// Active execution, queued inbox items, or a live session runtime was stopped.
+    Stopped,
+    /// Nothing was running, connected, or queued when `tasks.cancel` ran.
+    NothingRunning,
+    /// Stop continues asynchronously past `CANCEL_INTERRUPT_BOUND`.
+    StoppingAsync,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CancelOutcome {
+    pub view: TaskView,
+    pub was_already_terminal: bool,
+    pub previous_state: TaskState,
+    pub stop: Result<CancelStopKind, String>,
+    pub session_released: bool,
+    pub cleared_inbox_items: usize,
+}
+
 /// Ask what runs for `task` to stop, once: Ctrl-C into a command's pane, an
-/// interrupt to an agent session, a cancel to the computer a mirror's task
-/// runs on. Nothing to stop, or nothing there any more, is no failure.
-async fn work_stopped(state: &AppState, task: &Task) -> Result<(), String> {
+/// interrupt (and runtime release when safe) to an agent session, a cancel to
+/// the computer a mirror's task runs on. Nothing to stop, or nothing there any
+/// more, is no failure and reports `did_anything() == false`.
+async fn work_stopped_detailed(
+    state: &AppState,
+    task: &Task,
+    was_already_terminal: bool,
+) -> Result<TaskStopDetail, String> {
     match &task.binding {
         // A pane agent's delegation from an older gateway: nothing is typed
         // into its pane.
-        TaskBinding::Pane { .. } if task.kind == TaskKind::Delegation => Ok(()),
-        TaskBinding::Pane { .. } => run_command::interrupt(state, task).await,
+        TaskBinding::Pane { .. } if task.kind == TaskKind::Delegation => {
+            Ok(TaskStopDetail::default())
+        }
+        TaskBinding::Pane { .. } if was_already_terminal => Ok(TaskStopDetail::default()),
+        TaskBinding::Pane { .. } => {
+            run_command::interrupt(state, task).await?;
+            Ok(TaskStopDetail {
+                interrupted_work: true,
+                ..Default::default()
+            })
+        }
         TaskBinding::AgentSession { agent_id, asid } => {
+            let has_other_open = state
+                .tasks
+                .has_other_open_task_on_session(asid, &task.id)
+                .await;
+            let latest_is_this = state
+                .tasks
+                .latest_task_id_for_session(asid)
+                .await
+                .as_ref()
+                .is_none_or(|id| id == &task.id);
+            let detached = state.tasks.is_session_detached(asid);
+            // If `task` already ended and a newer task or direct user chat took
+            // over `asid`, never interrupt that newer owner's turn.
+            if was_already_terminal && (has_other_open || !latest_is_this || detached) {
+                return Ok(TaskStopDetail::default());
+            }
             // No agent to ask here: nothing of it runs here either.
             let Ok(manager) = session_manager(state, agent_id, asid).await else {
-                return Ok(());
+                return Ok(TaskStopDetail::default());
             };
+            let was_busy = state.tasks.is_busy(asid)
+                || manager.sessions().get_session(asid).await.is_ok_and(|s| {
+                    matches!(
+                        s.status,
+                        crate::agents::domain::AgentSessionStatus::Busy
+                            | crate::agents::domain::AgentSessionStatus::Retry
+                    )
+                });
+            let mut detail = TaskStopDetail::default();
+            let mut interrupt_error: Option<String> = None;
             match manager
                 .prompts()
                 .interrupt(&AgentSessionId(asid.clone()))
                 .await
             {
-                Ok(()) | Err(AgentError::NothingToInterrupt(_)) => Ok(()),
-                Err(error) if super::driver::session_gone(&error) => Ok(()),
-                Err(error) => Err(format!("the agent session did not stop ({error})")),
+                Ok(()) => {
+                    detail.interrupted_work = if was_already_terminal { was_busy } else { true };
+                }
+                Err(AgentError::NothingToInterrupt(_)) => {}
+                Err(AgentError::NotAvailable(ref msg)) if msg == "ACP connection ended" => {}
+                Err(ref error) if super::driver::session_gone(error) => {}
+                Err(error) => {
+                    interrupt_error = Some(format!("the agent session did not stop ({error})"));
+                }
             }
+            if !has_other_open && latest_is_this && !detached {
+                detail.cleared_inbox_items += state.tasks.take_queued_sends(&task.id) as usize;
+                if let Ok(items) = manager.agent().get_inbox(asid).await {
+                    for item in items {
+                        if let Some(item_id) = item.get("id").and_then(|v| v.as_str()) {
+                            if manager
+                                .agent()
+                                .cancel_inbox_item(asid, item_id)
+                                .await
+                                .is_ok()
+                            {
+                                detail.cleared_inbox_items += 1;
+                            }
+                        }
+                    }
+                }
+                let is_active_lead =
+                    crate::orchestration::store::latest_for_caller(&state.db, Some(asid), None)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|run| !crate::orchestration::attention::finished(&run));
+                if !is_active_lead
+                    && manager
+                        .agent()
+                        .has_live_session_runtime(asid)
+                        .await
+                        .unwrap_or(false)
+                    && manager.agent().release_session_runtime(asid).await.is_ok()
+                {
+                    detail.session_released = true;
+                }
+            }
+            if let Some(err) = interrupt_error {
+                if !detail.session_released {
+                    return Err(err);
+                }
+            }
+            Ok(detail)
         }
-        TaskBinding::Peer { .. } => crate::fleet::mirror::forward_cancel(state, task).await,
-        TaskBinding::None => Ok(()),
+        TaskBinding::Peer { .. } => {
+            crate::fleet::mirror::forward_cancel(state, task).await?;
+            Ok(TaskStopDetail {
+                interrupted_work: !was_already_terminal,
+                ..Default::default()
+            })
+        }
+        TaskBinding::None => Ok(TaskStopDetail::default()),
     }
 }
 
@@ -1411,6 +1568,188 @@ impl TaskService {
             }
         }
         false
+    }
+
+    pub(crate) fn used_unexpected_cancel_auto_resume(&self, task_id: &TaskId) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.unexpected_cancel_auto_resume.get(task_id).copied())
+            == Some(AutoResumePhase::Used)
+    }
+
+    pub(crate) fn clear_unexpected_cancel_auto_resume(&self, task_id: &TaskId) {
+        if let Ok(mut live) = self.live.lock() {
+            live.unexpected_cancel_auto_resume.remove(task_id);
+        }
+    }
+
+    /// On the first unrequested `AcpUnexpectedCancel` (non-429) of an active
+    /// `Working` delegated sub-task, hold `Working` and spawn a single
+    /// automatic same-session continuation (`1/1`) after the ACP driver
+    /// finishes recycling/parking the cancelled process.
+    pub(crate) async fn claim_or_hold_unexpected_cancel_auto_resume(
+        &self,
+        state: &AppState,
+        task: &Task,
+        asid: &str,
+        error: Option<&AgentErrorInfo>,
+    ) -> bool {
+        let Some(err) = error else {
+            return false;
+        };
+        if err.name != "AcpUnexpectedCancel" || err.status == Some(429) {
+            return false;
+        }
+        if task.state != TaskState::Working
+            || (task.origin != TaskOrigin::Mcp && !self.is_delegated_subtask(state, task).await)
+        {
+            return false;
+        }
+        if let Some((_, row, replaced)) = self.attempt_of(task, asid).await {
+            if replaced || row.ended_ms.is_some() || row.end_requested.is_some() {
+                return false;
+            }
+        }
+        let agent_id = match &task.binding {
+            TaskBinding::AgentSession {
+                agent_id,
+                asid: bound_asid,
+            } if bound_asid == asid => agent_id.clone(),
+            _ => return false,
+        };
+        {
+            let Ok(mut live) = self.live.lock() else {
+                return false;
+            };
+            match live.unexpected_cancel_auto_resume.get(&task.id).copied() {
+                Some(AutoResumePhase::InFlight) => return true,
+                Some(AutoResumePhase::Used) => return false,
+                None => {
+                    live.unexpected_cancel_auto_resume
+                        .insert(task.id.clone(), AutoResumePhase::InFlight);
+                }
+            }
+        }
+
+        let state_clone = state.clone();
+        let task_id = task.id.clone();
+        let asid_owned = asid.to_owned();
+        let original_err = err.clone();
+        self.note_progress(
+            state,
+            &task_id,
+            "Auto-resuming interrupted turn in same session (1/1) after unrequested cancel",
+        )
+        .await;
+        tokio::spawn(async move {
+            let resume_outcome = tokio::time::timeout(Duration::from_secs(30), async {
+                let manager = state_clone
+                    .agent_runtime
+                    .manager_for_agent(&agent_id)
+                    .await
+                    .ok_or_else(|| format!("agent `{agent_id}` is unavailable"))?;
+                manager
+                    .agent()
+                    .prepare_selected_session(&asid_owned)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let Some(current) = state_clone.tasks.task(&task_id).await.ok().flatten() else {
+                    return Ok::<bool, String>(false);
+                };
+                if current.state != TaskState::Working {
+                    return Ok(false);
+                }
+                if let Some((_, row, replaced)) =
+                    state_clone.tasks.attempt_of(&current, &asid_owned).await
+                {
+                    if replaced || row.ended_ms.is_some() || row.end_requested.is_some() {
+                        return Ok(false);
+                    }
+                }
+                let display = "[Muqun automatic recovery (1/1): continuing interrupted turn]";
+                let wire = "[Muqun automatic recovery (1/1): your previous turn ended unexpectedly with stopReason=cancelled without a stop request. Continue the assigned task from your current progress in this conversation, verify any partial changes, and call tasks.complete (outcome \"done\" or \"blocked\") when finished.]";
+                let sid = AgentSessionId(asid_owned.clone());
+                manager
+                    .prompts()
+                    .send_prompt_with_display(&sid, wire, display, &[], None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            })
+            .await;
+
+            if let Ok(mut live) = state_clone.tasks.live.lock() {
+                live.unexpected_cancel_auto_resume
+                    .insert(task_id.clone(), AutoResumePhase::Used);
+            }
+
+            let err_detail = match resume_outcome {
+                Ok(Ok(true)) => {
+                    state_clone.tasks.on_turn_sent(&task_id).await;
+                    None
+                }
+                Ok(Ok(false)) => None,
+                Ok(Err(e)) => Some(e),
+                Err(_) => Some("timed out after 30s waiting to reopen session".to_owned()),
+            };
+            if let Some(resume_err) = err_detail {
+                let Some(current) = state_clone.tasks.task(&task_id).await.ok().flatten() else {
+                    return;
+                };
+                if current.state != TaskState::Working {
+                    return;
+                }
+                let combined_err = AgentErrorInfo {
+                    name: original_err.name.clone(),
+                    message: format!(
+                        "{}; automatic same-session resume (1/1) failed: {resume_err}",
+                        original_err.message
+                    ),
+                    status: original_err.status,
+                    retry_after_ms: original_err.retry_after_ms,
+                };
+                let to = match state_clone
+                    .tasks
+                    .on_session_end(
+                        &state_clone,
+                        &current,
+                        &asid_owned,
+                        super::attempts::SessionEnd::Failed(Some(&combined_err)),
+                    )
+                    .await
+                {
+                    Some(to) if to.to != current.state => to,
+                    Some(_) => return,
+                    None => match state_clone
+                        .agent_runtime
+                        .manager_for_session(&asid_owned)
+                        .await
+                    {
+                        Some(manager) => {
+                            failed_change(&manager, &current, Some(&combined_err)).await
+                        }
+                        None => failed(
+                            session_failure(None, Some(&combined_err), &asid_owned, 0).await,
+                            Some(combined_err),
+                        ),
+                    },
+                };
+                if let Ok(now) = state_clone
+                    .tasks
+                    .settle(&current, sourced(to, FOLLOWER))
+                    .await
+                {
+                    if matches!(now.state, TaskState::Failed | TaskState::IdleUnconfirmed) {
+                        state_clone
+                            .tasks
+                            .ensure_interrupted_handoff_report(&state_clone, &now)
+                            .await;
+                    }
+                }
+            }
+        });
+        true
     }
 
     pub(crate) fn mark_task_session(&self, asid: &str) {
@@ -2237,6 +2576,15 @@ impl TaskService {
             return None;
         }
         let first = &rows[0];
+        let switched_executor = rows.iter().skip(1).any(|r| {
+            r.agent != first.agent
+                || r.model != first.model
+                || r.variant != first.variant
+                || r.machine != first.machine
+        });
+        if !switched_executor {
+            return None;
+        }
         let current = rows.last()?;
         Some(json!({
             "attempts_count": rows.len(),
@@ -3272,18 +3620,31 @@ impl TaskService {
                     }
                     turn_end(&turn_timeline(&manager, asid, &task).await)
                 }
-                Step::Failed(error) => match self
-                    .on_session_end(
-                        state,
-                        &task,
-                        asid,
-                        super::attempts::SessionEnd::Failed(error.as_ref()),
-                    )
-                    .await
-                {
-                    Some(to) => to,
-                    None => failed_change(&manager, &task, error.as_ref()).await,
-                },
+                Step::Failed(error) => {
+                    if self
+                        .claim_or_hold_unexpected_cancel_auto_resume(
+                            state,
+                            &task,
+                            asid,
+                            error.as_ref(),
+                        )
+                        .await
+                    {
+                        continue;
+                    }
+                    match self
+                        .on_session_end(
+                            state,
+                            &task,
+                            asid,
+                            super::attempts::SessionEnd::Failed(error.as_ref()),
+                        )
+                        .await
+                    {
+                        Some(to) => to,
+                        None => failed_change(&manager, &task, error.as_ref()).await,
+                    }
+                }
                 Step::Permission {
                     action,
                     tool,
@@ -3744,6 +4105,7 @@ impl TaskService {
     /// `suppress_notice_for` immediately upon state transition (before
     /// `stop_work` runs) so the background notice ticker never wakes the
     /// session that issued `tasks.cancel` itself.
+    #[allow(dead_code)]
     pub(crate) async fn cancel_authorized_with_caller(
         &self,
         state: &AppState,
@@ -3752,9 +4114,23 @@ impl TaskService {
         suppress_notice_for: Option<&NoticeTarget>,
     ) -> Result<TaskView, TaskError> {
         Ok(self
-            .cancel_authorized_stopping(state, by, task, None, suppress_notice_for)
+            .cancel_authorized_detailed(state, by, task, suppress_notice_for)
             .await?
-            .0)
+            .view)
+    }
+
+    /// Cancel a verified task (or stop any lingering session runtime / queued
+    /// inbox work on an already-terminal task) and return an honest report of
+    /// whether active work was stopped.
+    pub(crate) async fn cancel_authorized_detailed(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        task: Task,
+        suppress_notice_for: Option<&NoticeTarget>,
+    ) -> Result<CancelOutcome, TaskError> {
+        self.cancel_authorized_stopping_detailed(state, by, task, None, suppress_notice_for)
+            .await
     }
 
     async fn cancel_authorized_stopping(
@@ -3765,13 +4141,57 @@ impl TaskService {
         override_reason: Option<(&str, &str)>,
         suppress_notice_for: Option<&NoticeTarget>,
     ) -> Result<(TaskView, Result<(), String>), TaskError> {
+        let outcome = self
+            .cancel_authorized_stopping_detailed(
+                state,
+                by,
+                task,
+                override_reason,
+                suppress_notice_for,
+            )
+            .await?;
+        Ok((outcome.view, outcome.stop.map(|_| ())))
+    }
+
+    async fn cancel_authorized_stopping_detailed(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        task: Task,
+        override_reason: Option<(&str, &str)>,
+        suppress_notice_for: Option<&NoticeTarget>,
+    ) -> Result<CancelOutcome, TaskError> {
+        let previous_state = task.state;
         if task.kind == TaskKind::Command {
             if let Some(ref name) = task.label {
                 self.disable_resident_command(&task.created_by, name).await;
             }
         }
         if task.state.is_terminal() {
-            return Ok((self.ended_as_seen(state, by, &task).await, Ok(())));
+            let stop_res = self.stop_work_detailed(state, &task, true).await;
+            let (stop, session_released, cleared_inbox_items) = match stop_res {
+                Ok((kind, detail)) => (
+                    Ok(kind),
+                    detail.session_released,
+                    detail.cleared_inbox_items,
+                ),
+                Err(err) => {
+                    tracing::warn!(
+                        task = %task.id.0,
+                        error = %err,
+                        "a terminal task's lingering session runtime was not stopped"
+                    );
+                    (Err(err), false, 0)
+                }
+            };
+            return Ok(CancelOutcome {
+                view: self.ended_as_seen(state, by, &task).await,
+                was_already_terminal: true,
+                previous_state,
+                stop,
+                session_released,
+                cleared_inbox_items,
+            });
         }
         let suppress_self_notice = match suppress_notice_for {
             Some(caller) => self.notice_of(&task.id).await.as_ref() == Some(caller),
@@ -3813,26 +4233,59 @@ impl TaskService {
                 self.pay_revocations(state).await;
                 cancelled
             }
-            // It ended meanwhile: that is the answer, nothing to interrupt.
+            // It ended meanwhile: still check whether its bound session runtime
+            // is running so the caller can stop a runaway post-failure process.
             Err(error) => {
                 return match self.store.get(&task.id).await? {
                     Some(ended) if ended.state.is_terminal() => {
-                        Ok((self.ended_as_seen(state, by, &ended).await, Ok(())))
+                        let ended_state = ended.state;
+                        let stop_res = self.stop_work_detailed(state, &ended, true).await;
+                        let (stop, session_released, cleared_inbox_items) = match stop_res {
+                            Ok((kind, detail)) => (
+                                Ok(kind),
+                                detail.session_released,
+                                detail.cleared_inbox_items,
+                            ),
+                            Err(err) => (Err(err), false, 0),
+                        };
+                        Ok(CancelOutcome {
+                            view: self.ended_as_seen(state, by, &ended).await,
+                            was_already_terminal: true,
+                            previous_state: ended_state,
+                            stop,
+                            session_released,
+                            cleared_inbox_items,
+                        })
                     }
                     _ => Err(error.into()),
                 }
             }
         };
         // Then what runs is asked to stop, bounded; a failure is owed.
-        let stopped = self.stop_work(state, &cancelled).await;
-        if let Err(error) = &stopped {
-            tracing::warn!(task = %task.id.0, %error, "a cancelled task's work was not stopped");
-        }
+        let stop_res = self.stop_work_detailed(state, &cancelled, false).await;
+        let (stop, session_released, cleared_inbox_items) = match stop_res {
+            Ok((kind, detail)) => (
+                Ok(kind),
+                detail.session_released,
+                detail.cleared_inbox_items,
+            ),
+            Err(error) => {
+                tracing::warn!(task = %task.id.0, %error, "a cancelled task's work was not stopped");
+                (Err(error), false, 0)
+            }
+        };
         let view = self.present(&cancelled).await;
         // A Lead that cancelled its own Bot knows how it ended: its run
         // hears of it, as of a wait that returned it.
         crate::orchestration::kernel::feed::waited(state, by, &view).await;
-        Ok((view, stopped))
+        Ok(CancelOutcome {
+            view,
+            was_already_terminal: false,
+            previous_state,
+            stop,
+            session_released,
+            cleared_inbox_items,
+        })
     }
 
     /// A cancel that found `task` ended answers it as it ended; a Lead that
@@ -3849,28 +4302,50 @@ impl TaskService {
     /// then is no failure: the stop goes on, detached, up to [`STOP_LIMIT`],
     /// and is owed if it fails there.
     pub(crate) async fn stop_work(&self, state: &AppState, task: &Task) -> Result<(), String> {
+        self.stop_work_detailed(state, task, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn stop_work_detailed(
+        &self,
+        state: &AppState,
+        task: &Task,
+        was_already_terminal: bool,
+    ) -> Result<(CancelStopKind, TaskStopDetail), String> {
         let work = tokio::spawn({
             let (state, task) = (state.clone(), task.clone());
             async move {
-                let stopped = tokio::time::timeout(STOP_LIMIT, work_stopped(&state, &task))
-                    .await
-                    .unwrap_or_else(|_| Err("the stop had no answer".into()));
+                let stopped = tokio::time::timeout(
+                    STOP_LIMIT,
+                    work_stopped_detailed(&state, &task, was_already_terminal),
+                )
+                .await
+                .unwrap_or_else(|_| Err("the stop had no answer".into()));
                 match &stopped {
-                    Ok(()) => state.tasks.stop_paid(&task.id),
+                    Ok(_) => state.tasks.stop_paid(&task.id),
                     Err(_) => state.tasks.owe_stop(&task),
                 }
                 stopped
             }
         });
         match tokio::time::timeout(CANCEL_INTERRUPT_BOUND, work).await {
-            Ok(Ok(stopped)) => stopped,
+            Ok(Ok(Ok(detail))) => {
+                let kind = if detail.did_anything() {
+                    CancelStopKind::Stopped
+                } else {
+                    CancelStopKind::NothingRunning
+                };
+                Ok((kind, detail))
+            }
+            Ok(Ok(Err(error))) => Err(error),
             Ok(Err(error)) => {
                 self.owe_stop(task);
                 Err(format!("the stop did not run ({error})"))
             }
             Err(_) => {
                 tracing::warn!(task = %task.id.0, "a stop had no answer in time; it goes on");
-                Ok(())
+                Ok((CancelStopKind::StoppingAsync, TaskStopDetail::default()))
             }
         }
     }
@@ -4356,7 +4831,7 @@ impl TaskService {
                     } else {
                         clean.to_owned()
                     };
-                    manager
+                    let mut send_result = manager
                         .prompts()
                         .send_prompt_with_display(
                             &session_id,
@@ -4365,8 +4840,50 @@ impl TaskService {
                             &[],
                             Some(delivery_mode),
                         )
-                        .await
-                        .map_err(TaskError::from)?;
+                        .await;
+                    if matches!(
+                        send_result,
+                        Err(crate::agents::ports::agent::AgentError::OpenRequired(_))
+                    ) {
+                        send_result = match manager.agent().prepare_selected_session(asid).await {
+                            Ok(()) => {
+                                manager
+                                    .prompts()
+                                    .send_prompt_with_display(
+                                        &session_id,
+                                        &wire_prompt,
+                                        clean,
+                                        &[],
+                                        Some(delivery_mode),
+                                    )
+                                    .await
+                            }
+                            Err(prepare_err) => Err(prepare_err),
+                        };
+                    }
+                    if let Err(err) = send_result {
+                        if task.state == TaskState::Working
+                            && !manager
+                                .sessions()
+                                .get_session(asid)
+                                .await
+                                .is_ok_and(|info| is_running(info.status))
+                        {
+                            let _ = self
+                                .settle(
+                                    &task,
+                                    TaskChange {
+                                        to: TaskState::Failed,
+                                        source: "tasks_send".into(),
+                                        summary: Some(err.to_string()),
+                                        note: Some(err.to_string()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                        }
+                        return Err(TaskError::from(err));
+                    }
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
                     self.on_turn_sent(&task.id).await;
                     let effective_delivery_state = if task.state == TaskState::Waiting {
@@ -4620,15 +5137,13 @@ impl TaskService {
                         .prompts()
                         .send_prompt_with_display(&session_id, &wire_prompt, clean, &[], None)
                         .await;
-                    if was_terminal
-                        && matches!(
-                            send_result,
-                            Err(crate::agents::ports::agent::AgentError::OpenRequired(_))
-                        )
-                    {
-                        // Reopening an already-settled task explicitly starts a new
-                        // turn after the failure was recorded; prepare the dormant
-                        // session once before delivering the follow-up prompt.
+                    if matches!(
+                        send_result,
+                        Err(crate::agents::ports::agent::AgentError::OpenRequired(_))
+                    ) {
+                        // Prepare a dormant or unexpectedly exited session once
+                        // before delivering the follow-up prompt, regardless of
+                        // whether the task was terminal or paused (`IdleUnconfirmed`).
                         send_result = match manager.agent().prepare_selected_session(asid).await {
                             Ok(()) => {
                                 manager
@@ -4660,6 +5175,25 @@ impl TaskService {
                                     TaskChange {
                                         to: TaskState::Failed,
                                         source: "tasks_send".into(),
+                                        note: Some(err.to_string()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                        } else if !was_terminal {
+                            let rollback_to = if task.state == TaskState::IdleUnconfirmed {
+                                TaskState::IdleUnconfirmed
+                            } else {
+                                TaskState::Failed
+                            };
+                            let _ = self
+                                .move_to(
+                                    &reopened.id,
+                                    TaskChange {
+                                        to: rollback_to,
+                                        source: "tasks_send".into(),
+                                        summary: (rollback_to == TaskState::Failed)
+                                            .then(|| err.to_string()),
                                         note: Some(err.to_string()),
                                         ..Default::default()
                                     },
@@ -4843,7 +5377,18 @@ impl TaskService {
                 ChildCounts::default()
             }
         };
+        let bot_counts = self
+            .store
+            .delegation_child_counts(vec![task.id.clone()])
+            .await
+            .ok()
+            .and_then(|mut map| map.remove(&task.id))
+            .unwrap_or_default();
         let mut view = self.presented(task, counts);
+        view.bot_children = bot_counts;
+        if let Some(NoticeTarget::Session { asid, .. }) = self.notice_of(&task.id).await {
+            view.source_asid = Some(asid);
+        }
         // The model its session runs, as far as this computer knows: the
         // one it started the session's attempt with, or the one the
         // computer over there reported for a mirror.
@@ -4951,12 +5496,34 @@ impl TaskService {
         if tasks.is_empty() {
             return Ok(Vec::new());
         }
-        let ids = tasks.iter().map(|task| task.id.clone()).collect();
-        let counts = self.store.child_counts(ids).await?;
+        let ids: Vec<TaskId> = tasks.iter().map(|task| task.id.clone()).collect();
+        let counts = self.store.child_counts(ids.clone()).await?;
+        let bot_counts = self
+            .store
+            .delegation_child_counts(ids.clone())
+            .await
+            .unwrap_or_default();
+        let notices = self.store.notices_of(ids).await.unwrap_or_default();
         Ok(tasks
             .iter()
-            .map(|task| self.presented(task, counts.get(&task.id).copied().unwrap_or_default()))
+            .map(|task| {
+                let mut view =
+                    self.presented(task, counts.get(&task.id).copied().unwrap_or_default());
+                view.bot_children = bot_counts.get(&task.id).copied().unwrap_or_default();
+                if let Some(NoticeTarget::Session { asid, .. }) = notices.get(&task.id) {
+                    view.source_asid = Some(asid.clone());
+                }
+                view
+            })
             .collect())
+    }
+
+    /// Republish a task's current view on `task_events` after non-transition
+    /// metadata (such as `task_notices` source session linkage) is attached.
+    pub(crate) async fn republish_id(&self, id: &TaskId) {
+        if let Ok(Some(task)) = self.store.get(id).await {
+            self.republish(&task).await;
+        }
     }
 
     pub(crate) fn view(task: &Task, children: ChildCounts) -> TaskView {
@@ -4996,11 +5563,13 @@ impl TaskService {
             reopened_ms: task.reopened_ms,
             reopen_count: task.reopen_count,
             parent_task_id: task.parent.as_ref().map(|id| id.0.clone()),
+            source_asid: None,
             origin: task.origin,
             label: label.map(str::to_owned),
             title: marker::title(label, None, &task.goal),
             requested_by,
             children,
+            bot_children: ChildCounts::default(),
             progress: None,
             progress_updated_ms: None,
             peer_reachable: None,
@@ -5143,8 +5712,14 @@ impl TaskService {
                     | AgentSessionStatus::Failed
                     | AgentSessionStatus::Interrupted,
                 ..
-            }
-            | AgentDomainEvent::PermissionPending { asid, .. }
+            } => asid,
+            AgentDomainEvent::StatusChanged {
+                asid,
+                status: AgentSessionStatus::Unknown,
+                error: Some(err),
+                ..
+            } if err.name == "AcpDisconnected" => asid,
+            AgentDomainEvent::PermissionPending { asid, .. }
             | AgentDomainEvent::FormPending { asid, .. }
             | AgentDomainEvent::PermissionResolved { asid, .. }
             | AgentDomainEvent::FormResolved { asid, .. } => asid,
@@ -5214,25 +5789,50 @@ impl TaskService {
                     None => asking(&title),
                 }
             }
-            Step::Failed(error) => match self
-                .on_session_end(
-                    state,
-                    &task,
-                    &asid.0,
-                    super::attempts::SessionEnd::Failed(error.as_ref()),
-                )
-                .await
-            {
-                Some(to) if to.to != task.state => to,
-                Some(_) => return false,
-                None => match state.agent_runtime.manager_for_session(&asid.0).await {
-                    Some(manager) => failed_change(&manager, &task, error.as_ref()).await,
-                    None => failed(
-                        session_failure(None, error.as_ref(), &asid.0, 0).await,
-                        error,
-                    ),
-                },
-            },
+            Step::Failed(error) => {
+                if error.as_ref().is_some_and(|e| e.name == "AcpDisconnected") {
+                    let blocked = task.state == TaskState::Waiting
+                        && self.blocked_at(&task.id).await.is_some();
+                    let active_or_prompt_waiting = matches!(
+                        task.state,
+                        TaskState::Queued | TaskState::Dispatching | TaskState::Working
+                    ) || (task.state == TaskState::Waiting
+                        && !blocked);
+                    if !active_or_prompt_waiting {
+                        return false;
+                    }
+                }
+                if self
+                    .claim_or_hold_unexpected_cancel_auto_resume(
+                        state,
+                        &task,
+                        &asid.0,
+                        error.as_ref(),
+                    )
+                    .await
+                {
+                    return false;
+                }
+                match self
+                    .on_session_end(
+                        state,
+                        &task,
+                        &asid.0,
+                        super::attempts::SessionEnd::Failed(error.as_ref()),
+                    )
+                    .await
+                {
+                    Some(to) if to.to != task.state => to,
+                    Some(_) => return false,
+                    None => match state.agent_runtime.manager_for_session(&asid.0).await {
+                        Some(manager) => failed_change(&manager, &task, error.as_ref()).await,
+                        None => failed(
+                            session_failure(None, error.as_ref(), &asid.0, 0).await,
+                            error,
+                        ),
+                    },
+                }
+            }
             Step::Interrupted => match self
                 .on_session_end(
                     state,
@@ -5989,6 +6589,19 @@ impl TaskService {
         self.open_task_for(asid).await.is_some()
     }
 
+    /// Whether an open task *other than* `except` is bound to agent session `asid`.
+    pub(crate) async fn has_other_open_task_on_session(&self, asid: &str, except: &TaskId) -> bool {
+        self.store
+            .list(TaskFilter {
+                asid: Some(asid.to_owned()),
+                states: Some(OPEN_STATES.to_vec()),
+                limit: 20,
+                ..Default::default()
+            })
+            .await
+            .is_ok_and(|tasks| tasks.iter().any(|t| &t.id != except))
+    }
+
     /// Active running (`Queued | Dispatching | Working`) task id bound to `asid`, if any.
     pub(crate) async fn running_task_for_session(&self, asid: &str) -> Option<TaskId> {
         self.open_task_for(asid)
@@ -6143,6 +6756,60 @@ impl TaskService {
             }
         }
         self.finish(id, to).await
+    }
+
+    /// Merge and persist `incoming` verification/files metadata onto a Shepherd
+    /// Lead task `id` (`tasks.result_json`) without transitioning `id`'s state
+    /// or closing the Lead session.
+    pub(crate) async fn record_lead_work_result(
+        &self,
+        id: &TaskId,
+        incoming: &crate::orchestration::kernel::types::WorkResult,
+    ) -> Result<crate::orchestration::kernel::types::WorkResult, TaskError> {
+        let mut merged = self.result_of(id).await.ok().flatten().unwrap_or_default();
+        for file in &incoming.files {
+            if !merged.files.contains(file) && merged.files.len() < 100 {
+                merged.files.push(file.clone());
+            }
+        }
+        let norm_cmd = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        for claim in &incoming.verification {
+            let key = norm_cmd(&claim.command);
+            merged
+                .verification
+                .retain(|existing| norm_cmd(&existing.command) != key);
+            merged.verification.push(claim.clone());
+        }
+        if merged.verification.len() > 16 {
+            let drop_count = merged.verification.len() - 16;
+            merged.verification.drain(0..drop_count);
+        }
+        if !incoming.open_issues.is_empty() {
+            merged.open_issues = incoming.open_issues.clone();
+        }
+        if incoming.review.is_some() {
+            merged.review = incoming.review.clone();
+        }
+        let json =
+            serde_json::to_string(&merged).map_err(|error| TaskError::Store(error.into()))?;
+        let sql = self
+            .store
+            .sqlite()
+            .ok_or_else(|| TaskError::Store(anyhow::anyhow!("the task store keeps no results")))?;
+        let id_str = id.0.clone();
+        sql.call(move |c| {
+            let changed = c.execute(
+                "UPDATE tasks SET result_json = ?2 WHERE id = ?1",
+                rusqlite::params![id_str, json],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| TaskError::NotFound)?;
+        Ok(merged)
     }
 
     /// A sentence naming task `id`'s sub-tasks that have not ended, if any:
@@ -7720,7 +8387,7 @@ pub(crate) async fn workspace_progress_json(
         return None;
     }
     let since_sec = since_ms / 1000;
-    let since_arg = format!("--since=@{since_sec}");
+    let since_arg = format!("--since=@{since_sec} +0000");
     let run_git = |args: Vec<String>| {
         let dir = dir.to_owned();
         async move {
@@ -10555,5 +11222,213 @@ mod tests {
         assert_eq!(progress["uncommitted_files_count"], serde_json::json!(1));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unexpected_cancel_auto_resumes_same_session_once_then_settles_failed_on_second_cancel()
+    {
+        let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+        let open_required = agent.open_required_sessions.clone();
+        let prompts = agent.prompts.clone();
+        let prep_log = Arc::new(Mutex::new(Vec::new()));
+        agent.preparation_log = Some(prep_log.clone());
+        let (state, id) = delegated(agent).await;
+
+        // Simulate recycled ACP process requiring `prepare_selected_session` before the next prompt.
+        open_required.lock().unwrap().insert(ASID.into());
+        let unexpected_cancel = AgentDomainEvent::StatusChanged {
+            asid: AgentSessionId(ASID.into()),
+            status: AgentSessionStatus::Failed,
+            error: Some(AgentErrorInfo {
+                name: "AcpUnexpectedCancel".into(),
+                message: "Grok Build ended its turn with stopReason=cancelled without a stop request from Muqun (stderr_hint=connection_reset)".into(),
+                status: None,
+                retry_after_ms: None,
+            }),
+            seq: 10,
+        };
+
+        // First unrequested cancel holds `Working` and spawns 1/1 same-session auto-resume.
+        assert!(!state.tasks.follow(&state, &unexpected_cancel).await);
+        assert_eq!(
+            state.tasks.get_for_test(&id).await.state,
+            TaskState::Working
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if state.tasks.used_unexpected_cancel_auto_resume(&id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("1/1 auto-resume must complete");
+
+        assert!(
+            prep_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(explicit, s)| *explicit && s == ASID),
+            "prepare_selected_session must reopen same ASID"
+        );
+        assert!(
+            prompts
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|p| p.contains("Muqun automatic recovery (1/1)")),
+            "continuation prompt must be sent to the same session"
+        );
+        assert_eq!(
+            state.tasks.get_for_test(&id).await.state,
+            TaskState::Working
+        );
+
+        // Second unrequested cancel on the same unfinished task must NOT loop; it settles Failed immediately.
+        assert!(state.tasks.follow(&state, &unexpected_cancel).await);
+        let settled = state.tasks.get_for_test(&id).await;
+        assert_eq!(settled.state, TaskState::Failed);
+        assert!(
+            settled
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.contains("stderr_hint=connection_reset")),
+            "expected diagnostic hint in summary, got {:?}",
+            settled.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_disconnected_fails_working_task_and_tasks_send_reopens_open_required_session() {
+        let agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+        let open_required = agent.open_required_sessions.clone();
+        let prompts = agent.prompts.clone();
+        let (state, id) = delegated(agent).await;
+
+        let disconnect = AgentDomainEvent::StatusChanged {
+            asid: AgentSessionId(ASID.into()),
+            status: AgentSessionStatus::Unknown,
+            error: Some(AgentErrorInfo {
+                name: "AcpDisconnected".into(),
+                message: "stdout_closed; prompt delivery will not be retried".into(),
+                status: None,
+                retry_after_ms: None,
+            }),
+            seq: 20,
+        };
+
+        // 1. Mid-turn `AcpDisconnected` transitions `Working` -> `Failed` instead of leaving `Working` stuck.
+        assert!(state.tasks.follow(&state, &disconnect).await);
+        assert_eq!(state.tasks.get_for_test(&id).await.state, TaskState::Failed);
+
+        // 2. Follow-up `tasks.send` on `Failed` when the session requires explicit reopen calls `prepare_selected_session` and succeeds.
+        open_required.lock().unwrap().insert(ASID.into());
+        let (reopened_view, delivery) = state
+            .tasks
+            .send_to_task_with_delivery(
+                &state,
+                &assistant("a"),
+                false,
+                &id,
+                "continue part 2",
+                None,
+            )
+            .await
+            .expect("tasks.send on Failed must reopen OpenRequired session");
+        assert_eq!(reopened_view.state, TaskState::Working);
+        assert_eq!(delivery, "started_new_turn");
+        assert!(!open_required.lock().unwrap().contains(ASID));
+
+        // 2b. `tasks.send` while task is `Working` and process became `OpenRequired` also reopens cleanly.
+        open_required.lock().unwrap().insert(ASID.into());
+        let (working_view, _) = state
+            .tasks
+            .send_to_task_with_delivery(
+                &state,
+                &assistant("a"),
+                false,
+                &id,
+                "nudge active work",
+                None,
+            )
+            .await
+            .expect("tasks.send on Working must reopen OpenRequired session");
+        assert_eq!(working_view.state, TaskState::Working);
+        assert!(!open_required.lock().unwrap().contains(ASID));
+
+        // 3. Once a turn is paused at `IdleUnconfirmed`, an idle process exit leaves `IdleUnconfirmed`
+        // intact, and a subsequent `tasks.send` also reopens cleanly!
+        state
+            .tasks
+            .move_to(&id, change(TaskState::IdleUnconfirmed))
+            .await
+            .unwrap();
+        assert!(!state.tasks.follow(&state, &disconnect).await);
+        assert_eq!(
+            state.tasks.get_for_test(&id).await.state,
+            TaskState::IdleUnconfirmed
+        );
+
+        open_required.lock().unwrap().insert(ASID.into());
+        let (resumed_idle, _) = state
+            .tasks
+            .send_to_task_with_delivery(
+                &state,
+                &assistant("a"),
+                false,
+                &id,
+                "continue part 3",
+                None,
+            )
+            .await
+            .expect("tasks.send on IdleUnconfirmed must reopen OpenRequired session");
+        assert_eq!(resumed_idle.state, TaskState::Working);
+        assert!(prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("continue part 3")));
+
+        // 4. `task_failover_json` omits bogus same-executor reopen notes (`grok -> grok`)
+        // while reporting genuine executor failovers (`grok -> antigravity`).
+        let failover_id = TaskId("t_failover_check".into());
+        let sql = state.tasks.sql().unwrap();
+        let tid = failover_id.0.clone();
+        sql.call(move |c| {
+            c.execute(
+                "INSERT INTO task_attempts(task_id, n, agent, model, asid, started_ms, ended_ms, end_reason) \
+                 VALUES (?1, 1, 'grok', 'grok/default', 's_same', 100, 200, 'failed'), \
+                        (?1, 2, 'grok', 'grok/default', 's_same', 201, NULL, NULL)",
+                rusqlite::params![tid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            state.tasks.task_failover_json(&failover_id).await.is_none(),
+            "in-place reopen on identical executor must not emit bogus switch metadata"
+        );
+        let tid2 = failover_id.0.clone();
+        sql.call(move |c| {
+            c.execute(
+                "INSERT INTO task_attempts(task_id, n, agent, model, asid, started_ms) \
+                 VALUES (?1, 3, 'antigravity', 'google/gemini-3-pro', 's_next', 300)",
+                rusqlite::params![tid2],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let failover = state
+            .tasks
+            .task_failover_json(&failover_id)
+            .await
+            .expect("genuine executor switch must report failover metadata");
+        assert_eq!(failover["initial_agent"], "grok");
+        assert_eq!(failover["current_agent"], "antigravity");
     }
 }

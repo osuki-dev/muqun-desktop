@@ -781,7 +781,9 @@ pub fn file_chips(cx: &Tcx, item: &TimelineItem) -> Option<El> {
                 .role("button")
                 .label(format!("{}: {label}", cx.t("Open file")))
                 .help(file.src)
-                .on_press(move |s: &mut UiState| s.open_timeline_file(&open_src)),
+                .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+                    s.open_timeline_file_with(&open_src, None, super::prefer_source_mods(tx));
+                }),
         );
     }
     Some(wrap)
@@ -1008,7 +1010,9 @@ pub fn tool_media_preview(
             .role("button")
             .label(format!("{}: {}", cx.t("Open file"), file.name))
             .help(file.src)
-            .on_press(move |s: &mut UiState| s.open_timeline_file(&open_src));
+            .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+                s.open_timeline_file_with(&open_src, None, super::prefer_source_mods(tx));
+            });
         stack = stack.child(file_card);
         any = true;
     }

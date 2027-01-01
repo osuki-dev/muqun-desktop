@@ -142,6 +142,10 @@ impl FileKind {
         matches!(self, Self::Text(_) | Self::Markdown)
     }
 
+    pub fn is_html(self) -> bool {
+        matches!(self, Self::Text(Some("html")))
+    }
+
     /// Formats whose normal editing/playback experience belongs to the OS handler.
     pub fn opens_in_system(self) -> bool {
         matches!(self, Self::Video | Self::Audio | Self::Pdf | Self::Office)
@@ -180,6 +184,7 @@ pub fn kind_of(path: &Path, mime: Option<&str>) -> FileKind {
             FileKind::Office
         }
         Some("text/markdown") => FileKind::Markdown,
+        Some("text/html" | "application/xhtml+xml") => FileKind::Text(Some("html")),
         Some(m) if m.starts_with("text/") || m == "application/json" => FileKind::Text(None),
         _ => FileKind::Other,
     }
@@ -207,8 +212,8 @@ fn kind_by_extension(name: &str, ext: &str) -> Option<FileKind> {
         "swift" => code("swift"),
         "sh" | "bash" | "zsh" | "fish" => code("shell"),
         "sql" => code("sql"),
-        "html" | "htm" => code("html"),
-        "xml" | "plist" | "xhtml" => code("xml"),
+        "html" | "htm" | "xhtml" => code("html"),
+        "xml" | "plist" => code("xml"),
         "css" | "scss" => code("css"),
         "yaml" | "yml" => code("yaml"),
         "diff" | "patch" => code("diff"),
@@ -354,8 +359,15 @@ mod tests {
 
     #[test]
     fn files_are_drawn_by_what_they_are() {
-        let cases: [(&str, Option<&str>, FileKind); 9] = [
+        let cases: [(&str, Option<&str>, FileKind); 12] = [
             ("src/main.rs", None, FileKind::Text(Some("rust"))),
+            ("preview.html", None, FileKind::Text(Some("html"))),
+            ("page.xhtml", None, FileKind::Text(Some("html"))),
+            (
+                "preview",
+                Some("text/html; charset=utf-8"),
+                FileKind::Text(Some("html")),
+            ),
             ("README.md", None, FileKind::Markdown),
             ("Shot.PNG", None, FileKind::Image),
             ("clip.mov", None, FileKind::Video),
@@ -368,6 +380,8 @@ mod tests {
         for (name, mime, want) in cases {
             assert_eq!(kind_of(Path::new(name), mime), want, "{name}");
         }
+        assert!(FileKind::Text(Some("html")).is_html());
+        assert!(!FileKind::Text(Some("rust")).is_html());
     }
 
     #[test]

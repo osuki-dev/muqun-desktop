@@ -123,12 +123,80 @@ pub fn collapse_skill_blocks_to_markdown(text: &str, workspace_cwd: Option<&str>
     })
 }
 
-/// Collapse both raw `<skill ...>...</skill>` blocks and already-collapsed
+/// Collapse both raw `<skill ...>...</skill>` blocks (including provider-truncated
+/// `<skill name="..." ...` title prefixes) and already-collapsed
 /// `[$<name>](file:///...)` skill Markdown links into plain `$<name>` tokens,
 /// suitable for session titles, clipboard copy, and previews.
 pub fn collapse_skill_blocks_to_plain(text: &str) -> String {
     let without_xml = collapse_skill_blocks_with(text, |block| format!("${}", block.name));
-    collapse_skill_links_to_plain(&without_xml)
+    let without_links = collapse_skill_links_to_plain(&without_xml);
+    collapse_truncated_skill_tag_tail(&without_links)
+}
+
+/// Collapse an unclosed `<skill ...` or `<skill_content ...` tag truncated mid-attribute
+/// at the end of `text` (for example by an external 80-char session title generator)
+/// once its `name="..."` or `id="..."` attribute is already complete.
+fn collapse_truncated_skill_tag_tail(text: &str) -> String {
+    if !contains_ascii_ignore_case(text, "<skill") {
+        return text.to_owned();
+    }
+    let Some(tag_idx) = text.rfind('<') else {
+        return text.to_owned();
+    };
+    let tail = &text[tag_idx..];
+    if tail.contains('>') {
+        return text.to_owned();
+    }
+    let tag_len = if tail.len() > 14
+        && tail[..14].eq_ignore_ascii_case("<skill_content")
+        && tail.as_bytes()[14].is_ascii_whitespace()
+    {
+        14
+    } else if tail.len() > 6
+        && tail[..6].eq_ignore_ascii_case("<skill")
+        && tail.as_bytes()[6].is_ascii_whitespace()
+    {
+        6
+    } else {
+        return text.to_owned();
+    };
+    let attrs = &tail[tag_len..];
+    for attr_key in ["name=", "id="] {
+        if let Some(pos) = attrs.to_ascii_lowercase().find(attr_key) {
+            let before = if pos == 0 {
+                b' '
+            } else {
+                attrs.as_bytes()[pos - 1]
+            };
+            if !before.is_ascii_whitespace() {
+                continue;
+            }
+            let after_eq = attrs[pos + attr_key.len()..].trim_start();
+            let Some(quote) = after_eq.as_bytes().first().copied() else {
+                continue;
+            };
+            if quote != b'"' && quote != b'\'' {
+                continue;
+            }
+            let rest = &after_eq[1..];
+            if let Some(end_q) = rest.find(quote as char) {
+                let raw_name = unescape_xml_attr(&rest[..end_q]);
+                let clean = raw_name
+                    .trim()
+                    .strip_prefix('$')
+                    .unwrap_or(raw_name.trim())
+                    .trim();
+                if is_valid_skill_id(clean) {
+                    let mut out = String::with_capacity(tag_idx + clean.len() + 1);
+                    out.push_str(&text[..tag_idx]);
+                    out.push('$');
+                    out.push_str(clean);
+                    return out;
+                }
+            }
+        }
+    }
+    text.to_owned()
 }
 
 /// True when a Markdown link represents a local skill file pill:
@@ -265,6 +333,248 @@ pub fn link_catalog_skill_mentions(text: &str, skill_locations: &[(String, Strin
         out
     } else {
         text.to_owned()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedPromptSkill {
+    name: String,
+    location: Option<String>,
+    body: String,
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn collect_dollar_id_candidates(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if let Some(&first) = bytes.get(i + 1) {
+                if first.is_ascii_alphanumeric() {
+                    let mut end = i + 2;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+                    {
+                        end += 1;
+                    }
+                    let cand = text[i + 1..end].to_ascii_lowercase();
+                    if !out.contains(&cand) {
+                        out.push(cand);
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// One preloaded user-facing Gateway skill available for `$skill` prompt expansion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSkill {
+    pub name: String,
+    pub location: Option<String>,
+    pub content: String,
+}
+
+/// Expand standalone `$<skill-id>` mentions that match the preloaded
+/// user-facing Gateway skills into `<skill ...>...</skill>` blocks for the
+/// wire prompt sent to the agent, while rewriting the visible user message
+/// into clickable `[$<skill-id>](file:///...)` Markdown links.
+///
+/// Only the supplied Gateway skills are expanded; local workspace/home agent
+/// skills and arbitrary `$name` tokens remain untouched. Code fences, inline
+/// code spans, existing Markdown links, and LaTeX math (`$...$` / `$$...$$`)
+/// also remain untouched.
+pub fn expand_prompt_skill_mentions(text: &str, skills: &[PromptSkill]) -> (String, String) {
+    if !text.contains('$') || skills.is_empty() {
+        return (text.to_owned(), text.to_owned());
+    }
+    let candidates = collect_dollar_id_candidates(text);
+    if candidates.is_empty() {
+        return (text.to_owned(), text.to_owned());
+    }
+
+    let mut resolved_map: HashMap<String, ResolvedPromptSkill> = HashMap::new();
+    for cand in candidates {
+        let Some(skill) = skills.iter().find(|skill| {
+            let name = skill
+                .name
+                .trim()
+                .strip_prefix('$')
+                .unwrap_or(skill.name.trim())
+                .trim();
+            name.eq_ignore_ascii_case(&cand)
+        }) else {
+            continue;
+        };
+        let name = skill
+            .name
+            .trim()
+            .strip_prefix('$')
+            .unwrap_or(skill.name.trim())
+            .trim();
+        if name.is_empty() || skill.content.trim().is_empty() {
+            continue;
+        }
+        resolved_map.insert(
+            cand,
+            ResolvedPromptSkill {
+                name: name.to_owned(),
+                location: skill.location.clone(),
+                body: skill.content.clone(),
+            },
+        );
+    }
+
+    if resolved_map.is_empty() {
+        return (text.to_owned(), text.to_owned());
+    }
+
+    let mut lookup: HashMap<String, &str> = HashMap::with_capacity(resolved_map.len());
+    for (key, item) in &resolved_map {
+        lookup.insert(key.clone(), item.location.as_deref().unwrap_or(""));
+    }
+
+    let bytes = text.as_bytes();
+    let mut wire_out = String::with_capacity(text.len() + 512);
+    let mut display_out = String::with_capacity(text.len() + 64);
+    let mut i = 0usize;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut changed = false;
+
+    while i < bytes.len() {
+        if i == 0 || bytes[i - 1] == b'\n' {
+            let line_end = line_end_index(bytes, i);
+            let line = &text[i..line_end];
+            if let Some(updated) = update_fence_state(fence, line) {
+                fence = updated;
+                wire_out.push_str(line);
+                display_out.push_str(line);
+                i = line_end;
+                continue;
+            }
+            if fence.is_some() {
+                wire_out.push_str(line);
+                display_out.push_str(line);
+                i = line_end;
+                continue;
+            }
+        }
+
+        if fence.is_some() {
+            let line_end = line_end_index(bytes, i);
+            let slice = &text[i..line_end];
+            wire_out.push_str(slice);
+            display_out.push_str(slice);
+            i = line_end;
+            continue;
+        }
+
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next_len = char_len_at(text, i + 1);
+            let slice = &text[i..i + 1 + next_len];
+            wire_out.push_str(slice);
+            display_out.push_str(slice);
+            i += 1 + next_len;
+            continue;
+        }
+
+        if bytes[i] == b'`' {
+            let end = scan_inline_code(bytes, i);
+            let slice = &text[i..end];
+            wire_out.push_str(slice);
+            display_out.push_str(slice);
+            i = end;
+            continue;
+        }
+
+        if bytes[i] == b'[' || (bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[')) {
+            let bracket_start = if bytes[i] == b'!' { i + 1 } else { i };
+            if let Some((_, _, link_end)) = parse_markdown_link(text, bracket_start) {
+                let slice = &text[i..link_end];
+                wire_out.push_str(slice);
+                display_out.push_str(slice);
+                i = link_end;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'$') {
+            let end = scan_display_math(bytes, i);
+            let slice = &text[i..end];
+            wire_out.push_str(slice);
+            display_out.push_str(slice);
+            i = end;
+            continue;
+        }
+
+        if bytes[i] == b'$' {
+            let line_end = line_content_end(bytes, i);
+            if let Some((token_end, id, _)) = match_standalone_skill_token(text, i, &lookup) {
+                if !looks_like_inline_math_opener(text, token_end, line_end, &lookup) {
+                    if let Some(resolved) = resolved_map.get(&id.to_ascii_lowercase()) {
+                        let escaped_name = escape_xml_attr(&resolved.name);
+                        match resolved.location.as_deref() {
+                            Some(loc) if !loc.is_empty() => {
+                                let escaped_loc = escape_xml_attr(loc);
+                                wire_out.push_str(&format!(
+                                    "<skill name=\"{escaped_name}\" location=\"{escaped_loc}\">\n{}\n</skill>",
+                                    resolved.body.trim()
+                                ));
+                                display_out.push_str(&format_skill_markdown_link(id, loc));
+                            }
+                            _ => {
+                                wire_out.push_str(&format!(
+                                    "<skill name=\"{escaped_name}\">\n{}\n</skill>",
+                                    resolved.body.trim()
+                                ));
+                                display_out.push_str(&format!("`${id}`"));
+                            }
+                        }
+                        i = token_end;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(math_end) = scan_inline_math_on_line(bytes, i, line_end) {
+                let slice = &text[i..math_end];
+                wire_out.push_str(slice);
+                display_out.push_str(slice);
+                i = math_end;
+                continue;
+            }
+        }
+
+        let len = char_len_at(text, i);
+        let slice = &text[i..i + len];
+        wire_out.push_str(slice);
+        display_out.push_str(slice);
+        i += len;
+    }
+
+    if changed {
+        (wire_out, display_out)
+    } else {
+        (text.to_owned(), text.to_owned())
     }
 }
 
@@ -1154,7 +1464,8 @@ mod tests {
 
     #[test]
     fn collapses_streaming_unclosed_skill_tail_and_standalone_blocks() {
-        let streaming = "<skill name=\"release-checklist\" location=\"/a/SKILL.md\">\n# Partial streamed SKILL.md";
+        let streaming =
+            "<skill name=\"release-checklist\" location=\"/a/SKILL.md\">\n# Partial streamed SKILL.md";
         assert_eq!(
             collapse_skill_blocks_to_markdown(streaming, None),
             "[$release-checklist](file:///a/SKILL.md)"
@@ -1305,12 +1616,12 @@ mod tests {
 
         // LaTeX math must NEVER be touched.
         for untouched in [
-            r"$\text{测量值}-\text{请求总数}$",
+            r"$\text{measured}-\text{requested}$",
             "$x + y$",
             "$x + 1$",
             "$x + 1 $",
             "$$x + y$$",
-            "设基数为 $1$，系数为 $(1+\\text{增长率})$，求 $x + y$",
+            "Let base be $1$, factor be $(1+\\text{growth})$, find $x + y$",
             "`$release-checklist`",
             "```\n$release-checklist\n```",
             "[$release-checklist](file:///home/dev/.agents/skills/release-checklist/SKILL.md)",
@@ -1358,5 +1669,45 @@ mod tests {
         assert_eq!(collapse_skill_blocks_to_markdown(fenced, None), fenced);
         let prose = "Note: Claude prints Base directory for this skill: /tmp/foo";
         assert_eq!(collapse_skill_blocks_to_markdown(prose, None), prose);
+    }
+
+    #[test]
+    fn expands_gateway_prompt_skills_while_preserving_latex_and_roundtripping_collapse() {
+        let temp = tempfile::tempdir().unwrap();
+        let location = temp.path().join("homework-check").join("SKILL.md");
+        let skills = vec![PromptSkill {
+            name: "homework-check".into(),
+            location: Some(location.to_string_lossy().into_owned()),
+            content: "# Homework & Worksheet Review\nCheck each answer in order.".into(),
+        }];
+        let input = "$homework-check Please check question 3 where $x^2 - 5x + 6 = 0$";
+        let (wire, display) = expand_prompt_skill_mentions(input, &skills);
+        assert!(wire.contains("<skill name=\"homework-check\""));
+        assert!(wire.contains("# Homework & Worksheet Review"));
+        assert!(wire.contains("$x^2 - 5x + 6 = 0$"));
+        assert!(display.starts_with("[$homework-check]("));
+        assert!(display.ends_with("Please check question 3 where $x^2 - 5x + 6 = 0$"));
+        assert_eq!(collapse_skill_blocks_to_markdown(&wire, None), display);
+        let truncated_title: String = wire.chars().take(64).collect();
+        assert_eq!(
+            collapse_skill_blocks_to_plain(&truncated_title),
+            "$homework-check"
+        );
+
+        // Only preloaded user-facing Gateway skills expand; arbitrary $tokens stay untouched.
+        let (unchanged_wire, unchanged_display) = expand_prompt_skill_mentions(
+            "Use $local-only and $release-checklist with $homework-check",
+            &skills[..1],
+        );
+        assert!(unchanged_wire.contains("$local-only"));
+        assert!(unchanged_wire.contains("$release-checklist"));
+        assert!(unchanged_wire.contains("<skill name=\"homework-check\""));
+        assert!(unchanged_display.contains("$local-only"));
+        assert!(unchanged_display.contains("$release-checklist"));
+
+        // No preloaded skills means no expansion and no filesystem lookup.
+        let (empty_wire, empty_display) = expand_prompt_skill_mentions("$homework-check", &[]);
+        assert_eq!(empty_wire, "$homework-check");
+        assert_eq!(empty_display, "$homework-check");
     }
 }

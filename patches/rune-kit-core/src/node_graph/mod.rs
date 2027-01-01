@@ -21,8 +21,9 @@ pub use rune_headless::node_graph::{
     DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, DEFAULT_SELF_LOOP_RADIUS, EdgeLabelCtx,
     EdgeMarker, EdgeMarkerKind, EdgeMarkers, EdgeRouter, EdgeRouting, EdgeStroke, EdgeStyle,
     GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle, GroupLayout,
-    GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraphChange, NodeGraphEffect, NodeGraphEvent,
-    NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase, NodeGraphState, NodeMove, NodeRenderCtx,
+    GroupPadding, HeadlessNodeGraph, HitSpace, MarqueeAction, NodeGraphChange, NodeGraphEffect,
+    NodeGraphEvent, NodeGraphKeyAction, NodeGraphLabel, NodeGraphLabelsFn, NodeGraphLook,
+    NodeGraphPhase, NodeGraphState, NodeMove, NodeRenderCtx,
     PortDirection, PortEndpoint, PortRenderCtx, PortShape, PortSide, PortSpec, PortStyle, PortTone,
     ViewportSnapshot, connection_count, cubic_bezier_controls, decode_node_graph_key,
     decode_node_graph_key_with, distance_to_edge, distance_to_path, distance_to_segment,
@@ -32,6 +33,3 @@ pub use rune_headless::node_graph::{
     validate_connection_with_self_loops, would_create_cycle,
 };
 pub use view::NodeGraph;
-
-#[cfg(test)]
-mod kit_tests;

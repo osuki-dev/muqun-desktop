@@ -42,6 +42,7 @@ pub struct FileLookup {
     pub attempt: u64,
     pub path: String,
     pub line: Option<usize>,
+    pub prefer_source: bool,
     pub asked: Vec<(String, Option<FileProbe>)>,
     /// Paired computers not asked yet: asked only on the owner's word.
     pub others: Vec<String>,
@@ -208,6 +209,15 @@ impl UiState {
     /// on. `origin` is the computer the reference came from (a tool result's
     /// `server_id`) when it says; otherwise the path alone decides.
     pub fn open_timeline_file_on(&mut self, path: &str, origin: Option<&str>) {
+        self.open_timeline_file_with(path, origin, false);
+    }
+
+    pub fn open_timeline_file_with(
+        &mut self,
+        path: &str,
+        origin: Option<&str>,
+        prefer_source: bool,
+    ) {
         let raw_trimmed = path.trim();
         let had_uri_scheme =
             muqun_gateway::agents::message_images::strip_local_file_uri(raw_trimmed).is_some();
@@ -235,7 +245,7 @@ impl UiState {
                 && self.touched_computers().iter().any(|c| c == origin)
             {
                 self.file_lookup = None;
-                self.open_computer_file_at(origin, bare, line);
+                self.open_computer_file_with(origin, bare, line, prefer_source);
                 return;
             }
             // Otherwise it is a bare path; one that is here (this computer
@@ -244,13 +254,13 @@ impl UiState {
                 let effective_line = (local.to_string_lossy().as_ref() != path)
                     .then_some(line)
                     .flatten();
-                self.open_file_here_at(local.into(), effective_line);
+                self.open_file_here_with(local.into(), effective_line, prefer_source);
                 return;
             }
         }
         if Self::is_remote_computer_id(&session) {
             // The session's computer reads it, relative paths included.
-            self.open_file_at(std::path::PathBuf::from(bare), line);
+            self.open_file_with(std::path::PathBuf::from(bare), line, prefer_source);
             return;
         }
         match self.local_timeline_path(path) {
@@ -258,15 +268,15 @@ impl UiState {
                 let effective_line = (local.to_string_lossy().as_ref() != path)
                     .then_some(line)
                     .flatten();
-                self.open_file_at(local, effective_line);
+                self.open_file_with(local, effective_line, prefer_source);
             }
-            None => self.look_elsewhere(path),
+            None => self.look_elsewhere(path, prefer_source),
         }
     }
 
     /// Ask the computers the session's calls ran on for `path`, which is
     /// not on this one; the other paired ones wait for the owner's word.
-    fn look_elsewhere(&mut self, path: &str) {
+    fn look_elsewhere(&mut self, path: &str, prefer_source: bool) {
         let language = self.cfg.general.language;
         let (bare, line) = super::timeline::split_position(path);
         let file = bare.to_string();
@@ -294,14 +304,24 @@ impl UiState {
             );
             return;
         }
-        self.start_lookup(file, line, Vec::new(), touched, others, false);
+        self.start_lookup(
+            file,
+            line,
+            prefer_source,
+            Vec::new(),
+            touched,
+            others,
+            false,
+        );
     }
 
     /// Ask `computers` for `path`, keeping the answers already in `asked`.
+    #[allow(clippy::too_many_arguments)]
     fn start_lookup(
         &mut self,
         path: String,
         line: Option<usize>,
+        prefer_source: bool,
         mut asked: Vec<(String, Option<FileProbe>)>,
         computers: Vec<String>,
         others: Vec<String>,
@@ -314,6 +334,7 @@ impl UiState {
             attempt,
             path: path.clone(),
             line,
+            prefer_source,
             asked,
             others,
             widened,
@@ -333,6 +354,7 @@ impl UiState {
             self.start_lookup(
                 lookup.path,
                 lookup.line,
+                lookup.prefer_source,
                 lookup.asked,
                 lookup.others,
                 Vec::new(),
@@ -352,15 +374,16 @@ impl UiState {
         if let Outcome::Open(found) = lookup.outcome() {
             let path = lookup.path.clone();
             let line = lookup.line;
+            let prefer_source = lookup.prefer_source;
             self.file_lookup = None;
-            self.open_computer_file_at(&found, &path, line);
+            self.open_computer_file_with(&found, &path, line, prefer_source);
         }
     }
 
     /// The owner picked `computer` from the lookup's choices.
     pub fn open_looked_up(&mut self, computer: &str) {
         if let Some(lookup) = self.file_lookup.take() {
-            self.open_computer_file_at(computer, &lookup.path, lookup.line);
+            self.open_computer_file_with(computer, &lookup.path, lookup.line, lookup.prefer_source);
         }
     }
 
@@ -371,6 +394,7 @@ impl UiState {
             self.start_lookup(
                 lookup.path,
                 lookup.line,
+                lookup.prefer_source,
                 Vec::new(),
                 computers,
                 lookup.others,

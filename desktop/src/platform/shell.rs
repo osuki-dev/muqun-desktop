@@ -158,6 +158,21 @@ pub fn open_path(path: &Path) {
             }
         }
     }
+    spawn_system_opener(path);
+}
+
+/// Open a local HTML document directly with the OS default handler (typically
+/// the user's web browser), bypassing code-editor interception on Linux.
+pub fn open_in_browser(path: &Path) {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    spawn_system_opener(&abs);
+}
+
+fn spawn_system_opener(path: &Path) {
     #[cfg(target_os = "macos")]
     let opener = "open";
     #[cfg(target_os = "windows")]

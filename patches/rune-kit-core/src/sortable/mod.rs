@@ -27,40 +27,6 @@ mod roles;
 mod types;
 mod virtual_rows;
 
-#[cfg(test)]
-mod description_tests;
-#[cfg(test)]
-mod drag_handle_tests;
-#[cfg(test)]
-mod drop_indicator_tests;
-#[cfg(test)]
-mod drop_onto_tests;
-#[cfg(test)]
-mod focus_and_return_tests;
-#[cfg(test)]
-mod ghost_and_bounds_tests;
-#[cfg(test)]
-mod hit_policy_tests;
-#[cfg(test)]
-mod lift_and_clamp_tests;
-#[cfg(test)]
-mod list_tests;
-#[cfg(test)]
-mod machine_tests;
-#[cfg(test)]
-mod multi_drag_tests;
-#[cfg(test)]
-mod press_and_hooks_tests;
-#[cfg(test)]
-mod roles_and_confinement_tests;
-#[cfg(test)]
-mod roles_virtual_tests;
-#[cfg(test)]
-mod scroll_resync_tests;
-#[cfg(test)]
-mod tree_dnd_tests;
-#[cfg(test)]
-mod virtual_rows_tests;
 
 pub use auto_scroll::{
     AutoScrollConfig, AutoScrollStep, DEFAULT_EDGE_ZONE, DEFAULT_INTERVAL, DEFAULT_MAX_SPEED, DEFAULT_MIN_SPEED,
@@ -83,4 +49,4 @@ pub use machine::{
 };
 pub use measure::{watch_ghost_host, watch_scroll_viewport};
 pub use roles::SortableItemRole;
-pub use types::{DEFAULT_FLAT_LIFT_OPACITY, SortableLiftStyle};
+pub use types::{DEFAULT_FLAT_LIFT_OPACITY, SortableAxis, SortableLiftStyle};

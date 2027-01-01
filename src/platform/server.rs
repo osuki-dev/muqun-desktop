@@ -537,9 +537,14 @@ pub(crate) const fn sealed_body_ceiling(plaintext: usize) -> usize {
 /// connection; past the permits the answer is `503 busy`, before the read.
 const HUGE_BODY_PERMITS: usize = 2;
 const LARGE_BODY_PERMITS: usize = 8;
+/// Transfer chunk and Git apply bodies are their own tier so a long-running
+/// transfer can never starve interactive prompts, commands or tasks.
+const TRANSFER_BODY_PERMITS: usize = 4;
 
 static HUGE_BODIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HUGE_BODY_PERMITS);
 static LARGE_BODIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LARGE_BODY_PERMITS);
+static TRANSFER_BODIES: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(TRANSFER_BODY_PERMITS);
 // Legacy whole-file upload reads remain compatible up to the advertised file
 // maximum. Only one large sealed response may occupy memory while draining;
 // ranged reads use the ordinary, much smaller response path instead.
@@ -556,7 +561,10 @@ static DEVICES_WITH_LARGE_BODIES: std::sync::LazyLock<
 /// Large bodies in flight per peer IP address, whatever device ids they
 /// name: a copied id from one address claims at most this many.
 const MAX_LARGE_BODIES_PER_IP: usize = 2;
+const MAX_TRANSFER_BODIES_PER_IP: usize = 2;
 static LARGE_BODIES_BY_IP: std::sync::LazyLock<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static TRANSFER_BODIES_BY_IP: IpCounts =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 static UPLOAD_BODIES_BY_IP: IpCounts =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
@@ -575,9 +583,13 @@ static PREAUTH_SEALED_UPLOADS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(PREAUTH_SEALED_PERMITS);
 static PREAUTH_SEALED_PROMPTS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(PREAUTH_SEALED_PERMITS);
+static PREAUTH_SEALED_TRANSFERS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(PREAUTH_SEALED_PERMITS);
 static PREAUTH_UPLOADS_BY_IP: IpCounts =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 static PREAUTH_PROMPTS_BY_IP: IpCounts =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static PREAUTH_TRANSFERS_BY_IP: IpCounts =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// The `device id @ address` keys with a pre-authentication read in flight,
 /// one each -- never the clear id alone, which anyone on the path can copy
@@ -590,6 +602,18 @@ static PREAUTH_SEALED_BY_DEVICE: std::sync::LazyLock<
 const LARGE_BODY_READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// A body must make progress; the absolute admission deadline bounds trickles.
 const LARGE_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Transfer requests give up sooner: a stalled sender must not hold a slot
+/// for minutes after its per-step deadline has already expired.
+const TRANSFER_BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const TRANSFER_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn body_timeouts(plaintext_limit: usize) -> (Duration, Duration) {
+    if plaintext_limit == crate::mcp::transfer::MAX_TRANSFER_REQUEST_BYTES {
+        (TRANSFER_BODY_READ_TIMEOUT, TRANSFER_BODY_IDLE_TIMEOUT)
+    } else {
+        (LARGE_BODY_READ_TIMEOUT, LARGE_BODY_IDLE_TIMEOUT)
+    }
+}
 
 /// A place among the large bodies in flight. Owned by the body it admits
 /// ([`GatedBody`]): released when that body is fully consumed or dropped,
@@ -715,16 +739,44 @@ fn slot_key(device_id: &str, peer: Option<&SocketAddr>) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyTier {
+    Upload,
+    Chunk,
+    Transfer,
+    Prompt,
+}
+
+impl BodyTier {
+    fn of(plaintext_limit: usize) -> Option<Self> {
+        if plaintext_limit <= MAX_REQUEST_BODY_BYTES {
+            None
+        } else if plaintext_limit > 25 * 1024 * 1024 {
+            Some(Self::Upload)
+        } else if plaintext_limit == super::chunked_uploads::CHUNK_BYTES {
+            Some(Self::Chunk)
+        } else if plaintext_limit == crate::mcp::transfer::MAX_TRANSFER_REQUEST_BYTES {
+            Some(Self::Transfer)
+        } else {
+            Some(Self::Prompt)
+        }
+    }
+
+    fn slot_class(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Chunk => "chunk",
+            Self::Transfer => "transfer",
+            Self::Prompt => "message",
+        }
+    }
+}
+
 fn body_slot(plaintext_limit: usize, device_id: &str, peer: Option<&SocketAddr>) -> String {
-    // A chunk is read one at a time, in turn, by a device that may be
-    // sending a prompt meanwhile: it gets a slot of its own, like an upload.
-    let class = if plaintext_limit > 25 * 1024 * 1024 {
-        "upload"
-    } else if plaintext_limit == super::chunked_uploads::CHUNK_BYTES {
-        "chunk"
-    } else {
-        "message"
-    };
+    // A chunk or transfer chunk is read one at a time, in turn, by a device
+    // that may be sending a prompt meanwhile: it gets a slot of its own, and
+    // the interactive prompt tier is reserved for prompts, commands and tasks.
+    let class = BodyTier::of(plaintext_limit).map_or("message", BodyTier::slot_class);
     format!("{class}:{}", slot_key(device_id, peer))
 }
 
@@ -738,15 +790,14 @@ pub(crate) fn preauth_sealed_permit(
     peer: Option<&SocketAddr>,
     device_id: &str,
 ) -> Result<Option<LargeBodyPermit>, (StatusCode, Json<serde_json::Value>)> {
-    if plaintext_limit <= MAX_REQUEST_BODY_BYTES {
+    let Some(tier) = BodyTier::of(plaintext_limit) else {
         return Ok(None);
-    }
-    let (budget, by_ip): (&'static tokio::sync::Semaphore, &'static IpCounts) =
-        if plaintext_limit > 25 * 1024 * 1024 {
-            (&PREAUTH_SEALED_UPLOADS, &PREAUTH_UPLOADS_BY_IP)
-        } else {
-            (&PREAUTH_SEALED_PROMPTS, &PREAUTH_PROMPTS_BY_IP)
-        };
+    };
+    let (budget, by_ip): (&'static tokio::sync::Semaphore, &'static IpCounts) = match tier {
+        BodyTier::Upload | BodyTier::Chunk => (&PREAUTH_SEALED_UPLOADS, &PREAUTH_UPLOADS_BY_IP),
+        BodyTier::Transfer => (&PREAUTH_SEALED_TRANSFERS, &PREAUTH_TRANSFERS_BY_IP),
+        BodyTier::Prompt => (&PREAUTH_SEALED_PROMPTS, &PREAUTH_PROMPTS_BY_IP),
+    };
     // The permit is dropped with `permit` on every refusal below.
     let permit = budget.try_acquire().map_err(|_| busy())?;
     let ip = peer.map(|peer| counted_address(peer.ip()));
@@ -787,18 +838,23 @@ pub(crate) fn large_body_permit(
     device_id: &str,
     peer: Option<&SocketAddr>,
 ) -> Result<Option<LargeBodyPermit>, (StatusCode, Json<serde_json::Value>)> {
-    if plaintext_limit <= MAX_REQUEST_BODY_BYTES {
+    let Some(tier) = BodyTier::of(plaintext_limit) else {
         return Ok(None);
-    }
-    let (gate, by_ip) = if plaintext_limit > 25 * 1024 * 1024 {
-        (&HUGE_BODIES, &UPLOAD_BODIES_BY_IP)
+    };
+    let (gate, by_ip) = match tier {
+        BodyTier::Upload | BodyTier::Chunk => (&HUGE_BODIES, &UPLOAD_BODIES_BY_IP),
+        BodyTier::Transfer => (&TRANSFER_BODIES, &TRANSFER_BODIES_BY_IP),
+        BodyTier::Prompt => (&LARGE_BODIES, &LARGE_BODIES_BY_IP),
+    };
+    let max_per_ip = if tier == BodyTier::Transfer {
+        MAX_TRANSFER_BODIES_PER_IP
     } else {
-        (&LARGE_BODIES, &LARGE_BODIES_BY_IP)
+        MAX_LARGE_BODIES_PER_IP
     };
     // The pool permit is dropped with `permit` on every refusal below.
     let permit = gate.try_acquire().map_err(|_| busy())?;
     let ip = peer.map(|peer| counted_address(peer.ip()));
-    if !take_count(by_ip, ip, MAX_LARGE_BODIES_PER_IP) {
+    if !take_count(by_ip, ip, max_per_ip) {
         return Err(busy());
     }
     let slot = body_slot(plaintext_limit, device_id, peer);
@@ -834,15 +890,42 @@ fn peer_of(extensions: &axum::http::Extensions) -> Option<SocketAddr> {
 /// is fully consumed or dropped. The body is bounded in time as well: it
 /// ends at its admission deadline or after [`LARGE_BODY_IDLE_TIMEOUT`] with
 /// no nonempty data frame. Slow continuous progress has no minimum byte rate.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn gated_body(body: Body, permit: Option<LargeBodyPermit>) -> Body {
+    gated_body_with_timeouts(
+        body,
+        permit,
+        LARGE_BODY_READ_TIMEOUT,
+        LARGE_BODY_IDLE_TIMEOUT,
+    )
+}
+
+/// `body` with `permit` bound to it and the timeouts of the route that
+/// admitted it.
+pub(crate) fn gated_body_for(
+    plaintext_limit: usize,
+    body: Body,
+    permit: Option<LargeBodyPermit>,
+) -> Body {
+    let (read_timeout, idle_timeout) = body_timeouts(plaintext_limit);
+    gated_body_with_timeouts(body, permit, read_timeout, idle_timeout)
+}
+
+fn gated_body_with_timeouts(
+    body: Body,
+    permit: Option<LargeBodyPermit>,
+    read_timeout: Duration,
+    idle_timeout: Duration,
+) -> Body {
     match permit {
         Some(permit) => {
             let now = tokio::time::Instant::now();
             Body::from_stream(GatedBody {
                 inner: body.into_data_stream(),
-                deadline: now + LARGE_BODY_READ_TIMEOUT,
+                deadline: now + read_timeout,
+                idle_timeout,
                 last_progress: now,
-                timer: Box::pin(tokio::time::sleep_until(now + LARGE_BODY_IDLE_TIMEOUT)),
+                timer: Box::pin(tokio::time::sleep_until(now + idle_timeout)),
                 _permit: permit,
             })
         }
@@ -853,6 +936,7 @@ pub(crate) fn gated_body(body: Body, permit: Option<LargeBodyPermit>) -> Body {
 struct GatedBody {
     inner: axum::body::BodyDataStream,
     deadline: tokio::time::Instant,
+    idle_timeout: Duration,
     last_progress: tokio::time::Instant,
     /// Fires at the idle deadline or absolute deadline, whichever is first.
     timer: std::pin::Pin<Box<tokio::time::Sleep>>,
@@ -865,10 +949,10 @@ impl GatedBody {
         if now >= self.deadline {
             return Err(Box::new(BodyReadTimeout));
         }
-        if now >= self.last_progress + LARGE_BODY_IDLE_TIMEOUT {
+        if now >= self.last_progress + self.idle_timeout {
             return Err(Box::new(BodyReadTimeout));
         }
-        let next = (self.last_progress + LARGE_BODY_IDLE_TIMEOUT).min(self.deadline);
+        let next = (self.last_progress + self.idle_timeout).min(self.deadline);
         self.timer.as_mut().reset(next);
         Ok(())
     }
@@ -960,6 +1044,12 @@ pub(crate) fn body_read_error(error: axum::Error) -> (StatusCode, Json<serde_jso
     }
 }
 
+pub(crate) fn is_bot_avatar_upload_path(path: &str) -> bool {
+    path.strip_prefix("/api/orchestrations/bots/")
+        .and_then(|rest| rest.strip_suffix("/avatar"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
 pub(crate) fn plaintext_body_limit(path: &str) -> usize {
     if path == UPLOADS_PATH {
         super::uploads::MAX_UPLOAD_BODY_BYTES
@@ -972,6 +1062,28 @@ pub(crate) fn plaintext_body_limit(path: &str) -> usize {
     } else {
         MAX_REQUEST_BODY_BYTES
     }
+}
+
+pub(crate) fn plaintext_body_limit_for(method: &axum::http::Method, path: &str) -> usize {
+    if *method == axum::http::Method::PUT && is_bot_avatar_upload_path(path) {
+        crate::orchestration::bots::avatar::MAX_AVATAR_BODY_BYTES
+    } else {
+        plaintext_body_limit(path)
+    }
+}
+
+/// The request's declared `Content-Length`, only when there is exactly one
+/// valid value and no `Transfer-Encoding` framing that would override it.
+fn declared_content_length(headers: &axum::http::HeaderMap) -> Option<usize> {
+    if headers.contains_key(axum::http::header::TRANSFER_ENCODING) {
+        return None;
+    }
+    let mut values = headers.get_all(axum::http::header::CONTENT_LENGTH).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()?.trim().parse().ok()
 }
 
 /// On the routes that take a larger body (`config::takes_large_body`),
@@ -990,7 +1102,7 @@ pub(crate) async fn large_body_after_auth(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let plaintext_limit = plaintext_body_limit(request.uri().path());
+    let plaintext_limit = plaintext_body_limit_for(request.method(), request.uri().path());
     if plaintext_limit <= MAX_REQUEST_BODY_BYTES {
         return next.run(request).await;
     }
@@ -1009,14 +1121,25 @@ pub(crate) async fn large_body_after_auth(
     {
         return next.run(request).await;
     }
+    // A small body declared honestly on a large-body route does not take a
+    // pool permit. Bound it at the ordinary limit so a lying `Content-Length`
+    // cannot exceed that limit without a permit.
+    if declared_content_length(request.headers()).is_some_and(|len| len <= MAX_REQUEST_BODY_BYTES) {
+        let (parts, body) = request.into_parts();
+        let body = Body::new(http_body_util::Limited::new(body, MAX_REQUEST_BODY_BYTES));
+        return next.run(Request::from_parts(parts, body)).await;
+    }
     let peer = peer_of(request.extensions());
     let permit = match large_body_permit(plaintext_limit, &caller.device_id, peer.as_ref()) {
         Ok(permit) => permit,
         Err(refusal) => return refusal.into_response(),
     };
     let (parts, body) = request.into_parts();
-    next.run(Request::from_parts(parts, gated_body(body, permit)))
-        .await
+    next.run(Request::from_parts(
+        parts,
+        gated_body_for(plaintext_limit, body, permit),
+    ))
+    .await
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1202,16 +1325,34 @@ pub(crate) async fn decrypt_transport_request(
     // refused before a byte of it is read, and the read is bounded in time
     // and throughput as well as size so a stalled connection gives the
     // place back.
-    let plaintext_limit = plaintext_body_limit(parts.uri.path());
+    let plaintext_limit = plaintext_body_limit_for(&parts.method, parts.uri.path());
     let peer = peer_of(&parts.extensions);
+    // A small envelope declared honestly on a large-body route takes no
+    // pre-authentication place, and its read is still bounded to the small
+    // ceiling so a lying `Content-Length` cannot buffer more than that.
+    let small_ceiling = sealed_body_ceiling(MAX_REQUEST_BODY_BYTES);
+    let small_body = plaintext_limit > MAX_REQUEST_BODY_BYTES
+        && declared_content_length(&parts.headers).is_some_and(|len| len <= small_ceiling);
     // Not the pool: the small pre-authentication budget, until the envelope
     // has opened and the device is verified below.
-    let preauth = preauth_sealed_permit(plaintext_limit, peer.as_ref(), device_id)?;
+    let preauth = if small_body {
+        None
+    } else {
+        preauth_sealed_permit(plaintext_limit, peer.as_ref(), device_id)?
+    };
     let large = preauth.is_some();
-    let body = gated_body(body, preauth);
-    let read = to_bytes(body, sealed_body_ceiling(plaintext_limit));
+    let body = gated_body_for(plaintext_limit, body, preauth);
+    let read = to_bytes(
+        body,
+        if small_body {
+            small_ceiling
+        } else {
+            sealed_body_ceiling(plaintext_limit)
+        },
+    );
+    let (read_timeout, _) = body_timeouts(plaintext_limit);
     let body_bytes = if large {
-        tokio::time::timeout(LARGE_BODY_READ_TIMEOUT, read)
+        tokio::time::timeout(read_timeout, read)
             .await
             .map_err(|_| {
                 api_error(
@@ -1327,12 +1468,20 @@ pub(crate) async fn decrypt_transport_request(
         request_nonce: envelope.nonce.clone(),
         transport_version: envelope.version,
     });
-    // Verified now: the request moves from the pre-authentication budget
-    // (given up with the read above) to the pool and this device's slot,
-    // which the opened body keeps until the handler has consumed it.
-    let permit = large_body_permit(plaintext_limit, device_id, peer.as_ref())?;
+    // Verified now: a body over the ordinary limit moves from the
+    // pre-authentication budget (given up with the read above) to the pool
+    // and this device's slot, which the opened body keeps until the handler
+    // has consumed it. A small body never took a place and takes none here.
+    let permit = if body.len() > MAX_REQUEST_BODY_BYTES {
+        large_body_permit(plaintext_limit, device_id, peer.as_ref())?
+    } else {
+        None
+    };
     Ok((
-        Request::from_parts(parts, gated_body(Body::from(body), permit)),
+        Request::from_parts(
+            parts,
+            gated_body_for(plaintext_limit, Body::from(body), permit),
+        ),
         material,
         aad,
         envelope.nonce,
@@ -1942,8 +2091,11 @@ fn cgroup_stat_mb(key: &str) -> Option<u64> {
 mod tests {
     use crate::*;
 
-    #[test]
-    fn upload_admission_does_not_take_the_devices_interactive_slot() {
+    static ADMISSION_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn upload_admission_does_not_take_the_devices_interactive_slot() {
+        let _guard = ADMISSION_TEST_LOCK.lock().await;
         let id = uuid::Uuid::new_v4().to_string();
         let upload =
             super::preauth_sealed_permit(platform::uploads::MAX_UPLOAD_BODY_BYTES, None, &id)
@@ -1964,6 +2116,164 @@ mod tests {
         assert!(
             super::large_body_permit(platform::uploads::MAX_UPLOAD_BODY_BYTES, &id, None).is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn transfer_and_chunk_admission_leave_the_interactive_tier_unblocked() {
+        use std::net::SocketAddr;
+        let _guard = ADMISSION_TEST_LOCK.lock().await;
+        let id = format!("transfer-{}", uuid::Uuid::new_v4());
+        let peer: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+        let transfer_limit = crate::mcp::transfer::MAX_TRANSFER_REQUEST_BYTES;
+        let chunk_limit = platform::chunked_uploads::CHUNK_BYTES;
+        let prompt_limit = MAX_PROMPT_BODY_BYTES;
+
+        let transfer_preauth = super::preauth_sealed_permit(transfer_limit, Some(&peer), &id)
+            .unwrap()
+            .expect("transfer preauth permit");
+        let chunk_preauth = super::preauth_sealed_permit(chunk_limit, Some(&peer), &id)
+            .unwrap()
+            .expect("chunk preauth permit");
+        assert!(
+            super::preauth_sealed_permit(transfer_limit, Some(&peer), &id).is_err(),
+            "one transfer preauth read per device and address"
+        );
+        let prompt_preauth = super::preauth_sealed_permit(prompt_limit, Some(&peer), &id)
+            .unwrap()
+            .expect("prompt preauth permit must stay available");
+        drop((transfer_preauth, chunk_preauth, prompt_preauth));
+
+        let transfer = super::large_body_permit(transfer_limit, &id, Some(&peer))
+            .unwrap()
+            .expect("transfer permit");
+        let chunk = super::large_body_permit(chunk_limit, &id, Some(&peer))
+            .unwrap()
+            .expect("chunk permit");
+        assert!(
+            super::large_body_permit(transfer_limit, &id, Some(&peer)).is_err(),
+            "one transfer body per device and address"
+        );
+        let prompt = super::large_body_permit(prompt_limit, &id, Some(&peer))
+            .unwrap()
+            .expect("prompt body permit must stay available");
+        drop((transfer, chunk, prompt));
+        assert!(super::large_body_permit(transfer_limit, &id, Some(&peer)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn small_large_route_requests_bypass_the_pool_and_lying_lengths_are_bounded() {
+        use axum::routing::post;
+        use tower::ServiceExt as _;
+        let _guard = ADMISSION_TEST_LOCK.lock().await;
+        let state = test_state("admin", vec![test_device("phone", "device-token")]);
+        let app = Router::new()
+            .route(
+                "/api/tasks",
+                post(|body: axum::body::Bytes| async move { format!("{}", body.len()) })
+                    .layer(crate::agents::routes::large_body()),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                large_body_after_auth,
+            ))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                encrypted_transport,
+            ))
+            .with_state(state);
+
+        let mut held = Vec::new();
+        while let Ok(permit) = super::LARGE_BODIES.try_acquire() {
+            held.push(permit);
+        }
+        let small = vec![b'x'; 512];
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks")
+                    .header("authorization", "Bearer device-token")
+                    .header("content-length", small.len().to_string())
+                    .body(Body::from(small))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert_eq!(body, "512");
+        drop(held);
+
+        let lying = vec![b'x'; MAX_REQUEST_BODY_BYTES + 1];
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks")
+                    .header("authorization", "Bearer device-token")
+                    .header("content-length", "10")
+                    .body(Body::from(lying))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn small_sealed_large_route_requests_bypass_the_prompt_pool() {
+        use base64::Engine as _;
+        let _guard = ADMISSION_TEST_LOCK.lock().await;
+        let token = "device-token";
+        let transport_key = generate_token();
+        let material = transport::decode_key(&transport_key).unwrap();
+        let mut device = test_device("phone-1", token);
+        device.transport_key = Some(transport_key);
+        let state = test_state("admin-token", vec![device]);
+
+        let payload = super::EncryptedRequestPayload {
+            token: token.into(),
+            content_type: Some("application/json".into()),
+            body: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(vec![b'x'; 512]),
+        };
+        let envelope = transport::seal(
+            &material,
+            transport::Direction::Request,
+            b"POST /api/tasks",
+            &serde_json::to_vec(&payload).unwrap(),
+            now_unix_ms(),
+        )
+        .unwrap();
+        let wire = serde_json::to_vec(&envelope).unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/tasks")
+            .header(TRANSPORT_HEADER, "1")
+            .header(TRANSPORT_DEVICE_HEADER, "phone-1")
+            .header("content-length", wire.len().to_string())
+            .body(Body::from(wire))
+            .unwrap();
+
+        let mut held_preauth = Vec::new();
+        while let Ok(permit) = super::PREAUTH_SEALED_PROMPTS.try_acquire() {
+            held_preauth.push(permit);
+        }
+        let mut held_bodies = Vec::new();
+        while let Ok(permit) = super::LARGE_BODIES.try_acquire() {
+            held_bodies.push(permit);
+        }
+        let (request, _, _, _) = super::decrypt_transport_request(&state, request)
+            .await
+            .expect("small sealed request should bypass the prompt pools");
+        let body = axum::body::to_bytes(request.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), 512);
+        drop((held_preauth, held_bodies));
     }
 
     #[tokio::test]
@@ -2371,6 +2681,27 @@ mod tests {
         assert_eq!(
             plaintext_body_limit(UPLOADS_PATH),
             platform::uploads::MAX_UPLOAD_BODY_BYTES
+        );
+        assert_eq!(
+            plaintext_body_limit_for(
+                &axum::http::Method::PUT,
+                "/api/orchestrations/bots/b_1/avatar"
+            ),
+            crate::orchestration::bots::avatar::MAX_AVATAR_BODY_BYTES
+        );
+        assert_eq!(
+            plaintext_body_limit_for(
+                &axum::http::Method::GET,
+                "/api/orchestrations/bots/b_1/avatar"
+            ),
+            MAX_REQUEST_BODY_BYTES
+        );
+        assert_eq!(
+            plaintext_body_limit_for(
+                &axum::http::Method::PUT,
+                "/api/orchestrations/bots/b_1/avatar/crop"
+            ),
+            MAX_REQUEST_BODY_BYTES
         );
         for path in [
             "/api/sessions/default/panes/%1/send-text",

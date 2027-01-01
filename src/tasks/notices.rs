@@ -36,6 +36,18 @@ const POST_BOOT_RETRY_GRACE: Duration = Duration::from_secs(5 * 60);
 /// parent turn, giving an immediate `tasks.wait` call first chance to return
 /// the child's result synchronously without a duplicate mid-turn steer.
 const MID_TURN_STEER_GRACE: Duration = Duration::from_secs(15);
+/// Shorter grace window before steering an unexpected `TaskState::Failed`
+/// notice into a busy parent turn so Leads learn promptly when a Bot crashes
+/// or hits `AcpUnexpectedCancel` instead of waiting for the 30s sweep.
+const FAILED_STEER_GRACE: Duration = Duration::from_secs(3);
+
+fn steer_grace_for(state: TaskState) -> Duration {
+    if state == TaskState::Failed {
+        FAILED_STEER_GRACE
+    } else {
+        MID_TURN_STEER_GRACE
+    }
+}
 /// Maximum file paths inlined in notices and summary `answer` before pointing
 /// to `result.files` / `tasks.read(what: "changes")`.
 const INLINE_FILES_CAP: usize = 6;
@@ -86,14 +98,19 @@ pub(crate) fn spawn(state: AppState) {
         use tokio::sync::broadcast::error::RecvError;
         let mut sweep = tokio::time::interval(SWEEP);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let deferred_steer = std::sync::Arc::new(tokio::sync::Notify::new());
         loop {
+            let mut updated_state: Option<TaskState> = None;
             tokio::select! {
                 _ = startup_ready.notified() => {}
+                _ = deferred_steer.notified() => {}
                 _ = sweep.tick() => {
                     state.tasks.republish_waiting_parents().await;
                 }
                 event = tasks.recv() => match event {
-                    Ok(TaskDomainEvent::Updated { task, .. }) if REPORTED_STATES.contains(&task.state) => {}
+                    Ok(TaskDomainEvent::Updated { task, .. }) if REPORTED_STATES.contains(&task.state) => {
+                        updated_state = Some(task.state);
+                    }
                     Ok(_) => continue,
                     Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return,
@@ -105,7 +122,17 @@ pub(crate) fn spawn(state: AppState) {
                     Err(RecvError::Closed) => return,
                 },
             }
-            deliver(&state).await;
+            let told = deliver(&state).await;
+            if told == 0 {
+                if let Some(st) = updated_state {
+                    let wake = deferred_steer.clone();
+                    let delay = steer_grace_for(st) + Duration::from_millis(200);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        wake.notify_one();
+                    });
+                }
+            }
         }
     });
 }
@@ -823,7 +850,8 @@ async fn ready(state: &AppState, target: &NoticeTarget, children: &[Task]) -> Re
             }
             let now = now_ms();
             let settled_past_grace = children.iter().all(|child| {
-                now.saturating_sub(child.updated_ms) >= MID_TURN_STEER_GRACE.as_millis() as u64
+                now.saturating_sub(child.updated_ms)
+                    >= steer_grace_for(child.state).as_millis() as u64
             });
             if settled_past_grace && !parent_is_polling_tasks(&manager, asid).await {
                 Ready::SteerActiveTurn
@@ -1070,10 +1098,24 @@ fn append_work_result(
         .verification
         .iter()
         .filter(|v| !v.command.trim().is_empty() && !body.contains(v.command.trim()))
-        .map(|v| match v.passed {
-            Some(true) => format!("`{}` (passed)", v.command.trim()),
-            Some(false) => format!("`{}` (**failed**)", v.command.trim()),
-            None => format!("`{}`", v.command.trim()),
+        .map(|v| {
+            let cmd = v.command.trim();
+            let note = v.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if v.skipped {
+                match note {
+                    Some(note) => format!("`{cmd}` (skipped: {note})"),
+                    None => format!("`{cmd}` (skipped)"),
+                }
+            } else {
+                match (v.passed, note) {
+                    (Some(true), Some(note)) => format!("`{cmd}` (passed — {note})"),
+                    (Some(true), None) => format!("`{cmd}` (passed)"),
+                    (Some(false), Some(note)) => format!("`{cmd}` (**failed** — {note})"),
+                    (Some(false), None) => format!("`{cmd}` (**failed**)"),
+                    (None, Some(note)) => format!("`{cmd}` ({note})"),
+                    (None, None) => format!("`{cmd}`"),
+                }
+            }
         })
         .collect();
     if !missing_verify.is_empty() {
@@ -2083,6 +2125,7 @@ mod tests {
                         verification: vec![VerifyClaim {
                             command: format!("bun test bot_{idx}"),
                             passed: Some(true),
+                            ..Default::default()
                         }],
                         ..Default::default()
                     }),

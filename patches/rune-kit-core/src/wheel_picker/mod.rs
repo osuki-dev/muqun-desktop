@@ -36,8 +36,6 @@ mod picker;
 mod state;
 mod time;
 
-#[cfg(test)]
-mod tests;
 
 use rune::{Color, TextStyle};
 

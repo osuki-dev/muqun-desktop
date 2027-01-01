@@ -606,23 +606,75 @@ pub(crate) fn is_grok_limit_bucket(id: &str) -> bool {
     id.eq_ignore_ascii_case("grok") || id.eq_ignore_ascii_case("cursor")
 }
 
-pub(crate) fn is_claude_limit_bucket(id: &str) -> bool {
-    id.eq_ignore_ascii_case("claude")
+pub(crate) fn is_claude_limit_bucket(
+    limit: &crate::agents::domain::account_limits::AccountLimit,
+) -> bool {
+    limit.id.eq_ignore_ascii_case("claude")
+        || limit.id.starts_with("claude-")
+        || limit
+            .name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Fireworks Nexus"))
 }
 
-/// Whether a Claude rate window (`five_hour`, `seven_day`, `seven_day_<model>`, …)
-/// governs `target_model`. Account-wide windows govern every model, while any
-/// `<window>_<tier>` model window governs only models matching `<tier>` without
-/// hardcoding any specific model list.
-fn claude_window_applies(window_id: &str, target_model: Option<&str>) -> bool {
-    let wid = window_id.trim().to_ascii_lowercase();
-    let tier = wid
-        .strip_prefix("seven_day_")
-        .or_else(|| wid.strip_prefix("five_hour_"));
-    let Some(tier) = tier else {
+/// Whether a Claude rate window (`five_hour`, `seven_day`, `seven_day_<model>`,
+/// `Fable`, …) governs `target_model`. Only account-wide windows govern every
+/// model; any model-tier window (`Opus`, `Sonnet`, `Haiku`, `Fable`, or any
+/// non-global window slot/label) governs only models matching that tier.
+fn claude_window_applies(
+    w: &crate::agents::domain::account_limits::AccountLimitWindow,
+    target_model: Option<&str>,
+) -> bool {
+    let wid = w.id.trim().to_ascii_lowercase();
+    let label_lc = w
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if matches!(
+        wid.as_str(),
+        "five_hour"
+            | "seven_day"
+            | "weekly_all"
+            | "daily"
+            | "weekly"
+            | "monthly"
+            | "default"
+            | "overage"
+            | "seven_day_oauth_apps"
+            | "seven_day_cowork"
+            | "seven_day_overage_included"
+            | "seven_day_all"
+            | "five_hour_all"
+    ) && label_lc.as_deref().is_none_or(|lbl| {
+        matches!(
+            lbl,
+            "five_hour"
+                | "seven_day"
+                | "weekly"
+                | "daily"
+                | "monthly"
+                | "extra usage"
+                | "oauth apps"
+                | "cowork"
+                | "included models"
+                | "all models"
+        )
+    }) {
         return true;
-    };
-    if matches!(tier, "oauth_apps" | "cowork" | "overage_included" | "all") {
+    }
+    let raw_tier = wid
+        .strip_prefix("seven_day_")
+        .or_else(|| wid.strip_prefix("five_hour_"))
+        .or_else(|| wid.strip_prefix("weekly_"))
+        .or_else(|| wid.strip_prefix("daily_"))
+        .or_else(|| wid.strip_prefix("model_"))
+        .filter(|t| !t.is_empty() && !t.starts_with("limit-"))
+        .or(label_lc.as_deref())
+        .unwrap_or(wid.as_str());
+    let tier = raw_tier.trim();
+    if tier.is_empty() {
         return true;
     }
     let Some(model) = target_model else {
@@ -679,12 +731,12 @@ fn bucket_exhausted_reason_for_model(
         return Some("account credits exhausted".into());
     }
     let is_grok_bucket = is_grok_limit_bucket(&limit.id);
-    let is_claude_bucket = is_claude_limit_bucket(&limit.id);
+    let is_claude_bucket = is_claude_limit_bucket(limit);
     for w in &limit.windows {
         if is_grok_bucket && !grok_window_applies(&w.id, target_model) {
             continue;
         }
-        if is_claude_bucket && !claude_window_applies(&w.id, target_model) {
+        if is_claude_bucket && !claude_window_applies(w, target_model) {
             continue;
         }
         let label = w.label.as_deref().unwrap_or(&w.id);
@@ -823,12 +875,12 @@ pub fn account_limits_min_remaining_pct(
             observe(pct);
         }
         let is_grok_bucket = is_grok_limit_bucket(&limit.id);
-        let is_claude_bucket = is_claude_limit_bucket(&limit.id);
+        let is_claude_bucket = is_claude_limit_bucket(limit);
         for w in &limit.windows {
             if is_grok_bucket && !grok_window_applies(&w.id, target_model) {
                 continue;
             }
-            if is_claude_bucket && !claude_window_applies(&w.id, target_model) {
+            if is_claude_bucket && !claude_window_applies(w, target_model) {
                 continue;
             }
             if w.unit.eq_ignore_ascii_case("percent") {
@@ -953,7 +1005,7 @@ pub fn is_account_limits_exhausted(
             }
         }
         let is_grok_split = is_grok_limit_bucket(&limit.id) && target_model.is_some();
-        let is_claude_split = is_claude_limit_bucket(&limit.id) && target_model.is_some();
+        let is_claude_split = is_claude_limit_bucket(limit) && target_model.is_some();
         let agent_wide = model_scoped.is_none() && !is_grok_split && !is_claude_split;
         if let Some(reason) = bucket_exhausted_reason_for_model(limit, target_model) {
             return Some((reason, agent_wide));
@@ -1825,11 +1877,20 @@ impl RunState {
             machine: request.machine.clone(),
         });
         let active_reviewer = request.reviewer.clone();
+        let detail = if request.goal.trim().is_empty() && !request.attachments.is_empty() {
+            if request.attachments.len() == 1 {
+                "1 attachment".into()
+            } else {
+                format!("{} attachments", request.attachments.len())
+            }
+        } else {
+            concise_excerpt(&request.goal, 180)
+        };
         let initial_step = PipelineStep {
             kind: "coding".into(),
             round: 1,
             title: format!("Coding #1 · {}", request.coordinator),
-            detail: concise_excerpt(&request.goal, 180),
+            detail,
             status: "running".into(),
             asid: request.asid.clone(),
             task_id: None,

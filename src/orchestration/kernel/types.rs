@@ -88,6 +88,10 @@ pub(crate) struct VerifyClaim {
     pub command: String,
     #[serde(default)]
     pub passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,6 +560,13 @@ pub(crate) enum Input {
         #[serde(default)]
         turn: Option<String>,
         state: String,
+    },
+    /// The Lead recorded integrated-branch verification claims via
+    /// `tasks.complete(result: { verification: [...] })` without closing its
+    /// Lead session.
+    LeadVerificationRecorded {
+        task_id: String,
+        result: WorkResult,
     },
     /// The start-up found no Lead task for this run, stored before runs
     /// filed their tasks.

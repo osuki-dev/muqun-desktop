@@ -6,23 +6,23 @@ license = "MIT"
 description = "Core implementation of generic, themable components for Rune (`Kit`), with optional `studio` components."
 
 [dependencies]
-procwatch = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8", default-features = false, features = ["css-grid", "full-runtime", "icons", "text-full", "virtual-list"] }
-rune-core = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8", default-features = false }
-rune-deflate = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8", default-features = false, optional = true }
-rune-font = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8", default-features = false, optional = true }
-rune-headless = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8" }
+procwatch = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004", default-features = false, features = ["css-grid", "full-runtime", "icons", "text-full", "virtual-list"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004", default-features = false }
+rune-deflate = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004", default-features = false, optional = true }
+rune-font = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004", default-features = false, optional = true }
+rune-headless = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004" }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
-rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8", optional = true }
-rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8", optional = true }
-rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8", optional = true }
-rune-motion = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8" }
-rune-sha = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8", default-features = false, optional = true }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004", optional = true }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004", optional = true }
+rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004", optional = true }
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004" }
+rune-sha = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004", default-features = false, optional = true }
 # Search's accent folding (`search`): NFD decomposition (shared with `rune-text`).
-rune-unicode = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8", default-features = false }
+rune-unicode = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004", default-features = false }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-rune-svg = { git = "https://github.com/anomalyco/rune", rev = "580a9f3af07c4761abebf84c6b10559a8848d0b8", default-features = false, optional = true }
+rune-svg = { git = "https://github.com/anomalyco/rune", rev = "14fc0b718c31c02ecbe2f96a805a5f440bfec004", default-features = false, optional = true }
 wasmi = { version = "1.1", default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -116,6 +116,8 @@ math = [
     "dep:wasm-bindgen",
     "dep:web-sys",
 ]
+# Styled subtitle overlay (`SubtitleOverlay`, `SubtitleOverlayStyle`).
+subtitles = ["rune/media"]
 # Optional `serde` serialization for headless state models such as `DockLayout`.
 serde = ["rune-headless/serde"]
 # Phase timings for the headless benches (`markdown_resize`).

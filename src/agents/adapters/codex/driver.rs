@@ -1666,7 +1666,7 @@ impl CodexDriver {
             result = tokio::time::timeout_at(deadline, proof) => result.ok().flatten(),
         };
         if let Some(display) = display {
-            info.title = display;
+            info.title = crate::agents::skill_mentions::collapse_skill_blocks_to_plain(&display);
         }
         Ok(info)
     }
@@ -3143,7 +3143,7 @@ impl CodexDriver {
 impl AgentPort for CodexDriver {
     fn try_steer_active_turn<'a>(&'a self, id: &'a str, text: &'a str) -> AgentFuture<'a, bool> {
         Box::pin(async move {
-            if text.trim().is_empty() || text.trim_start().starts_with('/') {
+            if text.trim().is_empty() || crate::agents::domain::looks_like_slash_command(text) {
                 return Ok(false);
             }
             validate_id(id)?;

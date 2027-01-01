@@ -1547,9 +1547,28 @@ impl TaskService {
             }
             (SessionEnd::Interrupted { .. }, Mark::None) => None,
             (SessionEnd::Failed(error), Mark::Resumed | Mark::None) => {
-                let end = quota(error?)?;
-                self.end_attempt(state, Some(&run), &row, &end).await;
-                Some(between(&row, "ended: quota"))
+                let error = error?;
+                if let Some(end) = quota(error) {
+                    self.end_attempt(state, Some(&run), &row, &end).await;
+                    return Some(between(&row, "ended: quota"));
+                }
+                if error.name == "AcpUnexpectedCancel"
+                    && self.used_unexpected_cancel_auto_resume(&task.id)
+                    && crate::orchestration::kernel::effects::has_alternative_bot_candidate(
+                        state,
+                        &run,
+                        &row.task_id,
+                        &row,
+                    )
+                    .await
+                {
+                    let end = AttemptEnd::Failed {
+                        reason: error.message.clone(),
+                    };
+                    self.end_attempt(state, Some(&run), &row, &end).await;
+                    return Some(between(&row, "ended: failed"));
+                }
+                None
             }
         }
     }
@@ -1603,6 +1622,9 @@ impl TaskService {
     /// rework continue in the same session until the run itself ends
     /// ([`Self::end_run_attempts`]) or a failover attempt replaces it.
     pub(super) async fn on_task_settled(&self, task: &Task) {
+        if matches!(task.state, TaskState::Done | TaskState::Cancelled) {
+            self.clear_unexpected_cancel_auto_resume(&task.id);
+        }
         let reason = match task.state {
             TaskState::Done => None,
             TaskState::Failed => Some(end_reason(&AttemptEnd::Failed {
@@ -2252,6 +2274,7 @@ impl TaskService {
                 "codex" | "pi" | "deepseek" | "antigravity" | "grok" | "cursor" | "fx" | "qoder"
             )
         });
+        let mut delegated_runtime_token_id: Option<String> = None;
         let created = if let Some(session) = existing_session {
             Ok(session)
         } else {
@@ -2284,6 +2307,38 @@ impl TaskService {
                         .create_scoped_session(cwd, model, effective_mode, auto_approve, servers)
                         .await
                 }
+                SessionCredential::Shared
+                    if crate::mcp::inject::enabled(&state.config)
+                        && manager.agent().scoped_session_credentials() =>
+                {
+                    match crate::mcp::run_tokens::mint_delegated_runtime(state, agent_id).await {
+                        Ok((issued, servers)) => {
+                            delegated_runtime_token_id = Some(issued.session.token_id);
+                            manager
+                                .sessions()
+                                .create_delegated_session(
+                                    cwd,
+                                    model,
+                                    effective_mode,
+                                    auto_approve,
+                                    &servers,
+                                )
+                                .await
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "could not mint per-session runtime credential; falling back to shared credential");
+                            manager
+                                .sessions()
+                                .create_session_with_auto_approve(
+                                    cwd,
+                                    model,
+                                    effective_mode,
+                                    auto_approve,
+                                )
+                                .await
+                        }
+                    }
+                }
                 SessionCredential::Shared => {
                     manager
                         .sessions()
@@ -2295,6 +2350,9 @@ impl TaskService {
         let (asid, initial_title) = match created {
             Ok(session) => (session.asid, session.title),
             Err(error) => {
+                if let Some(tid) = delegated_runtime_token_id {
+                    let _ = state.mcp_tokens.revoke(&tid).await;
+                }
                 if scoped {
                     crate::mcp::session_tokens::revoke_for_task(
                         state.mcp_tokens.as_ref(),
@@ -2305,6 +2363,14 @@ impl TaskService {
                 return Err(TaskError::from(error));
             }
         };
+        if let Some(tid) = delegated_runtime_token_id.as_deref() {
+            if let Err(error) =
+                crate::mcp::run_tokens::record_delegated_runtime(state, agent_id, &asid.0, tid)
+                    .await
+            {
+                tracing::warn!(%error, %agent_id, asid = %asid.0, "could not record per-session runtime credential");
+            }
+        }
         // Recorded before the goal is sent: after a restart the session is
         // known to be isolated even if its task is gone.
         if scoped {
@@ -2391,7 +2457,8 @@ impl TaskService {
                 }
             } else {
                 let fleet = fleet_line(state, task).await;
-                let mut sentence = crate::mcp::inject::task_sentence(fleet.as_deref());
+                let mut sentence =
+                    crate::mcp::inject::task_sentence_for_task(&task.id.0, fleet.as_deref());
                 if let Some(hint) = &hub_hint {
                     sentence.push_str("\n\n");
                     sentence.push_str(hint);
@@ -2409,7 +2476,8 @@ impl TaskService {
             // instruction may leave at once is stripped like the rest.
             self.mark_task_session(&asid.0);
             let fleet = fleet_line(state, task).await;
-            let mut instruction = crate::mcp::inject::task_sentence(fleet.as_deref());
+            let mut instruction =
+                crate::mcp::inject::task_sentence_for_task(&task.id.0, fleet.as_deref());
             if let Some(hint) = &hub_hint {
                 instruction.push_str("\n\n");
                 instruction.push_str(hint);
@@ -2439,7 +2507,8 @@ impl TaskService {
         } else if crate::mcp::inject::enabled(&state.config) {
             self.mark_task_session(&asid.0);
             let fleet = fleet_line(state, task).await;
-            let mut instruction = crate::mcp::inject::task_sentence(fleet.as_deref());
+            let mut instruction =
+                crate::mcp::inject::task_sentence_for_task(&task.id.0, fleet.as_deref());
             if let Some(hint) = &hub_hint {
                 instruction.push_str("\n\n");
                 instruction.push_str(hint);
@@ -2804,7 +2873,11 @@ impl TaskService {
     /// session `asid` (a failed start included), and whether that session
     /// no longer works on the task: a later attempt replaced it, or its
     /// start failed.
-    async fn attempt_of(&self, task: &Task, asid: &str) -> Option<(String, AttemptRow, bool)> {
+    pub(super) async fn attempt_of(
+        &self,
+        task: &Task,
+        asid: &str,
+    ) -> Option<(String, AttemptRow, bool)> {
         let run = self.run_of(&task.id).await.ok().flatten()?;
         let now = self.store.get(&task.id).await.ok().flatten()?;
         if now.state.is_terminal() {

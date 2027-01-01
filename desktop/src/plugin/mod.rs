@@ -497,6 +497,17 @@ pub trait DesktopPlugin: Send + Sync {
     }
 }
 
+static ACTIVE_FENCE_LANGUAGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Latest snapshot of custom Markdown code-fence languages handled inline by
+/// enabled plugins on this Desktop instance.
+pub fn active_markdown_fence_languages() -> Vec<String> {
+    ACTIVE_FENCE_LANGUAGES
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
 /// Registry managing active desktop plugins.
 #[derive(Clone, Default)]
 pub struct PluginRegistry {
@@ -651,6 +662,36 @@ impl PluginRegistry {
                         .any(|l| l.eq_ignore_ascii_case(needle))
                 })
         })
+    }
+
+    /// Collect all deduplicated lowercase Markdown code-fence languages currently
+    /// handled inline by enabled plugins on this Desktop instance.
+    pub fn enabled_fence_languages(&self, disabled: &BTreeSet<String>) -> Vec<String> {
+        let mut langs = Vec::new();
+        for id in &self.order {
+            if !is_enabled(id, disabled) {
+                continue;
+            }
+            let Some(plugin) = self.plugins.get(id) else {
+                continue;
+            };
+            for lang in plugin.markdown_fence_languages() {
+                let norm = lang.trim().to_ascii_lowercase();
+                if !norm.is_empty() && !langs.contains(&norm) {
+                    langs.push(norm);
+                }
+            }
+        }
+        langs
+    }
+
+    /// Publish the latest enabled code-fence language set so outbound Gateway
+    /// prompts can advertise live custom Desktop renderers (`agent_client_capabilities_v1`).
+    pub fn sync_active_fence_languages(&self, disabled: &BTreeSet<String>) {
+        let langs = self.enabled_fence_languages(disabled);
+        if let Ok(mut guard) = ACTIVE_FENCE_LANGUAGES.lock() {
+            *guard = langs;
+        }
     }
 
     /// Render a fenced code block inline via the highest-priority enabled plugin

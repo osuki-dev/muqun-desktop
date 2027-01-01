@@ -17,6 +17,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::connectivity::authority::DeviceKind;
 use crate::fleet::peer_client::{PeerClient, PeerError};
@@ -46,6 +47,13 @@ pub(crate) const GIT_CLEANUP_PATH: &str = "/api/mcp/git/cleanup";
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
 const GIT_SYNC_TEMP_PREFIX: &str = "muqun-git-sync-";
 const PART_FILE_PREFIX: &str = ".muqun-part-";
+/// Per-step control RPC deadline (`pull/stat`, `push/init`, `push/complete`,
+/// `git/inspect`), kept well below MCP clients' 60s tool-call timeout so an
+/// overloaded peer reports the exact stalled step instead of a generic timeout.
+const STEP_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+/// Per-step data/bundle deadline (`pull/chunk`, `push/chunk`, `git/prepare`,
+/// `git/apply`, local hashing/bundling).
+const STEP_DATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 const SENSITIVE_DOT_SEGMENTS: &[&str] = &[
     ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc",
@@ -1694,42 +1702,152 @@ fn verify_peer_server_id(peer: &Peer, value: &Value) -> Result<(), TransferError
     }
 }
 
+fn feature_unsupported_error(peer_name: &str, capability: &str, tool_name: &str) -> TransferError {
+    TransferError::new(
+        StatusCode::NOT_IMPLEMENTED,
+        "feature_unsupported",
+        format!(
+            "{peer_name}'s Muqun Gateway does not support {tool_name} (missing capability {capability}); upgrade the Muqun Gateway on {peer_name} and try again."
+        ),
+    )
+}
+
+fn check_cached_peer_capability(
+    peer: &Peer,
+    capability: &str,
+    tool_name: &str,
+) -> Result<(), TransferError> {
+    if !peer.capabilities.is_empty() && !peer.capabilities.iter().any(|name| name == capability) {
+        return Err(feature_unsupported_error(&peer.name, capability, tool_name));
+    }
+    Ok(())
+}
+
+fn cancelled_error(step: &str) -> TransferError {
+    TransferError::new(
+        StatusCode::REQUEST_TIMEOUT,
+        "cancelled",
+        format!("Transfer step {step} was cancelled"),
+    )
+}
+
+fn transfer_cancelled_error(
+    peer: &Peer,
+    direction: Direction,
+    transferred_bytes: u64,
+    offset: u64,
+    size: Option<u64>,
+) -> TransferError {
+    let progress = match size {
+        Some(size) => format!("resume offset {offset} of {size}"),
+        None => format!("resume offset {offset}"),
+    };
+    TransferError::new(
+        StatusCode::REQUEST_TIMEOUT,
+        "cancelled",
+        format!(
+            "Transfer {} with {} was cancelled after {} bytes transferred ({progress}); retry with resume=true to continue.",
+            direction.as_str(),
+            peer.name,
+            transferred_bytes,
+        ),
+    )
+}
+
+fn map_cancel_error(
+    error: TransferError,
+    peer: &Peer,
+    direction: Direction,
+    transferred_bytes: u64,
+    offset: u64,
+    size: Option<u64>,
+) -> TransferError {
+    if error.code == "cancelled" {
+        transfer_cancelled_error(peer, direction, transferred_bytes, offset, size)
+    } else {
+        error
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn peer_post_step(
+    client: &PeerClient,
+    peer: &Peer,
+    step: &str,
+    timeout: std::time::Duration,
+    path: &str,
+    body: &Value,
+    missing_route_capability: Option<(&str, &str)>,
+    cancel: &CancellationToken,
+) -> Result<Value, TransferError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_error(step));
+    }
+    let started = std::time::Instant::now();
+    let request = client.json(Method::POST, path, Some(body));
+    let res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled_error(step)),
+        res = tokio::time::timeout(timeout, request) => res,
+    };
+    let value = match res {
+        Err(_) => {
+            return Err(TransferError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "peer_no_answer",
+                format!(
+                    "{} did not answer in time during {step} ({:.1}s limit exceeded; machine may be under heavy load).",
+                    peer.name,
+                    timeout.as_secs_f64()
+                ),
+            ));
+        }
+        Ok(Err(PeerError::Refused { status, ref code }))
+            if matches!(status, 404 | 405 | 501)
+                && !matches!(code.as_str(), "file_not_found" | "not_git_repo")
+                && missing_route_capability.is_some() =>
+        {
+            let (capability, tool_name) = missing_route_capability.unwrap();
+            return Err(feature_unsupported_error(&peer.name, capability, tool_name));
+        }
+        Ok(Err(err)) => {
+            let mut mapped = TransferError::from_peer(&peer.name, err);
+            if matches!(
+                mapped.code.as_str(),
+                "peer_no_answer" | "machine_unreachable"
+            ) {
+                mapped.message = format!(
+                    "{} [step={step}, elapsed={:.1}s]",
+                    mapped.message,
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            return Err(mapped);
+        }
+        Ok(Ok(val)) => val,
+    };
+    verify_peer_server_id(peer, &value)?;
+    Ok(value)
+}
+
 async fn peer_post(
     client: &PeerClient,
     peer: &Peer,
     path: &str,
     body: &Value,
 ) -> Result<Value, TransferError> {
-    let value = client
-        .json(Method::POST, path, Some(body))
-        .await
-        .map_err(|err| TransferError::from_peer(&peer.name, err))?;
-    verify_peer_server_id(peer, &value)?;
-    Ok(value)
-}
-
-async fn require_peer_capability(
-    client: &PeerClient,
-    peer: &Peer,
-    capability: &str,
-    tool_name: &str,
-) -> Result<(), TransferError> {
-    let caps = client
-        .capabilities()
-        .await
-        .map_err(|err| TransferError::from_peer(&peer.name, err))?;
-    if caps.names.iter().any(|name| name == capability) {
-        Ok(())
-    } else {
-        Err(TransferError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "feature_unsupported",
-            format!(
-                "{}'s Muqun Gateway does not support {tool_name} (missing capability {capability}); upgrade the Muqun Gateway on {} and try again.",
-                peer.name, peer.name
-            ),
-        ))
-    }
+    let cancel = CancellationToken::new();
+    peer_post_step(
+        client,
+        peer,
+        path,
+        STEP_CONTROL_TIMEOUT,
+        path,
+        body,
+        None,
+        &cancel,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1782,17 +1900,30 @@ pub(crate) struct TransferOutcome {
     pub already_up_to_date: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn transfer_file(
     peer: &Peer,
     request: TransferRequest,
 ) -> Result<TransferOutcome, TransferError> {
+    let cancel = CancellationToken::new();
+    transfer_file_with_cancel(peer, request, &cancel).await
+}
+
+pub(crate) async fn transfer_file_with_cancel(
+    peer: &Peer,
+    request: TransferRequest,
+    cancel: &CancellationToken,
+) -> Result<TransferOutcome, TransferError> {
+    check_cached_peer_capability(peer, TRANSFER_CAPABILITY, "files.transfer")?;
+    if cancel.is_cancelled() {
+        return Err(cancelled_error("files.transfer"));
+    }
     let client = PeerClient::for_peer(peer).map_err(|err| {
         TransferError::new(StatusCode::BAD_GATEWAY, "unavailable", err.to_string())
     })?;
-    require_peer_capability(&client, peer, TRANSFER_CAPABILITY, "files.transfer").await?;
     match request.direction {
-        Direction::Push => push_file_with_client(&client, peer, &request).await,
-        Direction::Pull => pull_file_with_client(&client, peer, &request).await,
+        Direction::Push => push_file_with_client(&client, peer, &request, cancel).await,
+        Direction::Pull => pull_file_with_client(&client, peer, &request, cancel).await,
     }
 }
 
@@ -1800,13 +1931,49 @@ async fn push_file_with_client(
     client: &PeerClient,
     peer: &Peer,
     request: &TransferRequest,
+    cancel: &CancellationToken,
 ) -> Result<TransferOutcome, TransferError> {
     let local_source = validate_source_path(&request.local_path)?;
-    let (size, sha256) = stream_file_sha256(local_source.clone()).await?;
+    let source_size = std::fs::metadata(&local_source)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    if cancel.is_cancelled() {
+        return Err(transfer_cancelled_error(
+            peer,
+            Direction::Push,
+            0,
+            0,
+            Some(source_size),
+        ));
+    }
+    let hash_result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(transfer_cancelled_error(
+                peer,
+                Direction::Push,
+                0,
+                0,
+                Some(source_size),
+            ));
+        }
+        result = tokio::time::timeout(STEP_DATA_TIMEOUT, stream_file_sha256(local_source.clone())) => result,
+    };
+    let (size, sha256) = hash_result.map_err(|_| {
+        TransferError::internal(
+            "io_timeout",
+            format!(
+                "Timed out hashing local source file during push_hash_local ({:.1}s limit)",
+                STEP_DATA_TIMEOUT.as_secs_f64()
+            ),
+        )
+    })??;
 
-    let init = peer_post(
+    let init = peer_post_step(
         client,
         peer,
+        "push_init",
+        STEP_CONTROL_TIMEOUT,
         PUSH_INIT_PATH,
         &json!({
             "path": request.remote_path,
@@ -1815,8 +1982,11 @@ async fn push_file_with_client(
             "overwrite": request.overwrite,
             "resume": request.resume,
         }),
+        Some((TRANSFER_CAPABILITY, "files.transfer")),
+        cancel,
     )
-    .await?;
+    .await
+    .map_err(|err| map_cancel_error(err, peer, Direction::Push, 0, 0, Some(size)))?;
 
     let already_up_to_date = init["already_up_to_date"].as_bool().unwrap_or(false);
     if already_up_to_date {
@@ -1846,27 +2016,57 @@ async fn push_file_with_client(
     let mut chunks: u64 = 0;
 
     while offset < size {
+        if cancel.is_cancelled() {
+            return Err(transfer_cancelled_error(
+                peer,
+                Direction::Push,
+                transferred_bytes,
+                offset,
+                Some(size),
+            ));
+        }
         let src = local_source.clone();
         let wanted = ((size - offset) as usize).min(chunk_bytes);
-        let (bytes, _) =
-            tokio::task::spawn_blocking(move || read_file_chunk_sync(&src, offset, wanted))
-                .await
-                .map_err(|e| {
-                    TransferError::internal("io_error", format!("read chunk failed: {e}"))
-                })??;
+        let read = tokio::task::spawn_blocking(move || read_file_chunk_sync(&src, offset, wanted));
+        let (bytes, _) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(transfer_cancelled_error(
+                    peer,
+                    Direction::Push,
+                    transferred_bytes,
+                    offset,
+                    Some(size),
+                ));
+            }
+            result = read => result.map_err(|e| {
+                TransferError::internal("io_error", format!("read chunk failed: {e}"))
+            })??,
+        };
         if bytes.is_empty() {
             return Err(TransferError::internal(
                 "io_error",
                 "Source file shrank while reading chunk",
             ));
         }
+        if cancel.is_cancelled() {
+            return Err(transfer_cancelled_error(
+                peer,
+                Direction::Push,
+                transferred_bytes,
+                offset,
+                Some(size),
+            ));
+        }
         let chunk_sha256 = sha256_bytes_hex(&bytes);
         let data_b64 = URL_SAFE_NO_PAD.encode(&bytes);
         let chunk_len = bytes.len() as u64;
 
-        peer_post(
+        peer_post_step(
             client,
             peer,
+            "push_chunk",
+            STEP_DATA_TIMEOUT,
             PUSH_CHUNK_PATH,
             &json!({
                 "path": request.remote_path,
@@ -1876,17 +2076,40 @@ async fn push_file_with_client(
                 "data_b64": data_b64,
                 "chunk_sha256": chunk_sha256,
             }),
+            None,
+            cancel,
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            map_cancel_error(
+                err,
+                peer,
+                Direction::Push,
+                transferred_bytes,
+                offset,
+                Some(size),
+            )
+        })?;
 
         offset += chunk_len;
         transferred_bytes += chunk_len;
         chunks += 1;
     }
 
-    peer_post(
+    if cancel.is_cancelled() {
+        return Err(transfer_cancelled_error(
+            peer,
+            Direction::Push,
+            transferred_bytes,
+            offset,
+            Some(size),
+        ));
+    }
+    peer_post_step(
         client,
         peer,
+        "push_complete",
+        STEP_CONTROL_TIMEOUT,
         PUSH_COMPLETE_PATH,
         &json!({
             "path": request.remote_path,
@@ -1894,8 +2117,20 @@ async fn push_file_with_client(
             "expected_sha256": sha256,
             "overwrite": request.overwrite,
         }),
+        None,
+        cancel,
     )
-    .await?;
+    .await
+    .map_err(|err| {
+        map_cancel_error(
+            err,
+            peer,
+            Direction::Push,
+            transferred_bytes,
+            offset,
+            Some(size),
+        )
+    })?;
 
     Ok(TransferOutcome {
         state: "done".into(),
@@ -1916,16 +2151,22 @@ async fn pull_file_with_client(
     client: &PeerClient,
     peer: &Peer,
     request: &TransferRequest,
+    cancel: &CancellationToken,
 ) -> Result<TransferOutcome, TransferError> {
-    let stat = peer_post(
+    let stat = peer_post_step(
         client,
         peer,
+        "pull_stat",
+        STEP_CONTROL_TIMEOUT,
         PULL_STAT_PATH,
         &json!({
             "path": request.remote_path,
         }),
+        Some((TRANSFER_CAPABILITY, "files.transfer")),
+        cancel,
     )
-    .await?;
+    .await
+    .map_err(|err| map_cancel_error(err, peer, Direction::Pull, 0, 0, None))?;
 
     let size = stat["size"]
         .as_u64()
@@ -1984,18 +2225,41 @@ async fn pull_file_with_client(
     let mut chunks: u64 = 0;
 
     while offset < size {
+        if cancel.is_cancelled() {
+            return Err(transfer_cancelled_error(
+                peer,
+                Direction::Pull,
+                transferred_bytes,
+                offset,
+                Some(size),
+            ));
+        }
         let wanted = ((size - offset) as usize).min(chunk_bytes);
-        let resp = peer_post(
+        let resp = peer_post_step(
             client,
             peer,
+            "pull_chunk",
+            STEP_DATA_TIMEOUT,
             PULL_CHUNK_PATH,
             &json!({
                 "path": request.remote_path,
                 "offset": offset,
                 "length": wanted,
             }),
+            None,
+            cancel,
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            map_cancel_error(
+                err,
+                peer,
+                Direction::Pull,
+                transferred_bytes,
+                offset,
+                Some(size),
+            )
+        })?;
 
         let data_b64 = resp["data_b64"].as_str().ok_or_else(|| {
             TransferError::internal("protocol_error", "Peer pull chunk omitted data_b64")
@@ -2021,22 +2285,55 @@ async fn pull_file_with_client(
         }
 
         let chunk_len = bytes.len() as u64;
+        if cancel.is_cancelled() {
+            return Err(transfer_cancelled_error(
+                peer,
+                Direction::Pull,
+                transferred_bytes,
+                offset,
+                Some(size),
+            ));
+        }
         let part_clone = part.clone();
-        tokio::task::spawn_blocking(move || {
+        let write = tokio::task::spawn_blocking(move || {
             write_staging_chunk_sync(&part_clone, size, offset, &bytes, &chunk_sha256)
-        })
-        .await
-        .map_err(|e| TransferError::internal("io_error", format!("write chunk failed: {e}")))??;
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(transfer_cancelled_error(
+                    peer,
+                    Direction::Pull,
+                    transferred_bytes,
+                    offset,
+                    Some(size),
+                ));
+            }
+            result = write => {
+                result.map_err(|e| {
+                    TransferError::internal("io_error", format!("write chunk failed: {e}"))
+                })??;
+            }
+        }
 
         offset += chunk_len;
         transferred_bytes += chunk_len;
         chunks += 1;
     }
 
+    if cancel.is_cancelled() {
+        return Err(transfer_cancelled_error(
+            peer,
+            Direction::Pull,
+            transferred_bytes,
+            offset,
+            Some(size),
+        ));
+    }
     let part_clone = part.clone();
     let target_clone = target.clone();
     let expected_for_fin = expected_sha256.clone();
-    tokio::task::spawn_blocking(move || {
+    let finalize = tokio::task::spawn_blocking(move || {
         finalize_staging_file_sync(
             &part_clone,
             &target_clone,
@@ -2044,9 +2341,24 @@ async fn pull_file_with_client(
             &expected_for_fin,
             overwrite,
         )
-    })
-    .await
-    .map_err(|e| TransferError::internal("io_error", format!("finalize failed: {e}")))??;
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(transfer_cancelled_error(
+                peer,
+                Direction::Pull,
+                transferred_bytes,
+                offset,
+                Some(size),
+            ));
+        }
+        result = finalize => {
+            result.map_err(|e| {
+                TransferError::internal("io_error", format!("finalize failed: {e}"))
+            })??;
+        }
+    }
 
     Ok(TransferOutcome {
         state: "done".into(),
@@ -2091,22 +2403,49 @@ async fn peer_git_cleanup_best_effort(client: &PeerClient, peer: &Peer, paths: &
     let _ = peer_post(client, peer, GIT_CLEANUP_PATH, &json!({ "paths": paths })).await;
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn git_sync(
     peer: &Peer,
     request: GitSyncRequest,
 ) -> Result<GitSyncOutcome, TransferError> {
+    let cancel = CancellationToken::new();
+    git_sync_with_cancel(peer, request, &cancel).await
+}
+
+/// Alias kept for callers that name the operation from the target side.
+#[allow(dead_code)]
+pub(crate) async fn sync_git_with_cancel(
+    peer: &Peer,
+    request: GitSyncRequest,
+    cancel: &CancellationToken,
+) -> Result<GitSyncOutcome, TransferError> {
+    git_sync_with_cancel(peer, request, cancel).await
+}
+
+pub(crate) async fn git_sync_with_cancel(
+    peer: &Peer,
+    request: GitSyncRequest,
+    cancel: &CancellationToken,
+) -> Result<GitSyncOutcome, TransferError> {
+    check_cached_peer_capability(peer, GIT_SYNC_CAPABILITY, "git.sync")?;
+    check_cached_peer_capability(peer, TRANSFER_CAPABILITY, "git.sync")?;
+    if cancel.is_cancelled() {
+        return Err(cancelled_error("git.sync"));
+    }
     let client = PeerClient::for_peer(peer).map_err(|err| {
         TransferError::new(StatusCode::BAD_GATEWAY, "unavailable", err.to_string())
     })?;
-    require_peer_capability(&client, peer, GIT_SYNC_CAPABILITY, "git.sync").await?;
-    require_peer_capability(&client, peer, TRANSFER_CAPABILITY, "git.sync").await?;
 
     let local_inspect = git_inspect_local(&request.local_cwd).await?;
-    let remote_val = peer_post(
+    let remote_val = peer_post_step(
         &client,
         peer,
+        "git_inspect_remote",
+        STEP_CONTROL_TIMEOUT,
         GIT_INSPECT_PATH,
         &json!({ "cwd": request.remote_cwd }),
+        Some((GIT_SYNC_CAPABILITY, "git.sync")),
+        cancel,
     )
     .await?;
     let remote_inspect = GitInspect {
@@ -2174,6 +2513,7 @@ pub(crate) async fn git_sync(
                             overwrite: true,
                             resume: true,
                         },
+                        cancel,
                     )
                     .await?;
                     remote_bundle = Some(target_path);
@@ -2191,6 +2531,7 @@ pub(crate) async fn git_sync(
                             overwrite: true,
                             resume: true,
                         },
+                        cancel,
                     )
                     .await?;
                     remote_patch = Some(target_path);
@@ -2204,9 +2545,11 @@ pub(crate) async fn git_sync(
                 return Err(err);
             }
 
-            let applied = peer_post(
+            let applied = peer_post_step(
                 &client,
                 peer,
+                "git_apply_remote",
+                STEP_DATA_TIMEOUT,
                 GIT_APPLY_PATH,
                 &json!({
                     "cwd": request.remote_cwd,
@@ -2215,6 +2558,8 @@ pub(crate) async fn git_sync(
                     "bundle_path": remote_bundle,
                     "patch_path": remote_patch,
                 }),
+                None,
+                cancel,
             )
             .await;
 
@@ -2249,15 +2594,19 @@ pub(crate) async fn git_sync(
                     "Local Git working tree has uncommitted changes; pass allow_dirty_target=true to overwrite them",
                 ));
             }
-            let prepared = peer_post(
+            let prepared = peer_post_step(
                 &client,
                 peer,
+                "git_prepare_remote",
+                STEP_DATA_TIMEOUT,
                 GIT_PREPARE_PATH,
                 &json!({
                     "cwd": request.remote_cwd,
                     "target_head": local_inspect.head_sha,
                     "include_uncommitted": request.include_uncommitted,
                 }),
+                None,
+                cancel,
             )
             .await?;
 
@@ -2293,6 +2642,7 @@ pub(crate) async fn git_sync(
                             overwrite: true,
                             resume: true,
                         },
+                        cancel,
                     )
                     .await?;
                     Some(lb_str)
@@ -2314,6 +2664,7 @@ pub(crate) async fn git_sync(
                             overwrite: true,
                             resume: true,
                         },
+                        cancel,
                     )
                     .await?;
                     Some(lp_str)
@@ -3107,5 +3458,267 @@ mod tests {
             std::fs::read_to_string(repo_a.join("README.md")).unwrap(),
             "base line\ncommitted on A\nuncommitted edit on A\nuncommitted edit on B\n"
         );
+    }
+
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
+    #[tokio::test]
+    async fn pull_succeeds_fast_when_peer_capabilities_endpoint_hangs_under_load() {
+        // Reproduce an overloaded 0.14.3 peer (`mini` under `xcodebuild` load)
+        // whose `GET /api/capabilities` probe blocks >60s while `pull/stat` and
+        // `pull/chunk` respond immediately.
+        let device_id = format!("dev-box-{}", uuid::Uuid::new_v4());
+        let device = sealed(test_peer_device(&device_id, "tok-fast-pull"));
+        let transport_key = device.transport_key.clone();
+        let peer_state = named(
+            required_test_state("admin-tok", vec![device]),
+            "srv-mini-busy",
+            "mini",
+        );
+        peer_state.peers.set_accepts_delegations(true).unwrap();
+
+        let router = peer_router(peer_state).layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                if req.uri().path() == "/api/capabilities" {
+                    std::future::pending::<()>().await;
+                }
+                next.run(req).await
+            },
+        ));
+        let url = serve(router).await;
+        let peer = Peer {
+            peer_id: "peer-mini-busy".into(),
+            server_id: "srv-mini-busy".into(),
+            name: "mini".into(),
+            url,
+            token: "tok-fast-pull".into(),
+            device_id,
+            transport_key,
+            transport_min_version: crate::transport::VERSION_V2,
+            added_ms: 0,
+            last_seen_ms: None,
+            capabilities: vec![],
+            manifest: None,
+            unauthorized: false,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote_file = dir.path().join("remote-400b.json");
+        let local_file = dir.path().join("pulled-400b.json");
+        let payload = make_deterministic_payload(400);
+        let expected_sha = sha256_bytes_hex(&payload);
+        std::fs::write(&remote_file, &payload).unwrap();
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transfer_file(
+                &peer,
+                TransferRequest {
+                    direction: Direction::Pull,
+                    local_path: local_file.to_string_lossy().into_owned(),
+                    remote_path: remote_file.to_string_lossy().into_owned(),
+                    overwrite: true,
+                    resume: true,
+                },
+            ),
+        )
+        .await
+        .expect("files.transfer pull must not wait on hung /api/capabilities")
+        .expect("files.transfer pull should succeed");
+
+        assert_eq!(outcome.size, 400);
+        assert_eq!(outcome.sha256, expected_sha);
+        assert_eq!(std::fs::read(&local_file).unwrap(), payload);
+
+        // Cached peer capabilities without `mcp_file_transfer_v1` fail fast in
+        // 0ms without hitting the network.
+        let mut outdated_peer = peer.clone();
+        outdated_peer.capabilities = vec!["mcp_file_present_v1".into()];
+        let err = transfer_file(
+            &outdated_peer,
+            TransferRequest {
+                direction: Direction::Pull,
+                local_path: local_file.to_string_lossy().into_owned(),
+                remote_path: remote_file.to_string_lossy().into_owned(),
+                overwrite: true,
+                resume: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "feature_unsupported");
+    }
+
+    #[derive(Clone)]
+    struct ChunkCancelProbe {
+        cancel: CancellationToken,
+        chunk_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        second_started: std::sync::Arc<tokio::sync::Notify>,
+        second_released: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    async fn probe_chunk_cancellation(
+        axum::extract::State(probe): axum::extract::State<ChunkCancelProbe>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        if request.uri().path() != PUSH_CHUNK_PATH {
+            return next.run(request).await;
+        }
+        let index = probe
+            .chunk_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if index == 2 {
+            probe.second_started.notify_one();
+            probe.cancel.cancelled().await;
+            drop(request);
+            probe.second_released.notify_one();
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        next.run(request).await
+    }
+
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
+    #[tokio::test]
+    async fn cancelling_a_push_aborts_chunks_and_releases_the_transfer_slot() {
+        let cancel = CancellationToken::new();
+        let chunk_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let second_released = std::sync::Arc::new(tokio::sync::Notify::new());
+        let probe = ChunkCancelProbe {
+            cancel: cancel.clone(),
+            chunk_requests: chunk_requests.clone(),
+            second_started: second_started.clone(),
+            second_released: second_released.clone(),
+        };
+
+        let device_id = format!("dev-cancel-{}", uuid::Uuid::new_v4());
+        let device = sealed(test_peer_device(&device_id, "tok-cancel"));
+        let transport_key = device.transport_key.clone();
+        let peer_state = named(
+            required_test_state("admin-tok", vec![device]),
+            "srv-cancel",
+            "mini",
+        );
+        peer_state.peers.set_accepts_delegations(true).unwrap();
+        let app = crate::platform::routes::mount(Router::new());
+        let app = crate::connectivity::routes::mount(app);
+        let app = crate::agents::ws_routes::mount(app);
+        let app = crate::fleet::routes::mount(app);
+        let app = crate::fleet::peer_routes::mount(app);
+        let app = crate::mcp::transfer::mount(app);
+        let app = crate::tasks::routes::mount(app);
+        let router = app
+            .layer(axum::middleware::from_fn(
+                crate::platform::server::envelope_compression_gate,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                probe,
+                probe_chunk_cancellation,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                peer_state.clone(),
+                crate::platform::server::encrypted_transport,
+            ))
+            .with_state(peer_state);
+        let url = serve(router).await;
+        let peer = Peer {
+            peer_id: "peer-cancel".into(),
+            server_id: "srv-cancel".into(),
+            name: "mini".into(),
+            url,
+            token: "tok-cancel".into(),
+            device_id,
+            transport_key,
+            transport_min_version: crate::transport::VERSION_V2,
+            added_ms: 0,
+            last_seen_ms: None,
+            capabilities: vec![],
+            manifest: None,
+            unauthorized: false,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cancel-5m.bin");
+        let dst = dir.path().join("cancel-dst.bin");
+        let payload = make_deterministic_payload(5 * 1024 * 1024 + 137);
+        std::fs::write(&src, &payload).unwrap();
+        let request = TransferRequest {
+            direction: Direction::Push,
+            local_path: src.to_string_lossy().into_owned(),
+            remote_path: dst.to_string_lossy().into_owned(),
+            overwrite: false,
+            resume: true,
+        };
+
+        let transfer = tokio::spawn({
+            let peer = peer.clone();
+            let cancel = cancel.clone();
+            let request = request.clone();
+            async move { transfer_file_with_cancel(&peer, request, &cancel).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), second_started.notified())
+            .await
+            .expect("second chunk should be sent");
+        let cancelled_at = std::time::Instant::now();
+        cancel.cancel();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), transfer)
+            .await
+            .expect("cancellation should abort promptly")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, "cancelled");
+        assert!(
+            err.message.contains("2097152"),
+            "cancellation should report transferred bytes: {}",
+            err.message
+        );
+        assert!(
+            cancelled_at.elapsed() < std::time::Duration::from_secs(2),
+            "cancellation should not wait for the chunk deadline"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            second_released.notified(),
+        )
+        .await
+        .expect("the peer should release the cancelled request body");
+        assert_eq!(
+            chunk_requests.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "no further chunk should be sent after cancellation"
+        );
+
+        // A small command/task request is not blocked as `503 busy`.
+        let client = PeerClient::for_peer(&peer).unwrap();
+        let task_probe = client
+            .json(Method::POST, "/api/tasks", Some(&json!({})))
+            .await;
+        assert!(
+            !matches!(
+                task_probe,
+                Err(PeerError::Refused {
+                    status: 503,
+                    ref code
+                }) if code == "busy"
+            ),
+            "interactive task route must not be busy after the transfer was cancelled"
+        );
+
+        // The peer's transfer slot is free, so an immediate resume succeeds.
+        let resumed = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transfer_file(&peer, request),
+        )
+        .await
+        .expect("resume should not hang")
+        .expect("resume push should succeed without 503 busy");
+        assert_eq!(resumed.resumed_from_bytes, 2 * 1024 * 1024);
+        assert_eq!(
+            resumed.transferred_bytes,
+            payload.len() as u64 - 2 * 1024 * 1024
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
     }
 }

@@ -95,6 +95,10 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // 30 s of idle, at most one per 2 min per session; not for a child session
     // or a sub-task), plus `approval` and `question`.
     "native_agent_push",
+    // Native agent permission pushes carry `categoryId: "approval"`,
+    // `permission_id`, and lock-screen `options` actions so a paired App can
+    // approve or deny without opening the conversation.
+    "agent_permission_push_actions_v1",
     "agent_mcp",
     crate::mcp::files::CAPABILITY,
     crate::mcp::sessions::CAPABILITY,
@@ -130,6 +134,8 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_history_window_options_v1",
     "agent_timeline_groups_v1",
     "agent_computer_context_v1",
+    "agent_client_capabilities_v1",
+    "gateway_skills_v1",
     "agent_discovery",
     "agent_timeline",
     // Older timeline pages; adapter support is separately declared per agent.
@@ -270,6 +276,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // streamed via `agent.session.updated` and cleared on submission.
     "agent_prompt_suggestions_v1",
     "agent_task_notice_source_v1",
+    "task_source_session_v1",
 ];
 
 /// `/mcp` on this listener: the gateway as an MCP server for agents on this

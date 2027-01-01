@@ -20,11 +20,13 @@ config.json
 id_rsa
 id_ed25519
 
-# OS / editor cruft
+# OS / editor / Python bytecode cruft
 .DS_Store
 *.swp
 .idea/
 .vscode/
+__pycache__/
+*.py[cod]
 
 # Subagent-driven-development scratch workspace
 .superpowers/

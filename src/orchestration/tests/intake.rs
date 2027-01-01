@@ -961,3 +961,51 @@ async fn a_scoped_credential_lead_can_lead_even_when_shared_runtime_mcp_is_withh
     assert_eq!(run_count(&state).await, 1);
     assert_eq!(prompts.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn image_only_attachment_prompt_is_accepted_for_run_and_plain_routing() {
+    let state = state();
+    let mut lead = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+
+    // Empty goal with NO attachments must still be rejected.
+    let mut empty = routed_body("empty-no-attach", "");
+    empty["asid"] = json!("s1");
+    let (status_empty, err_empty) =
+        call(&state, "token", "POST", "/api/orchestrations", empty).await;
+    assert_eq!(status_empty, StatusCode::BAD_REQUEST, "{err_empty}");
+
+    // Write a temporary image inside `uploads_dir()` so attachment validation succeeds.
+    let uploads = crate::uploads_dir().unwrap();
+    std::fs::create_dir_all(&uploads).unwrap();
+    let shot_name = format!("test-shot-{}.webp", uuid::Uuid::new_v4().simple());
+    let shot_path = uploads.join(&shot_name);
+    std::fs::write(&shot_path, b"RIFF\x24\x00\x00\x00WEBPVP8 ").unwrap();
+    let shot_str = shot_path.to_string_lossy().into_owned();
+
+    // 1. Idle session with empty goal + image attachment starts a Shepherd run cleanly.
+    let mut img_run = routed_body("img-only-run-1", "");
+    img_run["asid"] = json!("s1");
+    img_run["attachments"] = json!([shot_str.clone()]);
+    let (status_run, ans_run) = call(&state, "token", "POST", "/api/orchestrations", img_run).await;
+    assert_eq!(status_run, StatusCode::OK, "{ans_run}");
+    assert_eq!(ans_run["routed"], "run", "{ans_run}");
+    assert_eq!(ans_run["run"]["request"]["goal"], "");
+    assert_eq!(
+        ans_run["run"]["request"]["attachments"],
+        json!([shot_str.clone()])
+    );
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+
+    // 2. Follow-up image-only message while the run is active routes as `plain`.
+    let mut img_followup = routed_body("img-only-plain-2", "");
+    img_followup["asid"] = json!("s1");
+    img_followup["attachments"] = json!([shot_str]);
+    let (status_plain, ans_plain) =
+        call(&state, "token", "POST", "/api/orchestrations", img_followup).await;
+    let _ = std::fs::remove_file(&shot_path);
+    assert_eq!(status_plain, StatusCode::OK, "{ans_plain}");
+    assert_eq!(ans_plain, json!({"routed": "plain"}));
+}

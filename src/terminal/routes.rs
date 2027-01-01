@@ -35,9 +35,9 @@ use crate::{
     BackendCreateTab, BackendCreateWorkspace, BackendOutputFormat, BackendOutputSource,
     BackendPaneId, BackendReadPane, BackendSendTextMode, BackendSplitDirection, BackendSplitPane,
     BackendTabId, BackendWorkspaceId, EncryptedStreamContext, PushDetail, PushTokenRecord,
-    SessionConfig, ACTIVITY_EVENT_CAPACITY, APPROVAL_READ_LINES, MAX_OUTPUT_LINES, MAX_SEND_KEYS,
-    PANE_LISTING_INTERVAL, PARTS_DEFAULT_LINES, STREAM_DEVICE_RECHECK_INTERVAL,
-    STREAM_OUTPUT_POLL_INTERVAL, STREAM_OUTPUT_READ_TIMEOUT,
+    SessionConfig, ACTIVITY_EVENT_CAPACITY, APPROVAL_READ_LINES, MAX_OUTPUT_LINES,
+    MAX_PUSH_QUESTION_CHARS, MAX_SEND_KEYS, PANE_LISTING_INTERVAL, PARTS_DEFAULT_LINES,
+    STREAM_DEVICE_RECHECK_INTERVAL, STREAM_OUTPUT_POLL_INTERVAL, STREAM_OUTPUT_READ_TIMEOUT,
 };
 
 type GatewayEventStream =
@@ -1246,10 +1246,12 @@ fn agent_permission_push_data(
     let mut data = serde_json::Map::new();
     data.insert("type".to_string(), json!("approval"));
     data.insert("category".to_string(), json!("approval"));
+    data.insert("categoryId".to_string(), json!("approval"));
     data.insert("server_id".to_string(), json!(server_id));
     data.insert("agent_id".to_string(), json!(agent_id));
     data.insert("asid".to_string(), json!(asid));
     data.insert("approval_id".to_string(), json!(request_id));
+    data.insert("permission_id".to_string(), json!(request_id));
     data.insert("fingerprint".to_string(), json!(request_id));
     data
 }
@@ -1300,6 +1302,82 @@ fn form_notification(
     }
 }
 
+/// The lock-screen choices a native permission request offers: indices and
+/// decisions only, never the agent's own labels. The request's own options win
+/// (one per decision, first index kept); an adapter that advertises none gets
+/// the one-time allow/deny pair, or allow/allow-always/deny when `save` says
+/// the agent would persist an always reply.
+fn permission_push_choices(request: &agents::PermissionRequest) -> Vec<approvals::PushChoice> {
+    use approvals::{Decision, PushChoice};
+    let choice = |index: usize, decision: Decision| PushChoice {
+        index: index as u32,
+        decision,
+    };
+    if request.options.is_empty() {
+        let mut choices = vec![choice(0, Decision::Allow)];
+        if request.save.is_empty() {
+            choices.push(choice(1, Decision::Deny));
+        } else {
+            choices.push(choice(1, Decision::AllowAlways));
+            choices.push(choice(2, Decision::Deny));
+        }
+        return choices;
+    }
+    let mut choices: Vec<PushChoice> = Vec::new();
+    for option in &request.options {
+        let decision = match option.decision {
+            agents::PermissionDecision::Allow => Decision::Allow,
+            agents::PermissionDecision::AllowAlways => Decision::AllowAlways,
+            agents::PermissionDecision::Deny => Decision::Deny,
+        };
+        if choices.iter().any(|existing| existing.decision == decision) {
+            continue;
+        }
+        choices.push(choice(option.index, decision));
+    }
+    choices
+}
+
+/// The rich detail of a native permission push: the question the agent asked
+/// (its prompt, or the action and resources when the prompt is empty) and the
+/// labels of the options it offered. Only built when the owner turned
+/// `rich_agent_pushes` on.
+fn permission_push_detail(request: &agents::PermissionRequest) -> Option<PushDetail> {
+    let prompt = request.prompt.trim();
+    let question = if !prompt.is_empty() {
+        prompt.to_owned()
+    } else {
+        let action = request.action.trim();
+        let resources: Vec<&str> = request
+            .resources
+            .iter()
+            .map(|resource| resource.trim())
+            .filter(|resource| !resource.is_empty())
+            .collect();
+        match (action.is_empty(), resources.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => resources.join(", "),
+            (false, true) => action.to_owned(),
+            (false, false) => format!("{action}: {}", resources.join(", ")),
+        }
+    };
+    let question = crate::truncate(&question, MAX_PUSH_QUESTION_CHARS);
+    if question.is_empty() {
+        return None;
+    }
+    let option_labels = request
+        .options
+        .iter()
+        .map(|option| option.label.trim())
+        .filter(|label| !label.is_empty())
+        .map(|label| crate::truncate(label, MAX_PUSH_QUESTION_CHARS))
+        .collect();
+    Some(PushDetail {
+        question,
+        option_labels,
+    })
+}
+
 /// The push a native approval sends: the pane approval's words ("{agent} is
 /// waiting for your approval."), never the request's prompt, which quotes the
 /// command or path -- unless the owner turned `rich_agent_pushes` on.
@@ -1310,18 +1388,35 @@ fn permission_notification(
     session_title: Option<String>,
     request: &agents::PermissionRequest,
 ) -> AgentPushNotice {
+    let rich = state.config.rich_agent_pushes;
+    let mut data = agent_permission_push_data(&state.config.server_id, agent_id, asid, &request.id);
+    let mut detail = None;
+    if rich {
+        let action = request.action.trim();
+        if !action.is_empty() {
+            data.insert("action".into(), json!(action));
+        }
+        if let Some(subject) = request
+            .resources
+            .iter()
+            .map(|resource| resource.trim())
+            .find(|resource| !resource.is_empty())
+        {
+            data.insert(
+                "subject".into(),
+                json!(crate::truncate(subject, MAX_PUSH_QUESTION_CHARS)),
+            );
+        }
+        detail = permission_push_detail(request);
+    }
     AgentPushNotice {
         notice: AgentNotice::ApprovalPending,
         server_label: current_server_label(&state.config.label).trim().to_owned(),
         session_title,
         agent_name: agents::runtime::agent_display_name(agent_id).map(str::to_owned),
-        data: agent_permission_push_data(&state.config.server_id, agent_id, asid, &request.id),
-        choices: Vec::new(),
-        detail: state
-            .config
-            .rich_agent_pushes
-            .then(|| PushDetail::from_question(&request.prompt))
-            .flatten(),
+        data,
+        choices: permission_push_choices(request),
+        detail,
         completion_summary: None,
     }
 }
@@ -3290,6 +3385,177 @@ mod tests {
             assert_eq!(data["fingerprint"], "perm_1");
             assert!(!data.contains_key("session_id"), "{kind}");
         }
+    }
+
+    fn permission_request(options: Value) -> crate::agents::PermissionRequest {
+        serde_json::from_value(json!({
+            "id": "perm_1",
+            "asid": "ses_42",
+            "action": "bash",
+            "resources": ["/workspace/demo/scripts/deploy.sh"],
+            "prompt": "Run deploy-secret.sh?",
+            "options": options,
+        }))
+        .expect("a native permission request parses")
+    }
+
+    /// A native permission push offers lock-screen actions: the category Expo
+    /// promotes to the message, the permission id the reply route needs, and
+    /// the request's own decisions with the gateway's labels only.
+    #[test]
+    fn native_permission_push_carries_approval_category_and_lock_screen_actions() {
+        let state = test_state("admin", Vec::new());
+        let request = permission_request(json!([
+            {"index": 0, "label": "Allow once", "decision": "allow"},
+            {"index": 1, "label": "Always allow npm test", "decision": "allow_always"},
+            {"index": 2, "label": "Reject", "decision": "deny"},
+            {"index": 3, "label": "Allow again", "decision": "allow"}
+        ]));
+        let notice = super::permission_notification(&state, "codex", "ses_42", None, &request);
+        let rendered = notice.render(Locale::En);
+        assert_eq!(rendered.data["categoryId"], "approval");
+        assert_eq!(rendered.data["permission_id"], "perm_1");
+        assert_eq!(rendered.data["approval_id"], "perm_1");
+        assert_eq!(rendered.data["asid"], "ses_42");
+        assert_eq!(rendered.data["type"], "approval");
+        assert_eq!(
+            rendered.data["options"],
+            json!([
+                {"index": 0, "decision": "allow", "label": "Approve"},
+                {"index": 1, "decision": "allow_always", "label": "Approve and don't ask again"},
+                {"index": 2, "decision": "deny", "label": "Deny"}
+            ]),
+            "duplicate decisions collapse to the first offered index"
+        );
+        let serialized = serde_json::to_string(&rendered.data).unwrap();
+        assert!(
+            !serialized.contains("npm"),
+            "the agent's own option label must not travel: {serialized}"
+        );
+        let message = crate::platform::http::expo_message(
+            "ExpoPushToken[x]",
+            &rendered.title,
+            &rendered.body,
+            &rendered.data,
+        );
+        assert_eq!(message["categoryId"], "approval");
+    }
+
+    /// Adapters that advertise no options still get the default lock-screen
+    /// pair, and a persistent `save` reply adds the always-allow choice.
+    #[test]
+    fn native_permission_push_falls_back_to_default_choices_without_options() {
+        let state = test_state("admin", Vec::new());
+        for (save, expected) in [
+            (
+                json!([]),
+                json!([
+                    {"index": 0, "decision": "allow", "label": "Approve"},
+                    {"index": 1, "decision": "deny", "label": "Deny"}
+                ]),
+            ),
+            (
+                json!(["bash"]),
+                json!([
+                    {"index": 0, "decision": "allow", "label": "Approve"},
+                    {"index": 1, "decision": "allow_always", "label": "Approve and don't ask again"},
+                    {"index": 2, "decision": "deny", "label": "Deny"}
+                ]),
+            ),
+        ] {
+            let request: crate::agents::PermissionRequest = serde_json::from_value(json!({
+                "id": "perm_1",
+                "asid": "ses_42",
+                "action": "bash",
+                "resources": [],
+                "save": save,
+                "prompt": "",
+                "options": []
+            }))
+            .unwrap();
+            let rendered =
+                super::permission_notification(&state, "opencode", "ses_42", None, &request)
+                    .render(Locale::En);
+            assert_eq!(rendered.data["options"], expected);
+        }
+    }
+
+    /// `rich_agent_pushes` off sends no command, path, prompt or option label
+    /// while still carrying the approval category and choices; on, the push
+    /// adds the question, action, subject and option labels.
+    #[test]
+    fn native_permission_push_privacy_and_rich_detail() {
+        let mut state = test_state("admin", Vec::new());
+        let request = permission_request(json!([
+            {"index": 0, "label": "Allow once", "decision": "allow"},
+            {"index": 1, "label": "Deny", "decision": "deny"}
+        ]));
+        assert!(!state.config.rich_agent_pushes);
+        let plain = super::permission_notification(&state, "codex", "ses_42", None, &request)
+            .render(Locale::En);
+        let serialized = serde_json::to_string(&json!({
+            "title": plain.title,
+            "body": plain.body,
+            "data": plain.data,
+        }))
+        .unwrap();
+        for needle in [
+            "deploy-secret",
+            "deploy.sh",
+            "/workspace",
+            "bash",
+            "Allow once",
+        ] {
+            assert!(
+                !serialized.contains(needle),
+                "plain push leaked {needle:?}: {serialized}"
+            );
+        }
+        assert_eq!(plain.data["categoryId"], "approval");
+        assert!(plain.data["options"].is_array());
+        assert!(plain.data.get("question").is_none());
+        assert!(plain.data.get("action").is_none());
+        assert!(plain.data.get("subject").is_none());
+        assert!(plain.data.get("option_labels").is_none());
+
+        state.config.rich_agent_pushes = true;
+        let rich = super::permission_notification(&state, "codex", "ses_42", None, &request)
+            .render(Locale::En);
+        assert_eq!(rich.data["question"], "Run deploy-secret.sh?");
+        assert_eq!(rich.data["action"], "bash");
+        assert_eq!(rich.data["subject"], "/workspace/demo/scripts/deploy.sh");
+        assert_eq!(rich.data["option_labels"], json!(["Allow once", "Deny"]));
+        assert_eq!(rich.body, "Run deploy-secret.sh?");
+        assert_eq!(rich.data["categoryId"], "approval");
+    }
+
+    /// An empty prompt falls back to the action and resources, both cut to the
+    /// glance budget, and the first non-empty resource becomes the subject.
+    #[test]
+    fn rich_permission_push_uses_action_and_subject_when_prompt_is_empty() {
+        let mut state = test_state("admin", Vec::new());
+        state.config.rich_agent_pushes = true;
+        let long = format!("/workspace/demo/{}", "a".repeat(200));
+        let request: crate::agents::PermissionRequest = serde_json::from_value(json!({
+            "id": "perm_2",
+            "asid": "ses_42",
+            "action": "bash",
+            "resources": ["", long],
+            "prompt": "   ",
+            "options": []
+        }))
+        .unwrap();
+        let rendered = super::permission_notification(&state, "codex", "ses_42", None, &request)
+            .render(Locale::En);
+        let question = format!("bash: {long}");
+        assert_eq!(
+            rendered.data["question"],
+            crate::truncate(&question, MAX_PUSH_QUESTION_CHARS)
+        );
+        assert_eq!(
+            rendered.data["subject"],
+            crate::truncate(&long, MAX_PUSH_QUESTION_CHARS)
+        );
     }
 
     /// Every agent the runtime offers, after one turn: exactly one completion

@@ -50,6 +50,8 @@ pub struct HandoffSessionBody {
     pub delivery: Option<String>,
     #[serde(default)]
     pub auto_approve: Option<bool>,
+    #[serde(default)]
+    pub client_capabilities: Option<crate::agents::domain::ClientCapabilities>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,8 +688,15 @@ pub fn shorten_handoff_path(
             rel = stripped.trim_start_matches(['/', '\\']);
         }
     }
-    if let Some(wt_rest) = rel.strip_prefix(".git/wt-tool/worktrees/") {
-        rel = wt_rest;
+    if let Some(after_git) = rel.strip_prefix(".git/") {
+        if let Some(wt_rest) = after_git.strip_prefix("worktrees/").or_else(|| {
+            after_git
+                .split_once("/worktrees/")
+                .filter(|(tool, _)| !tool.is_empty() && !tool.contains(['/', '\\']))
+                .map(|(_, rest)| rest)
+        }) {
+            rel = wt_rest;
+        }
     }
     let basename = rel
         .rsplit(['/', '\\'])
@@ -929,10 +938,10 @@ mod tests {
 
     #[test]
     fn split_handoff_context_parses_legacy_inline_referenced_files_and_shortens_paths() {
-        let legacy = "Verify the latest changes read-only\n\n<handoff_context>\nSource session: 核心模块示例 [00000000-0000-4000-8000-000000000042] (agent: claude)\nWorking directory: /home/dev/Work/myapp\nReferenced files: /home/dev/Work/myapp/.git/wt-tool/cards/982.md, /home/dev/Work/myapp/.git/wt-tool/worktrees/feature-982-close/modules/orders/usecase.ts\nRecent conversation:\n- User: Check concurrent close handling\n- Assistant: 已更新并发单测\n</handoff_context>";
+        let legacy = "Verify the latest changes read-only\n\n<handoff_context>\nSource session: Billing module [00000000-0000-4000-8000-000000000042] (agent: claude)\nWorking directory: /home/dev/Work/myapp\nReferenced files: /home/dev/Work/myapp/.git/wt-tool/cards/982.md, /home/dev/Work/myapp/.git/wt-tool/worktrees/feature-982-close/modules/orders/usecase.ts\nRecent conversation:\n- User: Check concurrent close handling\n- Assistant: Updated concurrency unit tests\n</handoff_context>";
         let split = split_handoff_context(legacy).expect("legacy split");
         assert_eq!(split.user_text, "Verify the latest changes read-only");
-        assert_eq!(split.context.source_title, "核心模块示例");
+        assert_eq!(split.context.source_title, "Billing module");
         assert_eq!(
             split.context.source_asid.as_deref(),
             Some("00000000-0000-4000-8000-000000000042")
@@ -944,10 +953,7 @@ mod tests {
             split.context.working_directory.as_deref(),
         );
         assert_eq!(base, "usecase.ts");
-        assert_eq!(
-            dir.as_deref(),
-            Some("feature-982-close/modules/orders")
-        );
+        assert_eq!(dir.as_deref(), Some("feature-982-close/modules/orders"));
     }
 
     #[test]

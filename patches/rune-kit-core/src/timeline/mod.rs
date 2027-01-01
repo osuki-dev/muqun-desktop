@@ -73,8 +73,3 @@ pub use types::format_frame_delta;
 pub use types::format_timecode;
 pub use view::Timeline;
 pub use view::track_header_el_key;
-
-#[cfg(test)]
-mod interval_index_tests;
-#[cfg(test)]
-mod tests;

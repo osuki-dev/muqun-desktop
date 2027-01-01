@@ -744,7 +744,9 @@ fn prompt_text(content: &Value) -> Option<String> {
         }
         _ => return None,
     };
-    let text = text.trim();
+    let stripped = crate::mcp::inject::without_discovery_briefing(text.trim());
+    let collapsed = crate::agents::skill_mentions::collapse_skill_blocks_to_plain(stripped);
+    let text = collapsed.trim();
     (!text.is_empty() && !text.starts_with('<')).then(|| text.to_owned())
 }
 

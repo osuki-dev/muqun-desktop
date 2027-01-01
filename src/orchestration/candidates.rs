@@ -274,6 +274,23 @@ pub(super) async fn check_candidate_quota(
     spec: &ReviewerSpec,
     require_mcp: bool,
 ) -> Result<(), (String, bool)> {
+    check_candidate_standing(state, spec, require_mcp, true).await
+}
+
+pub(super) async fn check_existing_session_lead_ready(
+    state: &AppState,
+    spec: &ReviewerSpec,
+    require_mcp: bool,
+) -> Result<(), (String, bool)> {
+    check_candidate_standing(state, spec, require_mcp, false).await
+}
+
+async fn check_candidate_standing(
+    state: &AppState,
+    spec: &ReviewerSpec,
+    require_mcp: bool,
+    enforce_quota: bool,
+) -> Result<(), (String, bool)> {
     if let Some(ref machine) = spec.machine {
         if !is_self_machine(state, Some(machine.as_str())) {
             let Some(peer) = state.peers.resolve(machine).await else {
@@ -344,11 +361,13 @@ pub(super) async fn check_candidate_quota(
             true,
         ));
     }
-    if let Ok(limits) = manager.account_limits(false).await {
-        if let Some((reason, agent_wide)) =
-            is_account_limits_exhausted(&limits, spec.model.as_deref())
-        {
-            return Err((reason, agent_wide));
+    if enforce_quota {
+        if let Ok(limits) = manager.account_limits(false).await {
+            if let Some((reason, agent_wide)) =
+                is_account_limits_exhausted(&limits, spec.model.as_deref())
+            {
+                return Err((reason, agent_wide));
+            }
         }
     }
     Ok(())

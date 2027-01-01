@@ -20,6 +20,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use super::lineage;
 use super::tokens::AssistantSession;
@@ -869,6 +870,7 @@ const MAX_VERIFY_BYTES: usize = 4 * 1024;
 const MAX_TEXT_BYTES: usize = 8 * 1024;
 const MAX_FILES: usize = 100;
 const MAX_CLAIMS: usize = 16;
+const MAX_CLAIM_NOTE_BYTES: usize = 512;
 const MAX_OPEN_ISSUES: usize = 20;
 const MAX_NOTE_BYTES: usize = 2 * 1024;
 const MAX_REVIEW_ISSUES: usize = 50;
@@ -1192,9 +1194,17 @@ pub(crate) struct ResultArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClaimArgs {
+    /// Shell command that was run or attempted.
     pub command: String,
+    /// `true` when the command passed; `false` ONLY for a real code/test failure; omit or `null` when skipped due to missing sandbox/environment access (set `skipped: true`).
     #[serde(default)]
     pub passed: Option<bool>,
+    /// Set `true` when the command could not run (or part of it could not connect) because of missing sandbox/environment capabilities (e.g. no DB, network, or credentials) rather than a code failure. Environment-skipped checks do not fail Shepherd's verification gate.
+    #[serde(default)]
+    pub skipped: bool,
+    /// Optional short explanation (up to 512 bytes), e.g. why a check was skipped due to environment permissions.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1329,13 +1339,23 @@ impl CompleteArgs {
             .verification
             .into_iter()
             .map(|claim| {
+                let note = match claim.note {
+                    Some(text) if !text.trim().is_empty() => Some(bounded_text(
+                        "result.verification note",
+                        text,
+                        MAX_CLAIM_NOTE_BYTES,
+                    )?),
+                    _ => None,
+                };
                 Ok(VerifyClaim {
                     command: bounded_text(
                         "result.verification command",
                         claim.command,
                         MAX_VERIFY_BYTES,
                     )?,
-                    passed: claim.passed,
+                    passed: if claim.skipped { None } else { claim.passed },
+                    skipped: claim.skipped,
+                    note,
                 })
             })
             .collect::<Result<Vec<_>, CallToolResult>>()?;
@@ -2614,6 +2634,126 @@ impl MuqunMcp {
         (caller, caller_parent_asid)
     }
 
+    /// Identify the caller's live Shepherd Lead `(run_id, lead_task_id, lead_task)`
+    /// when `tasks.complete` is called by the Lead to record integrated-branch
+    /// verification results (`result.verification`). Rejects non-Lead scopes,
+    /// finished runs, mismatched `wanted` (`args.task_id`), and calls originating
+    /// while a native subagent tool (`Agent`, `Task`, `dispatch_agent`,
+    /// `invoke_subagent`) is actively running without `tasks.complete` on the
+    /// Lead session's own timeline.
+    async fn resolve_lead_verification_target(
+        &self,
+        call: &lineage::Call<'_>,
+        wanted: Option<&TaskId>,
+    ) -> Option<(String, TaskId, crate::tasks::domain::Task)> {
+        if self.scope != super::run_tokens::ToolScope::All {
+            return None;
+        }
+        let run_caller = super::run_tokens::run_caller(&self.state, &self.session, call).await;
+        if let Some(ref rc) = run_caller {
+            if rc.role != crate::orchestration::kernel::types::Role::Lead {
+                return None;
+            }
+        }
+        let mut asid = run_caller.as_ref().map(|rc| rc.asid.clone());
+        if asid.is_none() {
+            asid = self.caller_lead_session(call).await.map(|(_, a)| a);
+        }
+        if asid.is_none() {
+            asid = self.caller_lead_asid_fast().await;
+        }
+        let standing =
+            admission::standing(&self.state, run_caller.as_ref(), asid.as_deref(), None).await?;
+        if !standing.lead || crate::orchestration::attention::finished(&standing.run) {
+            return None;
+        }
+        let lead_id_str = standing
+            .run
+            .state
+            .lead_task_id
+            .as_deref()
+            .or(standing.run.task_id.as_deref())
+            .or_else(|| run_caller.as_ref().map(|rc| rc.task_id.as_str()))?;
+        let lead_id = TaskId(lead_id_str.to_owned());
+        if wanted.is_some_and(|w| w != &lead_id) {
+            return None;
+        }
+        let lead_task = self.state.tasks.task(&lead_id).await.ok()??;
+        if lineage::session_blocked_by_running_subagent(&self.state, &lead_task.binding, call).await
+        {
+            return None;
+        }
+        Some((standing.run.id, lead_id, lead_task))
+    }
+
+    /// Record `work_result` (`result.verification` / `files` / `open_issues`) on
+    /// Shepherd Lead task `lead_id` and immediately update `run_id`'s
+    /// `gates.failing_claims` without closing or ending the Lead session.
+    async fn record_lead_verification(
+        &self,
+        run_id: &str,
+        lead_id: &TaskId,
+        lead_task: &crate::tasks::domain::Task,
+        work_result: &WorkResult,
+        report: Option<String>,
+        report_path: Option<String>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let report_body =
+            match resolve_completion_report(&self.state, lead_id, report, report_path).await {
+                Ok(text) => text,
+                Err(refused) => return Ok(refused),
+            };
+        if let Some(ref body) = report_body {
+            if let Err(err) = self.state.tasks.save_report(lead_id, body).await {
+                return Ok(task_error(err));
+            }
+        }
+        let merged = match self
+            .state
+            .tasks
+            .record_lead_work_result(lead_id, work_result)
+            .await
+        {
+            Ok(merged) => merged,
+            Err(err) => return Ok(task_error(err)),
+        };
+        let remaining_failing_claims = match crate::orchestration::kernel::submit(
+            &self.state,
+            run_id,
+            crate::orchestration::kernel::types::Input::LeadVerificationRecorded {
+                task_id: lead_id.0.clone(),
+                result: merged,
+            },
+            None,
+        )
+        .await
+        {
+            Ok(updated) => updated
+                .state
+                .gates
+                .failing_claims
+                .into_iter()
+                .filter(|c| !c.answered)
+                .map(|c| {
+                    json!({
+                        "task_id": c.task_id,
+                        "command": c.command,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
+        Ok(ok(json!({
+            "task_id": lead_id.0,
+            "run_id": run_id,
+            "state": lead_task.state,
+            "verification_recorded": true,
+            "session_stays_open": true,
+            "failing_claims": remaining_failing_claims,
+            "note": "Verification recorded on the Shepherd Lead run without closing your Lead session. verification_gate stays \"pending\" while your Lead turn is active and runs automatically once your turn ends.",
+        })))
+    }
+
     /// A delegation admitted to run `run_id` from its Lead's session `asid`
     /// that names neither a parent nor where to tell the end: the session
     /// still holds the credential it had before this run took it over (an
@@ -2918,6 +3058,7 @@ impl MuqunMcp {
     async fn files_transfer(
         &self,
         Parameters(args): Parameters<TransferFileArgs>,
+        ct: CancellationToken,
     ) -> Result<CallToolResult, ErrorData> {
         let direction = match super::transfer::Direction::parse(&args.direction) {
             Ok(dir) => dir,
@@ -2963,10 +3104,12 @@ impl MuqunMcp {
             overwrite: args.overwrite.unwrap_or(false),
             resume: args.resume.unwrap_or(true),
         };
-        Ok(match super::transfer::transfer_file(&peer, request).await {
-            Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))),
-            Err(err) => fail(&err.code, &err.message),
-        })
+        Ok(
+            match super::transfer::transfer_file_with_cancel(&peer, request, &ct).await {
+                Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))),
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
     }
 
     #[tool(
@@ -2983,6 +3126,7 @@ impl MuqunMcp {
     async fn git_sync(
         &self,
         Parameters(args): Parameters<GitSyncArgs>,
+        ct: CancellationToken,
     ) -> Result<CallToolResult, ErrorData> {
         let direction = match super::transfer::Direction::parse(&args.direction) {
             Ok(dir) => dir,
@@ -3028,10 +3172,12 @@ impl MuqunMcp {
             include_uncommitted: args.include_uncommitted.unwrap_or(true),
             allow_dirty_target: args.allow_dirty_target.unwrap_or(false),
         };
-        Ok(match super::transfer::git_sync(&peer, request).await {
-            Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))),
-            Err(err) => fail(&err.code, &err.message),
-        })
+        Ok(
+            match super::transfer::git_sync_with_cancel(&peer, request, &ct).await {
+                Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))),
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
     }
 
     #[tool(
@@ -5067,7 +5213,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.complete",
-        description = "Report your active Muqun task finished (outcome \"done\") or blocked on the user (\"blocked\") with a one-line summary; add result (files changed, verification run, open issues, a review verdict) when you have one, and with \"blocked\" the question you need answered. If task_not_found is returned, report a missing task binding to the Lead instead of retrying or looking for credentials.",
+        description = "Report your active Muqun task finished (outcome \"done\") or blocked on the user (\"blocked\") with a one-line summary; add result (files changed, verification run, open issues, a review verdict) when you have one, and with \"blocked\" the question you need answered. In result.verification, set passed: false only for real code/test failures; use skipped: true (with note) when a check could not run due to missing sandbox/DB/network permissions. A Shepherd Lead session does not call tasks.complete to close its session, except with result.verification to record integrated-branch verification results without closing the Lead session. If task_not_found is returned, report a missing task binding to the Lead instead of retrying or looking for credentials.",
         annotations(
             title = "Complete task",
             read_only_hint = false,
@@ -5095,8 +5241,42 @@ impl MuqunMcp {
             call.args.push(("task_id", id));
         }
         let wanted = args.task_id.clone().map(TaskId);
-        let own = lineage::own_task(&self.state, &self.session, &call, wanted.as_ref()).await;
+        let own = if is_run_lead(&self.session) {
+            None
+        } else {
+            lineage::own_task(&self.state, &self.session, &call, wanted.as_ref()).await
+        };
         let Some(id) = own else {
+            let lead_target = self
+                .resolve_lead_verification_target(&call, wanted.as_ref())
+                .await;
+            if args.outcome == Outcome::Done {
+                if let (Some(ref work_result), Some((run_id, lead_id, lead_task))) =
+                    (&result, lead_target.as_ref())
+                {
+                    if !work_result.verification.is_empty() {
+                        return self
+                            .record_lead_verification(
+                                run_id,
+                                lead_id,
+                                lead_task,
+                                work_result,
+                                args.report.take(),
+                                args.report_path.take(),
+                            )
+                            .await;
+                    }
+                }
+            }
+            if lead_target.is_some() || is_run_lead(&self.session) {
+                return Ok(fail(
+                    "task_not_found",
+                    "Shepherd Lead sessions stay open across turns and finish by replying directly \
+                     in chat. Do not call tasks.complete to close a Lead session; only pass \
+                     result.verification to tasks.complete when recording integrated-branch \
+                     verification checks.",
+                ));
+            }
             return Ok(fail(
                 "task_not_found",
                 "No active Muqun task could be identified for this call. If you were assigned \
@@ -5222,16 +5402,57 @@ impl MuqunMcp {
                 let res = self
                     .state
                     .tasks
-                    .cancel_authorized_with_caller(&self.state, &self.by(), task, caller.as_ref())
+                    .cancel_authorized_detailed(&self.state, &self.by(), task, caller.as_ref())
                     .await;
                 match res {
-                    Ok(view) => {
+                    Ok(outcome) => {
+                        use crate::tasks::service::CancelStopKind;
+                        let view = outcome.view;
                         if let Some(ref c) = caller {
                             if self.state.tasks.notice_of(&id).await.as_ref() == Some(c) {
                                 self.state.tasks.told_view(&view).await;
                             }
                         }
                         let mut payload = json!(view);
+                        payload["was_already_terminal"] = json!(outcome.was_already_terminal);
+                        payload["previous_state"] = json!(outcome.previous_state);
+                        payload["session_released"] = json!(outcome.session_released);
+                        if outcome.cleared_inbox_items > 0 {
+                            payload["cleared_queued_messages"] = json!(outcome.cleared_inbox_items);
+                        }
+                        match &outcome.stop {
+                            Ok(CancelStopKind::Stopped) => {
+                                payload["stopped_running_work"] = json!(true);
+                                payload["stop_status"] = json!("stopped");
+                                if outcome.was_already_terminal {
+                                    payload["stop_note"] = json!(format!(
+                                        "Task was already {:?}, and its still-running session/runtime was stopped.",
+                                        outcome.previous_state
+                                    ));
+                                }
+                            }
+                            Ok(CancelStopKind::NothingRunning) => {
+                                payload["stopped_running_work"] = json!(false);
+                                payload["stop_status"] = json!("nothing_running");
+                                payload["stop_note"] = json!(if outcome.was_already_terminal {
+                                    format!(
+                                        "Task was already in terminal state {:?}; no active turn, live session runtime, or queued message was running to stop.",
+                                        outcome.previous_state
+                                    )
+                                } else {
+                                    "Task marked cancelled; no active turn or live session runtime was running when cancelled.".into()
+                                });
+                            }
+                            Ok(CancelStopKind::StoppingAsync) => {
+                                payload["stopped_running_work"] = json!(true);
+                                payload["stop_status"] = json!("stopping_async");
+                            }
+                            Err(err) => {
+                                payload["stopped_running_work"] = json!(false);
+                                payload["stop_status"] = json!("stop_failed");
+                                payload["stop_error"] = json!(err);
+                            }
+                        }
                         if let Ok(Some(fresh)) = self.state.tasks.task(&id).await {
                             if let Some((source, reason)) =
                                 self.state.tasks.cancellation_provenance(&fresh).await
@@ -6481,7 +6702,7 @@ pub(crate) fn lead_instructions_for(fleet: Option<&str>, underscore_tool_names: 
          Never spend dozens of tool calls reading every source file or running web searches yourself while zero Bots are working. \
          Use exec.run (with name and ready for long-running servers/watchers) for shell commands, tasks.read(task_id, what=\"changes\") to review each settled Bot's diff, and tasks.send to steer or request rework. \
          Use hub.search_tools and hub.call_tool to discover and invoke external MCP servers configured in Muqun's unified MCP Hub, and skills.read for playbooks. \
-         Do not call tasks.complete to close your own Lead session; once all delegated sub-tasks have settled and you have reviewed them, reply directly in chat (Shepherd runs final verification and independent review automatically when your turn ends). \
+         Do not call tasks.complete to close your own Lead session (only call tasks.complete with result.verification when recording integrated-branch verification results to supersede a sub-task's failed check, which keeps your Lead session open); once all delegated sub-tasks have settled and you have reviewed them, reply directly in chat (Shepherd runs final verification and independent review automatically when your turn ends). \
          Never guess API routes, read credential files, print tokens, or restate the completion protocol in a delegated goal.{fleet}"
     );
     if underscore_tool_names {
@@ -9664,6 +9885,7 @@ for line in sys.stdin:
                     verification: vec![VerifyClaim {
                         command: "cargo test parser".into(),
                         passed: Some(true),
+                        ..Default::default()
                     }],
                     open_issues: vec!["error codes undecided".into()],
                     review: None,
@@ -11719,6 +11941,311 @@ for line in sys.stdin:
         assert_eq!(
             state.tasks.get_for_test(&task_id).await.state,
             TaskState::Working
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_grok_delegated_sessions_resolve_tasks_complete_with_digested_args() {
+        use crate::mcp::tokens::Resolved;
+        use crate::tasks::domain::TaskState;
+        use std::sync::Arc;
+
+        let mut state = test_state("admin", Vec::new());
+        state.config.mcp.enabled = true;
+        state.config.mcp.inject_into_agents = true;
+        state.config.listen = "127.0.0.1:8787".into();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let mut grok = FakeAgent::new("grok");
+        grok.scoped = Some(Arc::default());
+        grok.mcp = Some(Arc::new(std::sync::Mutex::new(
+            crate::test_support::FakeMcp {
+                connected: true,
+                ..Default::default()
+            },
+        )));
+        grok.next_asids
+            .lock()
+            .unwrap()
+            .extend(["grok_sub_1".to_owned(), "grok_sub_2".to_owned()]);
+        let delegated_mcp = grok.delegated_mcp.clone();
+
+        // Both concurrent Grok sub-task sessions have `muqun__tasks.complete`
+        // running at the same moment with empty `rawInput: {}` (`x.ai/argsDigest` only).
+        let make_digested = |digest: &str| {
+            let mut item = serde_json::from_value::<crate::agents::domain::ToolCall>(json!({
+                "id": format!("call-{digest}"),
+                "name": "other",
+                "title": "muqun__tasks.complete",
+                "input": {},
+                "metadata": { "x.ai/argsDigest": digest },
+                "state": "running",
+                "status": "running"
+            }))
+            .unwrap();
+            item.title = Some("muqun__tasks.complete".into());
+            vec![crate::agents::domain::TimelineItem {
+                id: format!("p-{digest}"),
+                message_id: format!("m-{digest}"),
+                role: crate::agents::domain::TimelineRole::Assistant,
+                part: crate::agents::domain::AgentPart::Tool(item),
+                seq: 1,
+                updated_ms: 100,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }]
+        };
+        for (asid, digest) in [("grok_sub_1", "sha256:aaa"), ("grok_sub_2", "sha256:bbb")] {
+            let mut info = crate::test_support::fake_session(asid, 1);
+            info.status = crate::agents::domain::AgentSessionStatus::Busy;
+            grok.sessions.push(info);
+            grok.session_timelines
+                .insert(asid.into(), make_digested(digest));
+        }
+        state.agent_runtime.attach_for_test(grok.manager()).await;
+
+        let lead_mcp = MuqunMcp::new(
+            state.clone(),
+            AssistantSession {
+                token_id: "tok-claude-lead".into(),
+                binding: TokenBinding::Runtime {
+                    agent_id: "claude".into(),
+                },
+                label: "claude".into(),
+                expires_ms: None,
+            },
+        );
+        let (err1, _, d1) = answer(
+            lead_mcp
+                .tasks_delegate(Parameters(DelegateArgs {
+                    agent_id: Some("grok".into()),
+                    goal: "Audit merchant modal confirm buttons".into(),
+                    cwd: Some(cwd.clone()),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(!err1, "{d1}");
+        let t1 = TaskId(d1["task_id"].as_str().unwrap().to_owned());
+
+        let (err2, _, d2) = answer(
+            lead_mcp
+                .tasks_delegate(Parameters(DelegateArgs {
+                    agent_id: Some("grok".into()),
+                    goal: "Audit admin export filter labels".into(),
+                    cwd: Some(cwd),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(!err2, "{d2}");
+        let t2 = TaskId(d2["task_id"].as_str().unwrap().to_owned());
+
+        let minted_servers = delegated_mcp.lock().unwrap().clone();
+        assert_eq!(minted_servers.len(), 2, "expected 2 per-session tokens");
+        let extract_bearer = |val: &Value| -> String {
+            val[0]["headers"][0]["value"]
+                .as_str()
+                .and_then(|h| h.strip_prefix("Bearer "))
+                .expect("Bearer token header")
+                .to_owned()
+        };
+        let tok1 = extract_bearer(&minted_servers[0]);
+        let tok2 = extract_bearer(&minted_servers[1]);
+        assert_ne!(tok1, tok2);
+
+        // Neither session is marked peer-isolated in SQLite.
+        let any_isolated = state
+            .db
+            .call(|c| {
+                Ok(
+                    crate::mcp::session_tokens::session_isolated(c, "grok", "grok_sub_1")?
+                        || crate::mcp::session_tokens::session_isolated(c, "grok", "grok_sub_2")?,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            !any_isolated,
+            "local delegated sessions must not be peer-isolated"
+        );
+
+        let Resolved::Live(ses1) = state.mcp_tokens.resolve(&tok1).await.unwrap() else {
+            panic!("tok1 should resolve live");
+        };
+        let Resolved::Live(ses2) = state.mcp_tokens.resolve(&tok2).await.unwrap() else {
+            panic!("tok2 should resolve live");
+        };
+
+        // Calling `tasks.complete` WITHOUT `task_id` on session 2 completes `t2`
+        // even while session 1 is also running `tasks.complete` with digested args!
+        let mcp2 = MuqunMcp::new(state.clone(), ses2);
+        let (c2_err, _, c2_body) = answer(
+            mcp2.tasks_complete(Parameters(CompleteArgs {
+                summary: "Large 8KB report from Grok session 2".into(),
+                outcome: Outcome::Done,
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!c2_err, "{c2_body}");
+        assert_eq!(c2_body["task_id"], t2.0);
+        assert_eq!(state.tasks.get_for_test(&t2).await.state, TaskState::Done);
+        assert_eq!(
+            state.tasks.get_for_test(&t1).await.state,
+            TaskState::Working
+        );
+
+        // Session 1 completes `t1` cleanly too, even after simulated restart rotation!
+        let rotated_servers =
+            crate::mcp::run_tokens::delegated_runtime_servers(&state.db, "grok", "grok_sub_1")
+                .await
+                .expect("delegated runtime token rotates on reload");
+        let rotated_tok1 = extract_bearer(&rotated_servers);
+        assert_ne!(rotated_tok1, tok1);
+        let Resolved::Live(ses1_reloaded) = state.mcp_tokens.resolve(&rotated_tok1).await.unwrap()
+        else {
+            panic!("rotated tok1 should resolve live");
+        };
+        assert_eq!(ses1.binding, ses1_reloaded.binding);
+
+        let mcp1 = MuqunMcp::new(state.clone(), ses1_reloaded);
+        let (c1_err, _, c1_body) = answer(
+            mcp1.tasks_complete(Parameters(CompleteArgs {
+                summary: "Large 8KB report from Grok session 1".into(),
+                outcome: Outcome::Done,
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!c1_err, "{c1_body}");
+        assert_eq!(c1_body["task_id"], t1.0);
+        assert_eq!(state.tasks.get_for_test(&t1).await.state, TaskState::Done);
+    }
+
+    #[tokio::test]
+    async fn tasks_cancel_stops_runaway_failed_session_runtime_and_reports_when_nothing_running() {
+        use crate::tasks::domain::{Task, TaskKind, TaskOrigin, TaskState};
+        let state = test_state("admin", Vec::new());
+        let mut grok = FakeAgent::new("grok");
+        let mut info = crate::test_support::fake_session("ses_grok_runaway", 1);
+        info.status = crate::agents::domain::AgentSessionStatus::Busy;
+        grok.sessions.push(info);
+        grok.live_runtimes
+            .lock()
+            .unwrap()
+            .insert("ses_grok_runaway".into());
+        grok.inboxes.lock().unwrap().insert(
+            "ses_grok_runaway".into(),
+            vec![json!({"id": "queued-stop-1", "text": "stop emulator restart"})],
+        );
+        let live_runtimes = grok.live_runtimes.clone();
+        let calls = grok.calls.clone();
+        state.agent_runtime.attach_for_test(grok.manager()).await;
+
+        let mcp = MuqunMcp::new(state.clone(), session("%11"));
+        let failed_task = Task {
+            id: TaskId("t_grok_failed_runaway".into()),
+            kind: TaskKind::Delegation,
+            goal: "verify Android emulator flow".into(),
+            cwd: Some("/work".into()),
+            binding: TaskBinding::AgentSession {
+                agent_id: "grok".into(),
+                asid: "ses_grok_runaway".into(),
+            },
+            state: TaskState::Failed,
+            summary: Some("AcpUnexpectedCancel".into()),
+            exit_code: None,
+            created_by: mcp.session.principal(),
+            created_ms: 1_000,
+            updated_ms: 2_000,
+            seq: 2,
+            parent: None,
+            origin: TaskOrigin::Mcp,
+            label: None,
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        let task_id = state.tasks.insert_for_test(&failed_task).await;
+
+        // First `tasks.cancel` on the already-Failed task stops the runaway
+        // background session runtime and clears queued inbox messages.
+        let (err1, _, cancel1) = answer(
+            mcp.tasks_cancel(Parameters(CancelArgs {
+                task_id: task_id.0.clone(),
+                name: None,
+            }))
+            .await,
+        );
+        assert!(!err1, "{cancel1}");
+        assert_eq!(cancel1["state"], "failed");
+        assert_eq!(cancel1["was_already_terminal"], true);
+        assert_eq!(cancel1["previous_state"], "failed");
+        assert_eq!(cancel1["stopped_running_work"], true);
+        assert_eq!(cancel1["stop_status"], "stopped");
+        assert_eq!(cancel1["session_released"], true);
+        assert_eq!(cancel1["cleared_queued_messages"], 1);
+        assert!(live_runtimes.lock().unwrap().is_empty());
+        {
+            let recorded = calls.lock().unwrap().clone();
+            assert!(
+                recorded
+                    .iter()
+                    .any(|c| c == "cancel_inbox_item ses_grok_runaway queued-stop-1"),
+                "expected queued inbox item cancelled, got {recorded:?}"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|c| c == "release_session_runtime ses_grok_runaway"),
+                "expected session runtime released, got {recorded:?}"
+            );
+        }
+
+        // Now mark the session idle in FakeAgent (as releasing its runtime did)
+        // and call `tasks.cancel` again: it must honestly report `nothing_running`.
+        let mut grok_idle = FakeAgent::new("grok");
+        grok_idle
+            .sessions
+            .push(crate::test_support::fake_session("ses_grok_runaway", 2));
+        grok_idle
+            .inboxes
+            .lock()
+            .unwrap()
+            .insert("ses_grok_runaway".into(), Vec::new());
+        state
+            .agent_runtime
+            .attach_for_test(grok_idle.manager())
+            .await;
+
+        let (err2, _, cancel2) = answer(
+            mcp.tasks_cancel(Parameters(CancelArgs {
+                task_id: task_id.0.clone(),
+                name: None,
+            }))
+            .await,
+        );
+        assert!(!err2, "{cancel2}");
+        assert_eq!(cancel2["state"], "failed");
+        assert_eq!(cancel2["was_already_terminal"], true);
+        assert_eq!(cancel2["stopped_running_work"], false);
+        assert_eq!(cancel2["stop_status"], "nothing_running");
+        assert_eq!(cancel2["session_released"], false);
+        assert!(
+            cancel2["stop_note"]
+                .as_str()
+                .is_some_and(|n| n.contains("no active turn")),
+            "expected explicit stop_note when nothing was running: {cancel2}"
         );
     }
 }

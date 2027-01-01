@@ -953,12 +953,8 @@ mod directional_select_tests {
             rt.frame(1.0 / 60.0);
         }
         assert_eq!(rt.state.menu, Some(OpenMenu::Setting("qa".into())));
-        rt.key(rune::KeyEvent {
-            key: rune::Key::Down,
-            mods: Default::default(),
-        });
-        rt.frame(0.02);
-        // A pointer-opened list first enters keyboard navigation on its current value.
+        // Pointer-opened Select highlights the current option ("One") on mount,
+        // so the first Down arrow advances directly to "Two".
         rt.key(rune::KeyEvent {
             key: rune::Key::Down,
             mods: Default::default(),

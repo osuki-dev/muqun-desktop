@@ -219,6 +219,9 @@ pub struct PiDriver {
     /// their own Muqun MCP variables, given to every child started for them
     /// ([`PiDriver::session_env`]); dropped when the session is deleted.
     scoped: Mutex<HashMap<String, Vec<(String, String)>>>,
+    /// Non-isolated local delegated sessions given their own per-session
+    /// `TokenBinding::Runtime` Muqun MCP variables (`create_delegated_session`).
+    delegated: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// The gateway store, which remembers scoped sessions across restarts.
     /// Without it no session can be started with its own credential.
     db: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
@@ -276,6 +279,7 @@ impl PiDriver {
             host: Arc::new(PiHost::new()),
             env,
             scoped: Mutex::new(HashMap::new()),
+            delegated: Mutex::new(HashMap::new()),
             db: std::sync::OnceLock::new(),
             idle_timeout,
             live: Arc::new(Live {
@@ -338,6 +342,16 @@ impl PiDriver {
         model: Option<&ModelRef>,
         own: Option<Vec<(String, String)>>,
     ) -> Result<AgentSessionInfo, AgentError> {
+        self.create_with_env(directory, model, own, true).await
+    }
+
+    async fn create_with_env(
+        &self,
+        directory: Option<&str>,
+        model: Option<&ModelRef>,
+        own: Option<Vec<(String, String)>>,
+        is_scoped: bool,
+    ) -> Result<AgentSessionInfo, AgentError> {
         self.ensure_open()?;
         let _one = self.spawn_lock.lock().await;
         self.ensure_open()?;
@@ -395,7 +409,11 @@ impl PiDriver {
         session.provisional = true;
         session.model = effective_model;
         if let Some(own) = own {
-            self.scoped.lock().unwrap().insert(id.clone(), own);
+            if is_scoped {
+                self.scoped.lock().unwrap().insert(id.clone(), own);
+            } else {
+                self.delegated.lock().unwrap().insert(id.clone(), own);
+            }
         }
         self.adopt(&asid, child, session);
         let info = self
@@ -428,10 +446,12 @@ impl PiDriver {
                 }
                 RunSession::NoTools => {
                     self.scoped.lock().unwrap().remove(id);
+                    self.delegated.lock().unwrap().remove(id);
                     return with_mcp(&self.env, &[]);
                 }
                 RunSession::Fresh(servers) => {
                     self.scoped.lock().unwrap().remove(id);
+                    self.delegated.lock().unwrap().remove(id);
                     return with_mcp(&self.env, &scoped_env(&servers).unwrap_or_default());
                 }
             }
@@ -441,6 +461,22 @@ impl PiDriver {
         }
         if self.isolated(id).await {
             return with_mcp(&self.env, &[]);
+        }
+        if let Some(own) = self.delegated.lock().unwrap().get(id).cloned() {
+            return with_mcp(&self.env, &own);
+        }
+        if let Some(db) = self.db.get() {
+            if let Some(servers) =
+                crate::mcp::run_tokens::delegated_runtime_servers(db, super::KIND, id).await
+            {
+                if let Ok(own) = scoped_env(&servers) {
+                    self.delegated
+                        .lock()
+                        .unwrap()
+                        .insert(id.to_owned(), own.clone());
+                    return with_mcp(&self.env, &own);
+                }
+            }
         }
         self.env.clone()
     }
@@ -1756,6 +1792,33 @@ impl AgentPort for PiDriver {
         })
     }
 
+    fn create_delegated_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a ModelRef>,
+        _mode: Option<&'a str>,
+        auto_approve: bool,
+        mcp_servers: &'a Value,
+    ) -> AgentFuture<'a, AgentSessionInfo> {
+        Box::pin(async move {
+            if !self.scoped_session_credentials() {
+                return self
+                    .create_session_with_auto_approve(directory, model, None, auto_approve)
+                    .await;
+            }
+            let own = scoped_env(mcp_servers)?;
+            let info = self
+                .create_with_env(directory, model, Some(own), false)
+                .await?;
+            if auto_approve {
+                if let Err(error) = self.set_auto_approve(&info.asid.0, true).await {
+                    tracing::warn!(%error, "could not turn on auto-approve for a delegated pi session");
+                }
+            }
+            Ok(info)
+        })
+    }
+
     fn session_mcp_connected<'a>(
         &'a self,
         asid: &'a str,
@@ -1924,6 +1987,10 @@ impl AgentPort for PiDriver {
             };
             child.request(json!({"type": "abort"})).await.map(|_| ())
         })
+    }
+
+    fn has_live_session_runtime<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, bool> {
+        Box::pin(async move { Ok(self.host.get(session_id).is_some()) })
     }
 
     fn release_session_runtime<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, ()> {

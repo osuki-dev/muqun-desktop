@@ -285,4 +285,3 @@ pub(crate) fn compute_row_look(
     };
     (look, y_factor)
 }
-

@@ -4,6 +4,18 @@ use serde_json::{json, Value};
 
 use crate::CONTENT_SCHEMA_VERSION;
 
+fn client_capabilities_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Optional active client rendering profile (negotiated with agent_client_capabilities_v1)",
+        "properties": {
+            "surface": { "type": "string", "enum": ["mobile-app", "desktop", "web"] },
+            "renders": { "type": "array", "items": { "type": "string" } },
+            "fence_languages": { "type": "array", "items": { "type": "string" } }
+        }
+    })
+}
+
 fn agents_plane_schema() -> Value {
     json!({
         "type": "object",
@@ -107,6 +119,24 @@ pub fn openapi_spec() -> Value {
                     "required": ["kind"],
                     "properties": { "kind": { "type": "string", "enum": ["pane", "agent"] } },
                     "additionalProperties": true
+                },
+                "HandoffSessionBody": {
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "text": { "type": "string" },
+                        "client_ref": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$" },
+                        "target_asid": { "type": "string" },
+                        "target_agent_id": { "type": "string" },
+                        "model": { "type": "string" },
+                        "mode": { "type": "string" },
+                        "directory": { "type": "string" },
+                        "attachments": { "type": "array", "items": { "type": "string" } },
+                        "computer_ids": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
+                        "delivery": { "type": "string", "enum": ["steer", "queue"] },
+                        "auto_approve": { "type": "boolean" },
+                        "client_capabilities": client_capabilities_schema()
+                    }
                 }
             },
             "securitySchemes": {
@@ -650,9 +680,19 @@ pub fn openapi_spec() -> Value {
                             "computer_ids": { "type": "array", "maxItems": 8, "items": { "type": "string", "minLength": 1, "maxLength": 256 }, "description": "Immutable machine IDs from the destination Gateway; names are display data only" },
                             "attachments": { "type": "array", "items": { "type": "string" }, "description": "Attachment references owned by this Gateway" },
                             "delivery": { "type": "string", "enum": ["steer", "queue"] },
-                            "client_ref": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$", "description": "Optional submission correlation, echoed on success; not a retry or deduplication guarantee" }
+                            "client_ref": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$", "description": "Optional submission correlation, echoed on success; not a retry or deduplication guarantee" },
+                            "client_capabilities": client_capabilities_schema()
                         }
                     })),
+                    "responses": ok_response()
+                }
+            },
+            "/api/skills": {
+                "get": {
+                    "summary": "List Gateway built-in and user-customizable skills (requires gateway_skills_v1)",
+                    "parameters": [
+                        query_param("trigger", "Optional UI surface trigger filter such as document-scan")
+                    ],
                     "responses": ok_response()
                 }
             },
@@ -1002,6 +1042,37 @@ pub fn openapi_spec() -> Value {
         "parameters":[path_param("id"),{"in":"path","name":"variant","required":true,"schema":{"type":"string","enum":["original","download"]}},{"in":"path","name":"version","required":true,"schema":{"type":"string","pattern":"^[a-f0-9]{64}$"}}],
         "responses":{"200":{"description":"Full fixed original; never append as a range"},"206":{"description":"Fixed original range"},"304":{"description":"Version ETag matched"},"401":{"description":"Missing auth"},"403":{"description":"Invalid credential/peer"},"404":{"description":"Original authorization unavailable"},"409":{"description":"Source/version changed or registration unavailable"},"412":{"description":"Strong version precondition failed"},"416":{"description":"Range not satisfiable"},"503":{"description":"Original storage unavailable"},"507":{"description":"Version storage admission full; sources/originals preserved"}}
     }});
+    spec["paths"]["/api/agent-sessions/{asid}/handoff"] = json!({"post": {
+        "summary": "Hand off a session to an existing session or another agent (requires agent_session_handoff_v1)",
+        "parameters": [path_param("asid")],
+        "requestBody": json_body(json!({
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": { "type": "string" },
+                "client_ref": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$" },
+                "target_asid": { "type": "string" },
+                "target_agent_id": { "type": "string" },
+                "model": { "type": "string" },
+                "mode": { "type": "string" },
+                "directory": { "type": "string" },
+                "attachments": { "type": "array", "items": { "type": "string" } },
+                "computer_ids": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
+                "delivery": { "type": "string", "enum": ["steer", "queue"] },
+                "auto_approve": { "type": "boolean" },
+                "client_capabilities": client_capabilities_schema()
+            }
+        })),
+        "responses": ok_response()
+    }});
+    spec["paths"]["/api/sessions/{session_id}/agent-sessions/{asid}/handoff"] = json!({"post": {
+        "summary": "Hand off a session through the legacy session-scoped route (requires agent_session_handoff_v1)",
+        "parameters": [path_param("session_id"), path_param("asid")],
+        "requestBody": json_body(json!({
+            "$ref": "#/components/schemas/HandoffSessionBody"
+        })),
+        "responses": ok_response()
+    }});
     for (path, item) in tasks_fleet_mcp_paths() {
         spec["paths"][path] = item;
     }
@@ -1066,6 +1137,17 @@ fn task_view_schema() -> Value {
             "children": {
                 "type": "object",
                 "description": "Direct children, counted when the view is made. active: not finished and not waiting",
+                "required": ["total", "active", "waiting", "failed"],
+                "properties": {
+                    "total": { "type": "integer" },
+                    "active": { "type": "integer" },
+                    "waiting": { "type": "integer" },
+                    "failed": { "type": "integer" }
+                }
+            },
+            "bot_children": {
+                "type": "object",
+                "description": "Direct delegated Bot children (`kind = 'delegation'`), excluding `exec.run` command tasks",
                 "required": ["total", "active", "waiting", "failed"],
                 "properties": {
                     "total": { "type": "integer" },

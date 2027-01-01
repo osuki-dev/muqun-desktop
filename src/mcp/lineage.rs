@@ -426,7 +426,10 @@ fn fallback_meta_args<'a>(
     if !input_empty {
         return Cow::Borrowed(input);
     }
-    let Some(meta_input) = metadata.and_then(|m| m.get("x.ai/modelToolInput")) else {
+    let Some(meta_input) = metadata.and_then(|m| {
+        m.get("x.ai/wholeToolInput")
+            .or_else(|| m.get("x.ai/modelToolInput"))
+    }) else {
         return Cow::Borrowed(input);
     };
     match meta_input {
@@ -481,7 +484,10 @@ pub(crate) fn unwrap_mcp_tool_call<'a>(
         if let Some(meta_obj) = part
             .metadata
             .as_ref()
-            .and_then(|m| m.get("x.ai/modelToolInput"))
+            .and_then(|m| {
+                m.get("x.ai/wholeToolInput")
+                    .or_else(|| m.get("x.ai/modelToolInput"))
+            })
             .filter(|v| v.is_object())
         {
             if let Some(unwrapped) = unwrap_mcp_input_envelope(meta_obj, &part.name, part_title) {
@@ -690,6 +696,40 @@ pub(crate) async fn own_task(
     None
 }
 
+/// Whether `binding` points to an `AgentSession` currently running a native
+/// subagent tool (`Agent`, `Task`, `dispatch_agent`, `invoke_subagent`) without
+/// `call` itself running on that session's top-level timeline. Prevents a
+/// native subagent sharing the parent session's credential from completing or
+/// recording results on the parent task.
+pub(crate) async fn session_blocked_by_running_subagent(
+    state: &AppState,
+    binding: &TaskBinding,
+    call: &Call<'_>,
+) -> bool {
+    let TaskBinding::AgentSession { agent_id, asid } = binding else {
+        return false;
+    };
+    let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
+        return false;
+    };
+    let items = session_items(&manager, asid).await;
+    let has_running_subagent = items.iter().any(|item| {
+        matches!(
+            &item.part,
+            AgentPart::Tool(part)
+                if part.state == ToolCallStatus::Running
+                    && matches!(
+                        part.name.as_str(),
+                        "Agent" | "Task" | "dispatch_agent" | "invoke_subagent"
+                    )
+        )
+    });
+    has_running_subagent
+        && !items
+            .iter()
+            .any(|item| runs(item, call) || runs_with_omitted_args(item, call))
+}
+
 /// The open tasks `session` could be calling from (see the module docs).
 async fn fitting(state: &AppState, session: &AssistantSession, call: &Call<'_>) -> Vec<Task> {
     let binding = &session.binding;
@@ -711,31 +751,11 @@ async fn fitting(state: &AppState, session: &AssistantSession, call: &Call<'_>) 
         else {
             return Vec::new();
         };
-        if call.tool == "tasks.complete" {
-            if let (TokenBinding::Run { agent_id, .. }, TaskBinding::AgentSession { asid, .. }) =
-                (binding, &task.binding)
-            {
-                if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
-                    let items = session_items(&manager, asid).await;
-                    let has_running_subagent = items.iter().any(|item| {
-                        matches!(
-                            &item.part,
-                            AgentPart::Tool(part)
-                                if part.state == ToolCallStatus::Running
-                                    && matches!(
-                                        part.name.as_str(),
-                                        "Agent"
-                                            | "Task"
-                                            | "dispatch_agent"
-                                            | "invoke_subagent"
-                                    )
-                        )
-                    });
-                    if has_running_subagent && !items.iter().any(|item| runs(item, call)) {
-                        return Vec::new();
-                    }
-                }
-            }
+        if call.tool == "tasks.complete"
+            && matches!(binding, TokenBinding::Run { .. })
+            && session_blocked_by_running_subagent(state, &task.binding, call).await
+        {
+            return Vec::new();
         }
         return vec![task];
     }
@@ -1900,5 +1920,29 @@ mod tests {
                 asid: "claude_alpha".into(),
             })
         );
+
+        // 3. Grok `_meta["x.ai/wholeToolInput"]` fallback when `rawInput` is `{}`.
+        let mut whole_input_call = calling("other", "running", json!({}));
+        if let AgentPart::Tool(part) = &mut whole_input_call[0].part {
+            part.title = Some("muqun__tasks.complete".into());
+            part.metadata = Some(json!({
+                "x.ai/wholeToolInput": {
+                    "summary": "Recovered from x.ai/wholeToolInput"
+                }
+            }));
+            let (name, args) = unwrap_mcp_tool_call(part);
+            assert!(names_tool(&name, "tasks.complete"));
+            assert_eq!(
+                args.get("summary").and_then(|v| v.as_str()),
+                Some("Recovered from x.ai/wholeToolInput")
+            );
+        }
+
+        // 4. `task_sentence_for_task` stays single-line with `task_id` so transcript
+        //    stripping leaves user-facing prompts clean.
+        let sentence =
+            crate::mcp::inject::task_sentence_for_task("t_abc123", Some("Linked computers: mini."));
+        assert!(!sentence.contains('\n'));
+        assert!(sentence.contains("Assigned task_id: t_abc123"));
     }
 }

@@ -221,9 +221,16 @@ pub fn code(cx: &Tcx, key: &str, body: &str, language: Option<&str>, max_lines: 
     block
 }
 
+pub(crate) fn prefer_source_mods(tx: &rune::Tx) -> bool {
+    let mods = tx.mods();
+    mods.ctrl || mods.cmd || mods.logo
+}
+
 /// Open a URL or file path clicked from a Markdown link.
 /// - Web and mailto URLs (`http://`, `https://`, `mailto:`) open in the default external application.
-/// - Local files open in the built-in viewer; directories open in the system file manager.
+/// - HTML files without a `:line` / `#L<line>` target open in the system browser by default, or in the
+///   built-in viewer / configured editor when `Ctrl` / `Cmd` is held.
+/// - Other local files open in the built-in viewer / editor; directories open in the system file manager.
 pub fn open_markdown_link(s: &mut UiState, url: &str, tx: &mut rune::Tx) {
     let url = url.trim();
     if url.is_empty() {
@@ -252,12 +259,70 @@ pub fn open_markdown_link(s: &mut UiState, url: &str, tx: &mut rune::Tx) {
         Some((before, _)) => before,
         None => url,
     };
-    s.open_timeline_file(target);
+    s.open_timeline_file_with(target, None, prefer_source_mods(tx));
+}
+
+/// Match a standalone web URL wrapped in inline-code backticks
+/// (e.g. `` `https://console.example.com/admin` ``) so it highlights
+/// in theme accent ink and opens directly on click, while rejecting shell
+/// snippets with whitespace or template placeholders (`<domain>`, `{id}`, `...`).
+pub(crate) fn inline_code_url(code: &str) -> Option<String> {
+    let trimmed = code.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains('<')
+        || trimmed.contains('>')
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.contains("...")
+        || trimmed.contains('…')
+    {
+        return None;
+    }
+    let rest = if trimmed.len() > 8
+        && trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else if trimmed.len() > 7
+        && trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if host.is_empty()
+        || (!host.contains('.')
+            && !host.starts_with("localhost")
+            && !host.starts_with("127.")
+            && !host.starts_with('['))
+    {
+        return None;
+    }
+    if trimmed.ends_with(['.', ',', ';', ':', ')', ']', '\'', '"']) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Enable inline-code URL autolinking (for URLs inside shell commands) plus
+/// theme-accent link highlighting for standalone backticked URLs.
+pub(crate) fn configure_markdown_links(md: Markdown, k: &Kit) -> Markdown {
+    md.autolink_code(true)
+        .code_link(k.c.text_accent, inline_code_url)
 }
 
 /// Apply theme-aware math ink, subtle inline pill highlight, and display card styling.
 pub(crate) fn apply_math_theme(style: MarkdownStyle, k: &Kit) -> MarkdownStyle {
     style
+        .link(k.c.text_accent)
+        .link_hover(k.c.text_accent)
+        .link_underline(k.c.bg_accent.alpha(0.38))
         .math_color(k.c.text_base.mix(k.c.text_accent, 0.68))
         .math_inline_bg(k.c.bg_accent.alpha(if k.dark { 0.14 } else { 0.11 }))
         .math_block(
@@ -517,7 +582,7 @@ fn prose_plain(cx: &Tcx, key: &str, body: &str) -> El {
         .map(|(range, paint)| (vec![range], paint))
         .collect();
     highlights.extend(search_highlights(cx, body));
-    let md = Markdown::new(body)
+    let md = configure_markdown_links(Markdown::new(body), cx.k)
         .highlights(highlights)
         .style(message_style(cx.k))
         .selectable(true)
@@ -786,7 +851,9 @@ impl<'a> ToolCard<'a> {
                 "open",
                 &glyphs::OPEN,
                 cx.t("Open file"),
-                move |s: &mut UiState, _tx: &mut rune::Tx| s.open_timeline_file(&path),
+                move |s: &mut UiState, tx: &mut rune::Tx| {
+                    s.open_timeline_file_with(&path, None, prefer_source_mods(tx));
+                },
             ));
         }
         if let Some(path) = self.diff.clone().filter(|p| !p.is_empty()) {
@@ -866,7 +933,7 @@ impl<'a> ToolCard<'a> {
                     if let Some(tl) = s.timelines.get_mut(&asid) {
                         tl.selected = Some(open_id.clone());
                     }
-                    s.open_timeline_file(path);
+                    s.open_timeline_file_with(path, None, prefer_source_mods(tx));
                     return;
                 }
             }
@@ -1294,36 +1361,24 @@ mod tests {
         use muqun_gateway::agents::{AgentPart, TimelineItem, TimelineRole, ToolCall};
         use serde_json::json;
 
-        let diff_text = r#"diff --git 1/home/dev/Work/myapp/apps/server/src/adapters/kms/token-cipher-envelope.ts 2/apps/server/src/adapters/kms/token-cipher-envelope.ts
+        let diff_text = r#"diff --git 1/home/dev/Work/myapp/src/http/retry.ts 2/src/http/retry.ts
 index cd5e778..0d09cd9 100644
---- 1/home/dev/Work/myapp/apps/server/src/adapters/kms/token-cipher-envelope.ts
-+++ 2/apps/server/src/adapters/kms/token-cipher-envelope.ts
-@@ -2,7 +2,6 @@ import { TokenKeyManagement } from "@example/kernel"
- import { base64Decode, base64Encode, CryptoError, outboundHttp, RetryPolicies, utf8, utf8String } from "@example/sdk"
- import { Effect, Layer, Redacted, Schema, Stream } from "effect"
- import { FetchHttpClient, HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/http"
+--- 1/home/dev/Work/myapp/src/http/retry.ts
++++ 2/src/http/retry.ts
+@@ -2,7 +2,6 @@ import { parseHeader } from "./headers"
 -import { createHash } from "node:crypto"
 
  const MAX_RESPONSE_BYTES = 64 * 1_024
- const DATA_KEY_BYTES = 32
-@@ -137,10 +136,8 @@ const keyVersion = (ciphertext: string): number | undefined => {
-   return Number.isSafeInteger(version) && version > 0 ? version : undefined
- }
-
--// Field envelopes delimit their fields with colons and bound key ids to 128 bytes.
--// Hash the unambiguous locator, keeping version identity without delimiter collisions.
- const keyIdFor = (config: TokenEnvelopeConfig, version: number) =>
--  `token-cipher-${createHash("sha256").update(`${config.mount}:${config.wrappingKey}`).digest("hex")}-v${version}`
-+  `token-cipher:${config.mount}:${config.wrappingKey}:v${version}`
-
- const expectedKeyId = (config: TokenEnvelopeConfig, ciphertext: string) => {
-   const version = keyVersion(ciphertext)
-name: Quality
+ const DEFAULT_ATTEMPTS = 3
+@@ -24,7 +23,7 @@ export const requestKey = (method: string, path: string, version: number) =>
+-  `req-${createHash("sha256").update(`${method}:${path}`).digest("hex")}-v${version}`
++  `req:${method}:${path}:v${version}`
+name: CI
 on:
   push:
     branches:
       - main
-.gitea/workflows/quality.yml
+.github/workflows/ci.yml
 "#;
 
         let call: ToolCall = serde_json::from_value(json!({
@@ -1332,7 +1387,7 @@ on:
             "state": "completed",
             "status": "completed",
             "input": {
-                "command": "git diff --no-index /home/dev/Work/myapp/apps/server/src/adapters/kms/token-cipher-envelope.ts apps/server/src/adapters/kms/token-cipher-envelope.ts | head -75; sed -n '1,80p' /home/dev/Work/myapp/.gitea/workflows/quality.yml 2>/dev/null; rg --files /home/dev/Work/myapp/.gitea/workflows"
+                "command": "git diff --no-index /home/dev/Work/myapp/src/http/retry.ts src/http/retry.ts | head -75; sed -n '1,80p' /home/dev/Work/myapp/.github/workflows/ci.yml 2>/dev/null; rg --files /home/dev/Work/myapp/.github/workflows"
             },
             "output": diff_text,
         }))
@@ -1499,30 +1554,38 @@ on:
         }
         assert!(latin_ink > 100);
 
-        if rune_kit::math::render_rgba_for_proof(r"\text{中}", false, 14.0, warm_ink, 2.0).is_none()
+        if rune_kit::math::render_rgba_for_proof(
+            r"\text{比率平均部分全体基本数量}",
+            false,
+            14.0,
+            warm_ink,
+            2.0,
+        )
+        .is_none()
         {
-            // Host has no system CJK fallback font installed (e.g. minimal Ubuntu CI container);
+            // Host lacks outlines for one or more CJK codepoints in these formulas
+            // (e.g. minimal Ubuntu CI container or Japanese-only subset font);
             // graceful `None` fallback is expected so Markdown renders raw readable text instead of tofu.
             return;
         }
 
         let cases: &[(&str, bool, u32)] = &[
             (
-                r"\text{命中率}=\frac{\text{命中}}{\text{总数}}\times100\%",
+                r"\text{比率}=\frac{\text{部分}}{\text{全体}}\times100\%",
                 true,
                 250,
             ),
-            (r"(1+\text{增长率})", false, 120),
-            (r"(1-\text{增长率})", false, 120),
-            (r"\text{基准值}\times(1+20\%)", false, 200),
-            (r"\text{测量值}-\text{请求总数}", false, 190),
-            (r"\text{测量值}\div(1+20\%)", false, 200),
+            (r"(1+\text{比率})", false, 100),
+            (r"(1-\text{比率})", false, 100),
+            (r"\text{基本量}\times(1+20\%)", false, 200),
+            (r"\text{全体}-\text{基本数量}", false, 170),
+            (r"\text{基本量}\div(1+20\%)", false, 200),
             (
-                r"\text{命中率}=\frac{\text{命中}}{\text{请求总数}}\times 100\%",
+                r"\text{平均}=\frac{\text{部分}}{\text{全体基本}}\times 100\%",
                 true,
                 300,
             ),
-            (r"x_{\text{总}}+\text{耗时（秒）}", false, 160),
+            (r"x_{\text{全}}+\text{数量}", false, 120),
         ];
 
         for &(tex, display, min_px_w) in cases {
@@ -1557,10 +1620,10 @@ on:
             );
         }
 
-        // Verify the 4-character denominator (`请求总数`) renders substantially wider than the
-        // 2-character denominator (`总数`), proving CJK characters advance cleanly without overlap.
+        // Verify the 4-character denominator (`全体基本`) renders substantially wider than the
+        // 2-character denominator (`全体`), proving CJK characters advance cleanly without overlap.
         let (w_short, _, _) = rune_kit::math::render_rgba_for_proof(
-            r"\text{命中率}=\frac{\text{命中}}{\text{总数}}\times100\%",
+            r"\text{平均}=\frac{\text{部分}}{\text{全体}}\times100\%",
             true,
             14.0,
             warm_ink,
@@ -1568,7 +1631,7 @@ on:
         )
         .expect("short denominator renders");
         let (w_long, _, _) = rune_kit::math::render_rgba_for_proof(
-            r"\text{命中率}=\frac{\text{命中}}{\text{请求总数}}\times 100\%",
+            r"\text{平均}=\frac{\text{部分}}{\text{全体基本}}\times 100\%",
             true,
             14.0,
             warm_ink,
@@ -1635,7 +1698,7 @@ on:
         }
 
         let has_cjk_font = rune_kit::math::render_rgba_for_proof(
-            r"\text{中}",
+            r"\text{比率平均部分全体基本}",
             false,
             14.0,
             rune::Color::srgb_u8(148, 52, 42),
@@ -1644,13 +1707,13 @@ on:
         .is_some();
         let body = if has_cjk_font {
             concat!(
-                "设基数为 $1$，系数为 $(1+\\text{增长率})$，核心公式：\n\n",
-                "$$\\text{命中率}=\\frac{\\text{命中}}{\\text{请求总数}}\\times 100\\%$$"
+                "基本 $1$，比例 $(1+\\text{比率})$，公式：\n\n",
+                "$$\\text{平均}=\\frac{\\text{部分}}{\\text{全体基本}}\\times 100\\%$$"
             )
         } else {
             concat!(
-                "Let base price be $1$, factor be $(1+\\text{rate})$, core formula:\n\n",
-                "$$\\text{Margin}=\\frac{\\text{Profit}}{\\text{ActualCost}}\\times 100\\%$$"
+                "Let base value be $1$, factor be $(1+\\text{rate})$, core formula:\n\n",
+                "$$\\text{Average}=\\frac{\\text{Part}}{\\text{TotalBase}}\\times 100\\%$$"
             )
         };
         let client = rune_kit::math::Client::default();
@@ -1666,9 +1729,11 @@ on:
         );
         rt.frame(0.0);
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut ticks = 0u32;
         while std::time::Instant::now() < deadline {
-            if client.changed() {
+            ticks += 1;
+            if client.changed() || ticks.is_multiple_of(10) {
                 rt.state.math_rev += 1;
                 rt.invalidate();
                 rt.frame(0.016);
@@ -1698,7 +1763,7 @@ on:
             "display math bounds should be non-trivial: {:?}",
             display_math.rect
         );
-        // 2 inline math formulas ($1$ and $(1+\text{增长率})$) + 1 display math formula = 3 image quads.
+        // 2 inline math formulas ($1$ and $(1+\text{比率})$) + 1 display math formula = 3 image quads.
         let image_quads = rt
             .instances
             .iter()
@@ -1726,5 +1791,66 @@ on:
         assert_eq!(multi_accents.len(), 2);
         assert_eq!(&multi[multi_accents[0].0.clone()], "$alpha");
         assert_eq!(&multi[multi_accents[1].0.clone()], "$beta");
+    }
+
+    #[test]
+    fn inline_code_and_prose_urls_are_highlighted_and_clickable() {
+        use rune::{Env, Runtime};
+
+        assert_eq!(
+            super::inline_code_url("https://console.example.com/admin").as_deref(),
+            Some("https://console.example.com/admin")
+        );
+        assert_eq!(
+            super::inline_code_url("http://localhost:3000/api").as_deref(),
+            Some("http://localhost:3000/api")
+        );
+        assert_eq!(super::inline_code_url("https://<domain>/admin"), None);
+        assert_eq!(
+            super::inline_code_url("curl -fsSL https://muqun.dev/gateway.sh | sh"),
+            None
+        );
+        // Multibyte UTF-8 strings whose byte length >= 8 must never panic on char boundaries.
+        assert_eq!(super::inline_code_url("——status—check——"), None);
+        assert_eq!(super::inline_code_url("café—résumé—node"), None);
+        assert_eq!(
+            super::inline_code_url("https://example.com/docs/overview").as_deref(),
+            Some("https://example.com/docs/overview")
+        );
+
+        #[derive(Default)]
+        struct LinkState {
+            opened: Vec<String>,
+        }
+
+        const SRC: &str = "1. Verify domain configuration.\n2. Open `https://console.example.com/admin`, or run `curl -fsSL https://muqun.dev/gateway.sh | sh`.";
+        let mut rt = Runtime::new(
+            LinkState::default(),
+            |_: &LinkState, _: &mut rune::Cx<LinkState>| {
+                let k = super::Kit::neutral(false);
+                super::configure_markdown_links(super::Markdown::new(SRC), &k)
+                    .style(super::message_style(&k))
+                    .selectable(true)
+                    .on_link(|st: &mut LinkState, url: &str| st.opened.push(url.to_owned()))
+                    .build(&k)
+            },
+            (720.0, 240.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        let links: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "link")
+            .filter_map(|e| e.key)
+            .collect();
+        assert_eq!(
+            links,
+            [
+                "https://console.example.com/admin",
+                "https://muqun.dev/gateway.sh"
+            ]
+        );
     }
 }

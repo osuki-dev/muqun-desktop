@@ -82,6 +82,84 @@ pub(crate) fn prompt_failed<P: AcpProvider>(rejected: &super::client::Rejected) 
     }
 }
 
+/// Extract an optional redacted, bounded reason reported by the native ACP
+/// `session/prompt` reply alongside `stopReason = "cancelled"`.
+pub(crate) fn extract_unexpected_cancel_rpc_reason(value: &Value) -> Option<String> {
+    const KEYS: &[&str] = &[
+        "reason",
+        "cancelReason",
+        "cancel_reason",
+        "detail",
+        "message",
+        "error",
+        "x.ai/cancelReason",
+        "x.ai/stopDetail",
+        "x.ai/reason",
+        "x.ai/error",
+        "code",
+        "status",
+    ];
+    let pick_from = |obj: &Value| -> Option<String> {
+        let map = obj.as_object()?;
+        for key in KEYS {
+            let Some(v) = map.get(*key) else {
+                continue;
+            };
+            let raw = match v {
+                Value::String(s) => s.trim().to_owned(),
+                Value::Number(n) => format!("{key}={n}"),
+                Value::Object(inner) => inner
+                    .get("message")
+                    .or_else(|| inner.get("reason"))
+                    .or_else(|| inner.get("code"))
+                    .and_then(|field| match field {
+                        Value::String(s) => Some(s.trim().to_owned()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+                _ => continue,
+            };
+            if !raw.is_empty() && raw != "cancelled" {
+                let (redacted, _) = crate::mcp::reducer::redact_secrets(&raw);
+                let compact = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+                let bounded: String = compact.chars().take(160).collect();
+                if !bounded.is_empty() {
+                    return Some(bounded);
+                }
+            }
+        }
+        None
+    };
+    pick_from(value).or_else(|| value.get("_meta").and_then(pick_from))
+}
+
+pub(crate) fn format_unexpected_cancel_diagnostics(
+    rpc_reason: Option<&str>,
+    stderr_hint: Option<&str>,
+    stop_reason: Option<&str>,
+    exit_detail: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(reason) = rpc_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("native_reason={reason}"));
+    }
+    if let Some(hint) = stderr_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("stderr_hint={hint}"));
+    }
+    if let Some(stop) = stop_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("transport={stop}"));
+    }
+    if let Some(exit) = exit_detail.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("exit={exit}"));
+    }
+    if parts.is_empty() {
+        "native process returned stopReason=cancelled without extra reason".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
 pub trait AcpProvider: Send + Sync + 'static {
     const KIND: &'static str;
     const LABEL: &'static str;
@@ -1014,6 +1092,10 @@ pub struct AcpDriver<P: AcpProvider> {
     /// this process. After a restart the store says such a session is
     /// isolated and it gets none ([`AcpDriver::start_servers`]).
     scoped_servers: StdMutex<HashMap<String, Value>>,
+    /// Non-isolated local delegated sessions given their own per-session
+    /// `TokenBinding::Runtime` `mcpServers` (`create_delegated_session`) so
+    /// concurrent sibling sessions attribute tool calls deterministically.
+    delegated_servers: StdMutex<HashMap<String, Value>>,
     terminal: StdMutex<Option<Arc<dyn TerminalBridge>>>,
     /// Terminal-held history read by `loaded_timeline`, with the store
     /// modification it was read at.
@@ -1205,6 +1287,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             native_ids: StdMutex::new(HashMap::new()),
             mcp_servers: StdMutex::new(json!([])),
             scoped_servers: StdMutex::new(HashMap::new()),
+            delegated_servers: StdMutex::new(HashMap::new()),
             terminal: StdMutex::new(None),
             terminal_history: StdMutex::new(HashMap::new()),
             followers: StdMutex::new(HashMap::new()),
@@ -1702,10 +1785,12 @@ impl<P: AcpProvider> AcpDriver<P> {
                 }
                 RunSession::NoTools => {
                     self.scoped_servers.lock().unwrap().remove(id);
+                    self.delegated_servers.lock().unwrap().remove(id);
                     return json!([]);
                 }
                 RunSession::Fresh(servers) => {
                     self.scoped_servers.lock().unwrap().remove(id);
+                    self.delegated_servers.lock().unwrap().remove(id);
                     return servers;
                 }
             }
@@ -1715,6 +1800,20 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         if self.isolated(id).await {
             return json!([]);
+        }
+        if let Some(servers) = self.delegated_servers.lock().unwrap().get(id).cloned() {
+            return servers;
+        }
+        if let Some(db) = self.store.get() {
+            if let Some(servers) =
+                crate::mcp::run_tokens::delegated_runtime_servers(db, P::KIND, id).await
+            {
+                self.delegated_servers
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned(), servers.clone());
+                return servers;
+            }
         }
         self.mcp_servers.lock().unwrap().clone()
     }
@@ -3651,7 +3750,8 @@ impl<P: AcpProvider> AcpDriver<P> {
     }
 
     /// A new session; `scoped`: its own `mcpServers`, kept for its later
-    /// starts in this process (`create_scoped_session`).
+    /// starts in this process (`create_scoped_session` when `is_scoped` is
+    /// true, or `create_delegated_session` when `is_scoped` is false).
     async fn create_with(
         &self,
         directory: Option<&str>,
@@ -3659,6 +3759,19 @@ impl<P: AcpProvider> AcpDriver<P> {
         mode: Option<&str>,
         auto_approve: bool,
         scoped: Option<Value>,
+    ) -> Result<AgentSessionInfo, AgentError> {
+        self.create_with_servers(directory, model, mode, auto_approve, scoped, true)
+            .await
+    }
+
+    async fn create_with_servers(
+        &self,
+        directory: Option<&str>,
+        model: Option<&ModelRef>,
+        mode: Option<&str>,
+        auto_approve: bool,
+        custom_servers: Option<Value>,
+        is_scoped: bool,
     ) -> Result<AgentSessionInfo, AgentError> {
         if model.is_some() && !P::MODEL_SELECTION {
             return Err(AgentError::Unsupported("ACP model selection".into()));
@@ -3676,13 +3789,17 @@ impl<P: AcpProvider> AcpDriver<P> {
             && (auto_approve
                 || mode.is_some_and(|m| crate::agents::auto_approve::is_elevating(P::KIND, m)));
         let opened = self
-            .open_launch(directory, None, launch_bypass, scoped.clone())
+            .open_launch(directory, None, launch_bypass, custom_servers.clone())
             .await;
         self.invalidate_session_lists().await;
         let session = opened?;
-        if let Some(servers) = scoped {
+        if let Some(servers) = custom_servers {
             let id = session.state.lock().await.info.asid.0.clone();
-            self.scoped_servers.lock().unwrap().insert(id, servers);
+            if is_scoped {
+                self.scoped_servers.lock().unwrap().insert(id, servers);
+            } else {
+                self.delegated_servers.lock().unwrap().insert(id, servers);
+            }
         }
         if launch_bypass {
             let id = session.state.lock().await.info.asid.0.clone();
@@ -4364,10 +4481,15 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         match update["sessionUpdate"].as_str() {
             Some("session_info_update") => {
-                if let Some(title) = update["title"].as_str() {
+                if let Some(raw_title) = update["title"].as_str() {
+                    let cleaned = crate::agents::skill_mentions::collapse_skill_blocks_to_plain(
+                        crate::mcp::inject::without_discovery_briefing(raw_title),
+                    );
+                    let title = cleaned.trim();
                     let has_real_title = !state.info.title.trim().is_empty()
                         && state.info.title != state.info.asid.0;
-                    if !(has_real_title && is_orchestration_title_noise(title)) {
+                    if !title.is_empty() && !(has_real_title && is_orchestration_title_noise(title))
+                    {
                         state.info.title = title.into();
                     }
                 }
@@ -5010,7 +5132,8 @@ impl<P: AcpProvider> AcpDriver<P> {
                         session.connected.load(Ordering::Acquire)
                             && session.busy.load(Ordering::Acquire)
                     });
-                    let is_command = native_command || text.trim_start().starts_with('/');
+                    let is_command =
+                        native_command || crate::agents::domain::looks_like_slash_command(text);
                     match running {
                         Some(session) if session.supports_any_steering::<P>() && !is_command => {
                             let prepared = operations::prompt_parts(
@@ -5116,7 +5239,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             attachments: !attachments.is_empty(),
             // Direct prompt delivery can carry the same native slash command
             // as run_command; catalogs may be stale or omit extension commands.
-            command: native_command || text.trim_start().starts_with('/'),
+            command: native_command || crate::agents::domain::looks_like_slash_command(text),
         })
     }
 
@@ -6301,24 +6424,60 @@ impl<P: AcpProvider> AcpDriver<P> {
                                         unexpected_cancel = true;
                                         let asid =
                                             session.state.lock().await.info.asid.0.clone();
+                                        if !session.client.is_running()
+                                            && session.client.exit_detail().is_none()
+                                        {
+                                            let _ = session
+                                                .client
+                                                .wait_for_exit(Duration::from_millis(80))
+                                                .await;
+                                        }
+                                        let stop_reason = session.client.stop_reason();
+                                        let exit_detail = session.client.exit_detail();
+                                        let stderr_hint = session.client.stderr_hint();
+                                        let rpc_reason = extract_unexpected_cancel_rpc_reason(&value);
+                                        if matches!(
+                                            stderr_hint,
+                                            Some("rate_limited_429" | "quota_exhausted")
+                                        ) {
+                                            P::observe_model_quota_rejection(
+                                                &session.limits_store,
+                                                active_model.as_deref(),
+                                                None,
+                                                "429 rate limit exceeded",
+                                            );
+                                        }
                                         tracing::warn!(
                                             provider = P::KIND,
                                             session = %asid,
                                             pid = ?session.client.process_id(),
-                                            client_stop_reason = ?session.client.stop_reason(),
-                                            exit_detail = ?session.client.exit_detail(),
+                                            client_stop_reason = ?stop_reason,
+                                            exit_detail = ?exit_detail,
+                                            stderr_hint = ?stderr_hint,
+                                            rpc_reason = ?rpc_reason,
                                             interrupt_source = "native_unrequested",
                                             "ACP session returned stopReason=cancelled without a Gateway interrupt request"
                                         );
+                                        let detail_summary = format_unexpected_cancel_diagnostics(
+                                            rpc_reason.as_deref(),
+                                            stderr_hint,
+                                            stop_reason,
+                                            exit_detail.as_deref(),
+                                        );
+                                        let quota_status = matches!(
+                                            stderr_hint,
+                                            Some("rate_limited_429" | "quota_exhausted")
+                                        )
+                                        .then_some(429);
                                         (
                                             AgentSessionStatus::Failed,
                                             Some(AgentErrorInfo {
                                                 name: "AcpUnexpectedCancel".into(),
                                                 message: format!(
-                                                    "{} ended its turn with stopReason=cancelled without a stop request from Muqun (native process stopped serving or received an external signal); not retried automatically",
+                                                    "{} ended its turn with stopReason=cancelled without a stop request from Muqun ({detail_summary})",
                                                     P::LABEL
                                                 ),
-                                                status: None,
+                                                status: quota_status,
                                                 retry_after_ms: None,
                                             }),
                                         )
@@ -6849,6 +7008,31 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             .await
         })
     }
+    fn create_delegated_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a ModelRef>,
+        mode: Option<&'a str>,
+        auto_approve: bool,
+        mcp_servers: &'a Value,
+    ) -> AgentFuture<'a, AgentSessionInfo> {
+        Box::pin(async move {
+            if !mcp_servers.is_array() {
+                return Err(AgentError::InvalidRequest(
+                    "mcpServers must be a list".into(),
+                ));
+            }
+            self.create_with_servers(
+                directory,
+                model,
+                mode,
+                auto_approve,
+                Some(mcp_servers.clone()),
+                false,
+            )
+            .await
+        })
+    }
     fn get_session<'a>(&'a self, id: &'a str) -> AgentFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
             if let Some(session) = self.retained(id) {
@@ -6908,7 +7092,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
         Box::pin(async move {
             if self.terminal_live(id).await.is_some()
                 || text.trim().is_empty()
-                || text.trim_start().starts_with('/')
+                || crate::agents::domain::looks_like_slash_command(text)
             {
                 return Ok(false);
             }
@@ -6951,6 +7135,16 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .notify("session/cancel", json!({"sessionId": acp_id}))
                 .await
                 .map_err(AgentError::Network)
+        })
+    }
+    fn has_live_session_runtime<'a>(&'a self, id: &'a str) -> AgentFuture<'a, bool> {
+        Box::pin(async move {
+            if self.terminal_live(id).await.is_some() {
+                return Ok(false);
+            }
+            Ok(self.retained(id).is_some_and(|session| {
+                session.connected.load(Ordering::Acquire) || session.busy.load(Ordering::Acquire)
+            }))
         })
     }
     fn release_session_runtime<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
@@ -9153,6 +9347,68 @@ mod inbox_tests {
         );
         steering.set_session_store(|| None);
         run(&fixture, &steering).await;
+    }
+
+    #[tokio::test]
+    async fn an_absolute_file_path_prompt_steers_into_an_active_turn_unlike_a_slash_command() {
+        let fixture = Fixture::new().await;
+        let (tx, _) = broadcast::channel(256);
+        let driver = AcpDriver::<SteeringProvider>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            tx,
+        );
+        driver.set_session_store(|| None);
+        let info = driver.create_session(None, None, None).await.unwrap();
+        let id = info.asid.0.as_str();
+
+        driver.send_prompt(id, "approval", &[], None).await.unwrap();
+        until("permission asked", async || {
+            !driver.get_pending_permissions(id).await.unwrap().is_empty()
+        })
+        .await;
+
+        let path_prompt = "/workspace/docs/proposal-comparison/overview.pdf";
+        let path_with_note = "  /etc/hosts check this entry";
+        driver
+            .send_prompt(id, path_prompt, &[], None)
+            .await
+            .unwrap();
+        driver
+            .send_prompt(id, path_with_note, &[], Some("steer"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            received(&fixture, id),
+            ["approval", path_prompt, path_with_note],
+            "prompts starting with filesystem paths must steer straight into the active turn"
+        );
+        assert!(driver.get_inbox(id).await.unwrap().is_empty());
+
+        driver.send_prompt(id, "/compact", &[], None).await.unwrap();
+        let inbox = driver.get_inbox(id).await.unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["payload"]["text"].as_str(), Some("/compact"));
+        assert_eq!(inbox[0]["delivery"].as_str(), Some("steer"));
+
+        let permission = driver.get_pending_permissions(id).await.unwrap();
+        driver
+            .reply_permission(id, &permission[0].id, PermissionDecision::Allow, None)
+            .await
+            .unwrap();
+        until("turn ended and queued command ran", async || {
+            received(&fixture, id) == ["approval", path_prompt, path_with_note, "/compact"]
+                && driver.get_session(id).await.unwrap().status == AgentSessionStatus::Idle
+        })
+        .await;
+        assert!(driver.get_inbox(id).await.unwrap().is_empty());
+        driver.shutdown().await;
     }
 
     /// A mode switch publishes only the mode: a turn whose end was published

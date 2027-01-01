@@ -3475,6 +3475,7 @@ mod tests {
                     verification: vec![VerifyClaim {
                         command: "xcodebuild test".into(),
                         passed: Some(true),
+                        ..Default::default()
                     }],
                     open_issues: vec!["Follow-up: profile cold launch on iOS 18".into()],
                     ..Default::default()

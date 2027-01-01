@@ -58,11 +58,14 @@ pub fn session(thread: &Value) -> Result<AgentSessionInfo, AgentError> {
         }),
         agent_name: thread["agentNickname"].as_str().map(str::to_owned),
         agent_role: thread["agentRole"].as_str().map(str::to_owned),
-        title: thread["name"]
-            .as_str()
-            .or_else(|| thread["preview"].as_str())
-            .unwrap_or("")
-            .into(),
+        title: crate::agents::skill_mentions::collapse_skill_blocks_to_plain(
+            crate::mcp::inject::without_discovery_briefing(
+                thread["name"]
+                    .as_str()
+                    .or_else(|| thread["preview"].as_str())
+                    .unwrap_or(""),
+            ),
+        ),
         mode: ["source", "threadSource"]
             .into_iter()
             .any(|key| {
@@ -869,9 +872,8 @@ mod tests {
         assert_eq!(
             rows[0].part,
             crate::agents::domain::AgentPart::Text {
-                text:
-                    "[$release-checklist](file:///home/dev/.agents/skills/release-checklist/SKILL.md)"
-                        .into()
+                text: "[$release-checklist](file:///home/dev/.agents/skills/release-checklist/SKILL.md)"
+                    .into()
             }
         );
     }

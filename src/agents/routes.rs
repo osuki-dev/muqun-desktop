@@ -347,6 +347,13 @@ pub struct SendAgentPromptBody {
     pub model: Option<ModelRef>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub client_capabilities: Option<crate::agents::domain::ClientCapabilities>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GatewaySkillsQuery {
+    pub trigger: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -688,6 +695,7 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
             post(revert_agent_session_global),
         )
         .route("/api/agent-catalog", get(get_global_agent_catalog))
+        .route("/api/skills", get(list_gateway_skills))
         .route("/api/agent-projects", get(list_agent_projects_global))
         .route("/api/agent-directories", get(list_agent_directories_global))
         .route(
@@ -1020,24 +1028,55 @@ async fn append_linked_children(
     let missing: Vec<_> = links
         .iter()
         .filter(|(child, owner)| {
-            owner.as_str() == parent && !sessions.iter().any(|s| s.asid.0 == **child)
+            owner.as_str() == parent
+                && !state.agent_runtime.is_ephemeral_session(child)
+                && !state.agent_runtime.is_recently_missing_session(child)
+                && !sessions.iter().any(|s| s.asid.0 == **child)
         })
         .map(|(child, _)| child.clone())
         .collect();
-    for child in missing {
-        let Ok(manager) = state
+    if missing.is_empty() {
+        return;
+    }
+    let resolved = futures::future::join_all(missing.into_iter().map(|child| async move {
+        let manager = if let Some(target_kind) = agent_id.filter(|id| !id.trim().is_empty()) {
+            if let Some(recorded) = state.agent_runtime.recorded_session_agent(&child).await {
+                if recorded != target_kind {
+                    return None;
+                }
+            }
+            state
+                .agent_runtime
+                .request_manager_for_agent(target_kind)
+                .await?
+        } else {
+            match state
+                .agent_runtime
+                .request_manager_for_session(&child)
+                .await
+            {
+                Ok(manager) => manager,
+                Err(super::SessionOwnerMiss::Unknown) => {
+                    state.agent_runtime.remember_missing_session(&child);
+                    return None;
+                }
+                Err(super::SessionOwnerMiss::OwnerNotAttached(_)) => return None,
+            }
+        };
+        let mut info = match manager.sessions().get_session(&child).await {
+            Ok(info) => info,
+            Err(super::ports::agent::AgentError::SessionNotFound(_)) => {
+                if agent_id.is_none() {
+                    state.agent_runtime.remember_missing_session(&child);
+                }
+                return None;
+            }
+            Err(_) => return None,
+        };
+        state
             .agent_runtime
-            .request_manager_for_session(&child)
-            .await
-        else {
-            continue;
-        };
-        if agent_id.is_some_and(|id| id != manager.agent().kind()) {
-            continue;
-        }
-        let Ok(mut info) = manager.sessions().get_session(&child).await else {
-            continue;
-        };
+            .record_session_route(&info.asid.0, manager.agent().kind())
+            .await;
         if info.deleted
             || query
                 .directory
@@ -1048,11 +1087,13 @@ async fn append_linked_children(
                 .as_deref()
                 .is_some_and(|text| !info.title.to_lowercase().contains(&text.to_lowercase()))
         {
-            continue;
+            return None;
         }
         info.parent_id = Some(parent.to_owned());
-        sessions.push(info);
-    }
+        Some(info)
+    }))
+    .await;
+    sessions.extend(resolved.into_iter().flatten());
 }
 
 async fn do_list_agent_sessions(
@@ -2120,6 +2161,13 @@ async fn do_find_agent_files(
     Ok(Json(content_envelope(json!(hits))))
 }
 
+fn resets_client_briefing_slash_command(text: &str) -> bool {
+    let Some(token) = text.split_whitespace().next() else {
+        return false;
+    };
+    matches!(token, "/clear" | "/compact")
+}
+
 async fn do_send_agent_prompt(
     state: &AppState,
     asid: &str,
@@ -2159,23 +2207,35 @@ async fn do_send_agent_prompt(
         state, &manager, asid, &body.text,
     )
     .await;
-    let text = if let Some(context) = context {
-        let info = manager
-            .sessions()
-            .get_session(asid)
-            .await
-            .map_err(agent_error)?;
-        super::computer_context::prepare(
-            state,
-            manager.agent().as_ref(),
-            asid,
-            info.directory.as_deref(),
+    let is_slash_command = crate::agents::domain::looks_like_slash_command(&body.text);
+    let reset_client_briefing =
+        is_slash_command && resets_client_briefing_slash_command(&body.text);
+    let session_dir = if context.is_some() || (!is_slash_command && body.text.contains('$')) {
+        Some(
+            manager
+                .sessions()
+                .get_session(asid)
+                .await
+                .map_err(agent_error)?
+                .directory,
         )
-        .await
-        .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
-        format!("{}\n\n{}", body.text, context)
     } else {
-        body.text.clone()
+        None
+    };
+    let (expanded_user_text, display_user_text) = if !is_slash_command && body.text.contains('$') {
+        let prompt_skills = crate::mcp::skills::user_facing_prompt_skills().await;
+        super::skill_mentions::expand_prompt_skill_mentions(&body.text, &prompt_skills)
+    } else {
+        (body.text.clone(), body.text.clone())
+    };
+    let text = if let Some(context) = context {
+        let dir = session_dir.as_ref().and_then(Option::as_deref);
+        super::computer_context::prepare(state, manager.agent().as_ref(), asid, dir)
+            .await
+            .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+        format!("{}\n\n{}", expanded_user_text, context)
+    } else {
+        expanded_user_text
     };
     let bot_injection =
         crate::orchestration::bots::runtime::prepare_direct_bot_prompt(state, &manager, asid).await;
@@ -2186,18 +2246,33 @@ async fn do_send_agent_prompt(
         Some(inj) if !inj.appendix.is_empty() => format!("{text}\n\n{}", inj.appendix),
         _ => text,
     };
+    let (text, pending_client_briefing) = if !is_slash_command {
+        if let Some(ref client_caps) = body.client_capabilities {
+            crate::mcp::inject::prepare_client_capabilities_briefing(asid, &text, client_caps)
+        } else {
+            (text, None)
+        }
+    } else {
+        (text, None)
+    };
     let text = if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
         let ready = if body.computer_ids.is_empty() {
-            let info = manager
-                .sessions()
-                .get_session(asid)
-                .await
-                .map_err(agent_error)?;
+            let dir = match session_dir.as_ref() {
+                Some(d) => d.clone(),
+                None => {
+                    manager
+                        .sessions()
+                        .get_session(asid)
+                        .await
+                        .map_err(agent_error)?
+                        .directory
+                }
+            };
             match super::computer_context::prepare(
                 state,
                 manager.agent().as_ref(),
                 asid,
-                info.directory.as_deref(),
+                dir.as_deref(),
             )
             .await
             {
@@ -2238,18 +2313,26 @@ async fn do_send_agent_prompt(
         .send_with_receipt(
             &session_id,
             &text,
-            &body.text,
+            &display_user_text,
             attachments,
             body.delivery.as_deref(),
         )
         .await
-        .inspect_err(|_| state.tasks.person_prompt_failed(asid, prompted))
+        .inspect_err(|_| {
+            state.tasks.person_prompt_failed(asid, prompted);
+        })
         .map_err(|e| match e {
             super::ports::agent::AgentError::InvalidRequest(_)
             | super::ports::agent::AgentError::TerminalInteraction(_)
             | super::ports::agent::AgentError::OpenRequired(_) => agent_error(e),
             _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
         })?;
+    if let Some(briefing) = pending_client_briefing.as_deref() {
+        crate::mcp::inject::commit_client_briefing(asid, briefing);
+    }
+    if reset_client_briefing {
+        crate::mcp::inject::forget_client_briefing(asid);
+    }
     if let Some(inj) = bot_injection {
         crate::orchestration::bots::runtime::finish_direct_bot_prompt(state, inj).await;
     }
@@ -2272,7 +2355,7 @@ async fn do_send_agent_prompt(
         .mirror()
         .present_user_prompt(
             &session_id,
-            &body.text,
+            &display_user_text,
             origin,
             native_message_id.as_deref(),
             held_since,
@@ -2466,8 +2549,18 @@ async fn do_handoff_agent_session(
         }
     }
 
+    let is_slash_command = crate::agents::domain::looks_like_slash_command(&body.text);
+    let reset_client_briefing =
+        is_slash_command && resets_client_briefing_slash_command(&body.text);
+    let (expanded_handoff_text, linked_handoff_text) =
+        if !is_slash_command && body.text.contains('$') {
+            let prompt_skills = crate::mcp::skills::user_facing_prompt_skills().await;
+            super::skill_mentions::expand_prompt_skill_mentions(&body.text, &prompt_skills)
+        } else {
+            (body.text.clone(), body.text.clone())
+        };
     let wire_text = super::handoff::format_handoff_wire_prompt(
-        &body.text,
+        &expanded_handoff_text,
         handoff_context.as_deref(),
         comp_context.as_deref(),
     );
@@ -2484,6 +2577,19 @@ async fn do_handoff_agent_session(
         Some(inj) if !inj.appendix.is_empty() => format!("{wire_text}\n\n{}", inj.appendix),
         _ => wire_text,
     };
+    let (wire_text, pending_client_briefing) = if !is_slash_command {
+        if let Some(ref client_caps) = body.client_capabilities {
+            crate::mcp::inject::prepare_client_capabilities_briefing(
+                &target_info.asid.0,
+                &wire_text,
+                client_caps,
+            )
+        } else {
+            (wire_text, None)
+        }
+    } else {
+        (wire_text, None)
+    };
     let wire_text = if discover_tools {
         crate::mcp::inject::brief_session(
             target_manager.agent().as_ref(),
@@ -2497,7 +2603,7 @@ async fn do_handoff_agent_session(
     let display_text = if body.text.trim().is_empty() {
         format!("Continue from {}", source_info.title.trim())
     } else {
-        body.text.clone()
+        linked_handoff_text
     };
     let attachments = body.attachments.as_deref().unwrap_or(&[]);
     let target_sid = target_info.asid.clone();
@@ -2521,13 +2627,21 @@ async fn do_handoff_agent_session(
             body.delivery.as_deref(),
         )
         .await
-        .inspect_err(|_| state.tasks.person_prompt_failed(&target_sid.0, prompted))
+        .inspect_err(|_| {
+            state.tasks.person_prompt_failed(&target_sid.0, prompted);
+        })
         .map_err(|e| match e {
             super::ports::agent::AgentError::InvalidRequest(_)
             | super::ports::agent::AgentError::TerminalInteraction(_)
             | super::ports::agent::AgentError::OpenRequired(_) => agent_error(e),
             _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
         })?;
+    if let Some(briefing) = pending_client_briefing.as_deref() {
+        crate::mcp::inject::commit_client_briefing(&target_sid.0, briefing);
+    }
+    if reset_client_briefing {
+        crate::mcp::inject::forget_client_briefing(&target_sid.0);
+    }
     if let Some(inj) = bot_injection {
         crate::orchestration::bots::runtime::finish_direct_bot_prompt(state, inj).await;
     }
@@ -2591,6 +2705,7 @@ async fn do_revert_agent_session(
         .revert_session(&AgentSessionId(asid.to_string()), &body.message_id)
         .await
         .map_err(|e| api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()))?;
+    crate::mcp::inject::forget_client_briefing(asid);
 
     Ok(Json(content_envelope(json!({
         "status": "ok",
@@ -2700,7 +2815,7 @@ async fn do_reply_agent_permission(
             body.message.as_deref(),
         )
         .await
-        .map_err(|e| api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()))?;
+        .map_err(agent_error)?;
 
     Ok(Json(content_envelope(json!({ "replied": true }))))
 }
@@ -3689,6 +3804,17 @@ pub async fn get_global_agent_catalog(
         merged_mcp.extend(cat.mcp);
     }
 
+    for gw_skill in crate::mcp::skills::gateway_catalog_skill_infos().await {
+        if !merged_skills
+            .iter()
+            .any(|existing: &crate::agents::domain::SkillInfo| {
+                existing.id.eq_ignore_ascii_case(&gw_skill.id)
+            })
+        {
+            merged_skills.push(gw_skill);
+        }
+    }
+
     let mut catalog = crate::agents::domain::AgentCatalog {
         models: merged_models,
         modes: merged_modes,
@@ -4440,8 +4566,10 @@ async fn do_list_agent_session_descendants(
                 }
             }))
             .await;
+            let mut combined = Vec::new();
+            let mut parent_had_success = false;
             for (kind, res) in results {
-                let mut list = match res {
+                let list = match res {
                     Ok(list) => list,
                     Err(e) => {
                         tracing::warn!(
@@ -4453,26 +4581,34 @@ async fn do_list_agent_session_descendants(
                         continue;
                     }
                 };
-                append_linked_children(state, &q, Some(kind), &mut list).await;
-                filter_superseded_bot_sessions(state, &mut list).await;
-                apply_session_parent_links(state, &mut list).await;
-                list.retain(|info| q.keeps_parent(info.parent_id.as_deref()));
+                parent_had_success = true;
                 any_success = true;
                 for session in list {
-                    if !seen.insert(session.asid.0.clone()) {
-                        continue;
-                    }
-                    if sessions.len() >= MAX_DESCENDANTS {
-                        truncated = true;
-                        break 'walk;
-                    }
                     state
                         .agent_runtime
                         .record_session_route(&session.asid.0, kind)
                         .await;
-                    next.push(session.asid.0.clone());
-                    sessions.push(session);
+                    combined.push(session);
                 }
+            }
+            if !parent_had_success {
+                continue;
+            }
+            append_linked_children(state, &q, agent_id, &mut combined).await;
+            combined.retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
+            filter_superseded_bot_sessions(state, &mut combined).await;
+            apply_session_parent_links(state, &mut combined).await;
+            combined.retain(|info| q.keeps_parent(info.parent_id.as_deref()));
+            for session in combined {
+                if !seen.insert(session.asid.0.clone()) {
+                    continue;
+                }
+                if sessions.len() >= MAX_DESCENDANTS {
+                    truncated = true;
+                    break 'walk;
+                }
+                next.push(session.asid.0.clone());
+                sessions.push(session);
             }
         }
         frontier = next;
@@ -4635,6 +4771,7 @@ async fn do_delete_agent_session(
         .delete_session(asid)
         .await
         .map_err(agent_error)?;
+    crate::mcp::inject::forget_client_briefing(asid);
     // OpenCode deletes the children too, but it also announces each one on the
     // stream, so the mirror only has to forget this session here.
     manager
@@ -4800,6 +4937,7 @@ async fn clear_agent_session_revert(
         .clear_revert(&asid)
         .await
         .map_err(agent_error)?;
+    crate::mcp::inject::forget_client_briefing(&asid);
     Ok(Json(content_envelope(json!({ "cleared": true }))))
 }
 
@@ -5048,17 +5186,36 @@ async fn move_agent_session(
         ));
     }
     require_directory(Some(directory))?;
-    manager
-        .agent()
-        .move_session(&asid, directory)
-        .await
-        .map_err(agent_error)?;
-    crate::orchestration::bots::cwd_tracker::note_explicit_move(
-        &state.generation,
-        &asid,
-        directory,
-        false,
-    );
+    match manager.agent().move_session(&asid, directory).await {
+        Ok(()) => {
+            let native_matches = manager
+                .agent()
+                .get_session(&asid)
+                .await
+                .ok()
+                .and_then(|n| n.directory)
+                .as_deref()
+                == Some(directory);
+            crate::orchestration::bots::cwd_tracker::note_explicit_move(
+                &state.generation,
+                &asid,
+                directory,
+                !native_matches,
+            );
+        }
+        Err(crate::agents::ports::agent::AgentError::Unsupported(_))
+            if crate::orchestration::bots::store::is_bot_home(&state.db, &asid).await =>
+        {
+            crate::orchestration::bots::cwd_tracker::set_active_cwd_override(&asid, directory);
+            crate::orchestration::bots::cwd_tracker::note_explicit_move(
+                &state.generation,
+                &asid,
+                directory,
+                true,
+            );
+        }
+        Err(err) => return Err(agent_error(err)),
+    }
     sync_session_cwd_bindings(&state, &asid, directory).await;
     let info = manager
         .sessions()
@@ -5095,6 +5252,7 @@ async fn stage_agent_session_revert(
         .stage_revert(&asid, message_id, body.files)
         .await
         .map_err(agent_error)?;
+    crate::mcp::inject::forget_client_briefing(&asid);
     // `Session.Revert` comes back under `data`; it is mapped rather than
     // forwarded so the app reads the same snake_case shape it already reads
     // on `info.revert`.
@@ -5119,7 +5277,19 @@ async fn commit_agent_session_revert(
         .commit_revert(&asid)
         .await
         .map_err(agent_error)?;
+    crate::mcp::inject::forget_client_briefing(&asid);
     Ok(Json(content_envelope(json!({ "committed": true }))))
+}
+
+pub async fn list_gateway_skills(
+    State(state): State<AppState>,
+    Query(query): Query<GatewaySkillsQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    Ok(Json(content_envelope(
+        crate::mcp::skills::gateway_skills_api_json(query.trigger.as_deref()).await,
+    )))
 }
 
 /// Activate a skill by id. The activation is a message OpenCode appends to
@@ -5141,12 +5311,41 @@ async fn activate_agent_skill(
         ));
     }
     validate_text(skill)?;
-    manager
+    match manager
         .agent()
         .activate_skill(&asid, skill, body.resume)
         .await
-        .map_err(agent_error)?;
-    Ok(Json(content_envelope(json!({ "status": "ok" }))))
+    {
+        Ok(()) => Ok(Json(content_envelope(json!({ "status": "ok" })))),
+        Err(super::ports::agent::AgentError::Unsupported(what))
+            if what == "activate_skill" && body.resume != Some(false) =>
+        {
+            if let Some(resolved) = crate::mcp::skills::find_user_facing_skill(skill).await {
+                let _ = do_send_agent_prompt(
+                    &state,
+                    &asid,
+                    SendAgentPromptBody {
+                        text: format!("${}", resolved.name),
+                        client_ref: None,
+                        computer_ids: Vec::new(),
+                        attachments: None,
+                        delivery: None,
+                        model: None,
+                        reasoning_effort: None,
+                        client_capabilities: None,
+                    },
+                    &headers,
+                )
+                .await?;
+                Ok(Json(content_envelope(json!({ "status": "ok" }))))
+            } else {
+                Err(agent_error(super::ports::agent::AgentError::Unsupported(
+                    what,
+                )))
+            }
+        }
+        Err(err) => Err(agent_error(err)),
+    }
 }
 
 async fn compact_agent_session(
@@ -5162,6 +5361,7 @@ async fn compact_agent_session(
         .compact_session(&asid, delivery.as_deref())
         .await
         .map_err(agent_error)?;
+    crate::mcp::inject::forget_client_briefing(&asid);
     // The reply is the inbox item the request was admitted as.
     Ok(Json(content_envelope(json!({
         "requested": true,
@@ -5662,6 +5862,52 @@ mod tests {
         let (status, Json(body)) = agent_error(AgentError::SessionNotFound("gone".into()));
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"]["code"], "session_not_found");
+    }
+
+    /// Replying to a permission the agent no longer has is the agent's own
+    /// status, not a 502: a missing session is 404, a malformed request 400,
+    /// and only a real backend failure stays 502 `agent_error`.
+    #[tokio::test]
+    async fn replying_to_a_missing_permission_keeps_the_agent_status() {
+        use super::super::ports::agent::AgentError;
+        for (error, status, code) in [
+            (
+                AgentError::SessionNotFound("ses_1".into()),
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+            ),
+            (
+                AgentError::InvalidRequest("permission reply is malformed".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                AgentError::RequestFailed("agent crashed".into()),
+                StatusCode::BAD_GATEWAY,
+                "agent_error",
+            ),
+        ] {
+            let mut agent = FakeAgent::new("opencode").with_sessions(&[("ses_1", 1)]);
+            agent.reply_permission_error = Some(error);
+            let state = state_with(vec![agent]).await;
+            let refusal = do_reply_agent_permission(
+                &state,
+                "ses_1",
+                "perm_1",
+                ReplyPermissionBody {
+                    decision: "allow".into(),
+                    message: None,
+                },
+                &device_headers(),
+            )
+            .await
+            .expect_err("the agent refused the reply");
+            assert_eq!(refusal.0, status);
+            assert_eq!(
+                crate::test_support::error_body(&refusal)["error"]["code"],
+                code
+            );
+        }
     }
 
     /// A folder that has been deleted is a 404 that names it, never a 502 --
@@ -6778,6 +7024,7 @@ mod tests {
                 delivery: None,
                 model: None,
                 reasoning_effort: None,
+                client_capabilities: None,
             },
             &device_headers(),
         )

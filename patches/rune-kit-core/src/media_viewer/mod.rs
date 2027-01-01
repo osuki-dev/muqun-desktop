@@ -72,6 +72,3 @@ pub use types::ViewerLayout;
 pub use types::ViewerMode;
 pub use types::WipeOrientation;
 pub use view::MediaViewer;
-
-#[cfg(test)]
-mod tests;

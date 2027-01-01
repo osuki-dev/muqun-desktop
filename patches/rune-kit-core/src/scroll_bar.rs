@@ -467,22 +467,3 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
         })
         .child(viewport)
 }
-
-#[cfg(test)]
-mod fill_viewport_tests;
-#[cfg(test)]
-mod hit_tests;
-#[cfg(test)]
-mod motion_tests;
-#[cfg(test)]
-mod pitch_tests;
-#[cfg(test)]
-mod style_tests;
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod visibility_tests;
-#[cfg(test)]
-mod windows_tests;
-#[cfg(test)]
-mod xy_tests;

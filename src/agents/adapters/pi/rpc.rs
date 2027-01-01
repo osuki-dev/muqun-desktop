@@ -700,7 +700,7 @@ impl PiChild {
                 && record
                     .get("message")
                     .and_then(Value::as_str)
-                    .is_some_and(|message| message.trim_start().starts_with('/')));
+                    .is_some_and(crate::agents::domain::looks_like_slash_command));
         if executable {
             if let Ok(mut activity) = self.activity.lock() {
                 activity.observe_execution(if kind == Some("bash") {

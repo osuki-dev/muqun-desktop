@@ -20,7 +20,11 @@ pub(crate) fn session(id: &str, directory: &str, value: &Value) -> AgentSessionI
         asid: id.into(),
         agent_id: String::new(),
         backend_session_id: id.into(),
-        title: value["title"].as_str().unwrap_or_default().into(),
+        title: crate::agents::skill_mentions::collapse_skill_blocks_to_plain(
+            crate::mcp::inject::without_discovery_briefing(
+                value["title"].as_str().unwrap_or_default(),
+            ),
+        ),
         mode: value
             .pointer("/modes/currentModeId")
             .and_then(Value::as_str)
@@ -1258,6 +1262,7 @@ impl Projection {
                                     .and_then(|t| t.get("name"))
                                     .and_then(Value::as_str)
                             })
+                            .or_else(|| meta.get("x.ai/modelToolName").and_then(Value::as_str))
                     })
                     .map(str::trim)
                     .filter(|s| !s.is_empty());

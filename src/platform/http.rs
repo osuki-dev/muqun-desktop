@@ -389,7 +389,7 @@ pub(crate) fn validate_push_token(token: &str) -> ApiResult<()> {
 /// client's registered approve/deny actions) is also set on the message
 /// itself: Expo reads it there, and only there does the lock screen show
 /// the actions.
-fn expo_message(
+pub(crate) fn expo_message(
     token: &str,
     title: &str,
     body: &str,

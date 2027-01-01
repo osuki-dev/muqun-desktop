@@ -1570,7 +1570,9 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
                     .role("button")
                     .label(label.clone())
                     .help(label)
-                    .on_press(move |s: &mut crate::ui::UiState| s.open_timeline_file(&open_path));
+                    .on_press(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
+                        s.open_timeline_file_with(&open_path, None, super::prefer_source_mods(tx));
+                    });
                 plate(k, format!("skill-{id}")).child(interactive)
             } else {
                 plate(k, format!("skill-{id}")).child(head)
@@ -1615,14 +1617,18 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
                     .fill(k.c.bg_accent.alpha(if k.dark { 0.14 } else { 0.09 }))
                     .center()
                     .child(agent_mark);
-                let summary_md = rune_kit::Markdown::new(&summary)
-                    .selectable(true)
-                    .highlights(super::prose_accents(&summary, k))
-                    .style(
-                        super::message_style(k)
-                            .body_font(k.ty.ui_compact.lh(k.ty.ui_compact.size * 1.45)),
-                    )
-                    .build(k);
+                let summary_md =
+                    super::configure_markdown_links(rune_kit::Markdown::new(&summary), k)
+                        .selectable(true)
+                        .highlights(super::prose_accents(&summary, k))
+                        .style(
+                            super::message_style(k)
+                                .body_font(k.ty.ui_compact.lh(k.ty.ui_compact.size * 1.45)),
+                        )
+                        .on_link_tx(|s: &mut crate::ui::UiState, url: &str, tx: &mut rune::Tx| {
+                            super::open_markdown_link(s, url, tx);
+                        })
+                        .build(k);
                 let body = row()
                     .key(format!("sys-handoff-row-{id}"))
                     .w_full()
@@ -2077,8 +2083,8 @@ fn handoff_context_card(
                         .child(stat_row),
                 )
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut crate::ui::UiState| {
-                    s.open_timeline_file(&open_path);
+                .on_press(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
+                    s.open_timeline_file_with(&open_path, None, super::prefer_source_mods(tx));
                 }),
             );
         }
@@ -2142,8 +2148,8 @@ fn handoff_context_card(
                         .child(file_label),
                 )
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut crate::ui::UiState| {
-                    s.open_timeline_file(&open_path);
+                .on_press(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
+                    s.open_timeline_file_with(&open_path, None, super::prefer_source_mods(tx));
                 }),
             );
         }
@@ -2551,7 +2557,9 @@ mod tests {
                         description: "Checklist helper".into(),
                         slash: false,
                         autoinvoke: false,
-                        location: Some("/home/dev/.agents/skills/release-checklist/SKILL.md".into()),
+                        location: Some(
+                            "/home/dev/.agents/skills/release-checklist/SKILL.md".into(),
+                        ),
                     },
                     SkillInfo {
                         id: "x".into(),
@@ -2632,7 +2640,9 @@ mod tests {
                         skill: "release-checklist".into(),
                         name: "release-checklist".into(),
                         text: "SECRET RAW SKILL PROSE THAT MUST NEVER RENDER INLINE".into(),
-                        location: Some("/home/dev/.agents/skills/release-checklist/SKILL.md".into()),
+                        location: Some(
+                            "/home/dev/.agents/skills/release-checklist/SKILL.md".into(),
+                        ),
                     },
                     seq: 1,
                     updated_ms: 1,

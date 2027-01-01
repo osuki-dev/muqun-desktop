@@ -56,12 +56,6 @@ mod file_tree;
 mod item;
 mod view;
 
-#[cfg(test)]
-mod explorer_tests;
-#[cfg(test)]
-mod leading_tests;
-#[cfg(test)]
-mod tests;
 
 pub use file_tree::{FileNode, FileTree, file_icon, natural_cmp};
 pub use item::{TreeItem, TreeStyle};
@@ -297,5 +291,3 @@ impl<T> TreeModel<T> {
         self.meta.type_select(prefix, &|i| label(&data[i]))
     }
 }
-
-

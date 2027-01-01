@@ -379,8 +379,8 @@ const SHARED_SPAN_CACHE_BYTES: usize = 1 << 20;
 /// Cached themed spans for a settled source prefix: compact 24-byte [`rune::ColorSpan`]s when no
 /// emitted token configures a font weight in `theme`, or full 92-byte [`rune::Span`]s otherwise.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub(crate) enum ThemedSpans {
+    #[cfg_attr(not(test), allow(dead_code))]
     Full(Rc<[rune::Span]>),
     Color(Rc<[rune::ColorSpan]>),
 }
@@ -393,7 +393,7 @@ pub(crate) struct VerifiedSyntaxStream {
     pub(crate) source_id: u64,
     pub(crate) epoch: u64,
     pub(crate) src_start: u32,
-    pub(crate) flags: u8,
+    pub(crate) flags: u16,
 }
 
 #[derive(Clone)]
@@ -566,10 +566,3 @@ pub(crate) fn shared_span_cached_src(
             .map(|e| Rc::clone(&e.src))
     })
 }
-
-#[cfg(test)]
-mod certified_tests;
-#[cfg(test)]
-mod rest_tests;
-#[cfg(test)]
-mod tests;

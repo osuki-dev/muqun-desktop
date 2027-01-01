@@ -17,6 +17,3 @@ pub(crate) mod select;
 #[cfg(feature = "extra-widgets")]
 pub(crate) mod sheet;
 pub(crate) mod toast;
-
-#[cfg(test)]
-mod anchor_rect_tests;

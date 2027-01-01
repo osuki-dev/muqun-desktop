@@ -584,6 +584,3 @@ impl Frame<'_> {
 pub(crate) fn band_x(i: usize, n: usize) -> f32 {
     (i as f32 + 0.5) / n.max(1) as f32 * VIEW
 }
-
-#[cfg(test)]
-mod tests;

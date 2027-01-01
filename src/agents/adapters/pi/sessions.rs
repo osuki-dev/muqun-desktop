@@ -1246,7 +1246,10 @@ mod tests {
             user("u1", None, expanded),
         ];
         let info = session_info(&file, &entries, AgentSessionStatus::Idle);
-        assert_eq!(info.title, "$release-checklist\n\nExport architecture diagram");
+        assert_eq!(
+            info.title,
+            "$release-checklist\n\nExport architecture diagram"
+        );
     }
 
     #[tokio::test]

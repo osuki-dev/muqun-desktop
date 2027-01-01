@@ -109,7 +109,9 @@ fn file_row(cx: &Tcx, i: usize, file: &tv::PresentedFile) -> El {
     .cursor(Cursor::Pointer)
     .label(file.name.clone())
     .help(file.path.clone())
-    .on_press(move |s: &mut UiState| s.open_timeline_file_on(&path, Some(&origin)))
+    .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+        s.open_timeline_file_with(&path, Some(&origin), super::prefer_source_mods(tx));
+    })
 }
 
 fn task_goal(k: &rune_kit::Kit, goal: &str) -> El {

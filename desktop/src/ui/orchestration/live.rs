@@ -390,7 +390,7 @@ pub(super) fn mao_summary_markdown(k: &Kit, key: &str, body: &str) -> El {
         .code_block(k.c.layer_02, k.c.border_muted.alpha(0.45))
         .code_block_padding(12.0, 10.0)
         .code_margin(8.0, 8.0);
-    rune_kit::Markdown::new(body)
+    super::parts::configure_markdown_links(rune_kit::Markdown::new(body), k)
         .highlights(highlights)
         .style(style)
         .selectable(true)

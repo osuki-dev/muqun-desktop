@@ -1589,6 +1589,279 @@ async fn lead_run_token_refuses_tasks_complete_and_omits_completion_reminder() {
 }
 
 #[tokio::test]
+async fn lead_tasks_complete_records_verification_without_closing_lead_and_clears_failing_claims() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
+    let bot = run_task(&state, "bot-asid", TaskState::Done, 0).await;
+    let (lead_token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+
+    // Seed the run with `lead` as root task and an unanswered Bot `failing_claims` entry.
+    let lead_id_str = lead.0.clone();
+    let bot_id_str = bot.0.clone();
+    state
+        .db
+        .call(move |c| {
+            let request_json = json!({
+                "client_ref": RUN,
+                "goal": "verify orders integration",
+                "cwd": "/work",
+                "coordinator": AGENT,
+                "asid": "lead-asid"
+            })
+            .to_string();
+            let state_json = json!({
+                "mao_phase": "coding",
+                "lead_task_id": lead_id_str,
+                "coder_asid": "lead-asid",
+                "items": [
+                    {
+                        "task_id": lead_id_str,
+                        "role": "lead",
+                        "title": "Lead",
+                        "status": { "kind": "running" },
+                        "attempt": 1
+                    },
+                    {
+                        "task_id": bot_id_str,
+                        "role": "bot",
+                        "title": "Orders Bot",
+                        "status": { "kind": "settled", "state": "done" },
+                        "attempt": 1
+                    }
+                ],
+                "gates": {
+                    "failing_claims": [
+                        {
+                            "task_id": bot_id_str,
+                            "command": "bun test --isolate plugins/platform/orders",
+                            "answered": false
+                        }
+                    ]
+                }
+            })
+            .to_string();
+            c.execute(
+                "UPDATE orchestration_runs SET task_id = ?2, request = ?3, state_json = ?4 WHERE id = ?1",
+                rusqlite::params![RUN, lead_id_str, request_json, state_json],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 1. Before recording, `tasks.read(what: "run")` exposes the standing `failing_claims`.
+    let (_, err_before, run_before) =
+        call(&state, &lead_token, "tasks.read", json!({ "what": "run" })).await;
+    assert_eq!(err_before, None, "{run_before}");
+    assert_eq!(
+        answer(&run_before)["auto_review"]["failing_claims"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "{run_before}"
+    );
+
+    // 2. Calling `tasks.complete` WITHOUT `task_id` and WITH `result.verification`
+    //    records the passing verification without closing the Lead session (`Working`
+    //    stays `Working`), and immediately clears `failing_claims`.
+    let (_, err_rec, rec_body) = call(
+        &state,
+        &lead_token,
+        "tasks.complete",
+        json!({
+            "summary": "Verified orders suite on integrated branch (501 passed, 0 failed)",
+            "result": {
+                "verification": [
+                    {
+                        "command": "bun test --isolate plugins/platform/orders",
+                        "passed": true
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(err_rec, None, "{rec_body}");
+    let rec = answer(&rec_body);
+    assert_eq!(rec["task_id"], lead.0);
+    assert_eq!(rec["verification_recorded"], true);
+    assert_eq!(rec["session_stays_open"], true);
+    assert_eq!(rec["failing_claims"], json!([]));
+    assert_eq!(
+        state.tasks.get_for_test(&lead).await.state,
+        TaskState::Working,
+        "Lead task must stay Working after recording verification"
+    );
+    assert_eq!(
+        state
+            .tasks
+            .result_of(&lead)
+            .await
+            .unwrap()
+            .expect("Lead WorkResult stored")
+            .verification
+            .len(),
+        1
+    );
+
+    // `tasks.read(what: "run")` immediately reflects `failing_claims: []`.
+    let (_, err_after, run_after) =
+        call(&state, &lead_token, "tasks.read", json!({ "what": "run" })).await;
+    assert_eq!(err_after, None, "{run_after}");
+    assert_eq!(
+        answer(&run_after)["auto_review"]["failing_claims"],
+        json!([]),
+        "{run_after}"
+    );
+
+    // 3. A shared `TokenBinding::Runtime` token on the Lead session (resolved via
+    //    `run_token_sessions` / `caller_asid` without `TokenBinding::Run`) ALSO
+    //    records verification cleanly without `task_id`.
+    let runtime_issued = state
+        .mcp_tokens
+        .issue(
+            TokenBinding::Runtime {
+                agent_id: AGENT.into(),
+            },
+            "claude (runtime lead)".into(),
+            crate::mcp::tokens::NO_EXPIRY,
+        )
+        .await
+        .unwrap();
+    let runtime_tok_id = runtime_issued.session.token_id.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+                 VALUES(?1, ?2, 'lead-asid', 1)",
+                rusqlite::params![runtime_tok_id, AGENT],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, err_rt, rt_body) = call(
+        &state,
+        &runtime_issued.token,
+        "tasks.complete",
+        json!({
+            "summary": "Also verified integration smoke test",
+            "result": {
+                "verification": [
+                    {
+                        "command": "bun test --isolate plugins/platform/smoke",
+                        "passed": true,
+                        "note": "ran against local test DB"
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(err_rt, None, "{rt_body}");
+    assert_eq!(answer(&rt_body)["verification_recorded"], true);
+    assert_eq!(
+        state
+            .tasks
+            .result_of(&lead)
+            .await
+            .unwrap()
+            .unwrap()
+            .verification
+            .len(),
+        2,
+        "subsequent Lead verification calls must merge onto existing claims"
+    );
+
+    // 4. While a native subagent tool (`Task`) is actively running in the Lead
+    //    session without `tasks.complete` on the Lead timeline, a subagent sharing
+    //    the Lead's credential still cannot spoof Lead verification claims.
+    let mut subagent_running =
+        crate::test_support::FakeAgent::new(AGENT).with_sessions(&[("lead-asid", 1)]);
+    subagent_running.session_timelines.insert(
+        "lead-asid".into(),
+        vec![crate::agents::domain::TimelineItem {
+            id: "sub-1".into(),
+            message_id: "m-sub".into(),
+            role: crate::agents::domain::TimelineRole::Assistant,
+            part: crate::agents::domain::AgentPart::Tool(
+                serde_json::from_value(json!({
+                    "id": "call_sub",
+                    "name": "Task",
+                    "state": "running",
+                    "status": "running",
+                    "title": "Subagent check",
+                    "input": { "prompt": "run tests" }
+                }))
+                .unwrap(),
+            ),
+            seq: 1,
+            updated_ms: 10,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }],
+    );
+    state
+        .agent_runtime
+        .attach_for_test(subagent_running.manager())
+        .await;
+    let (_, err_sub, sub_body) = call(
+        &state,
+        &lead_token,
+        "tasks.complete",
+        json!({
+            "summary": "subagent trying to spoof verification",
+            "result": {
+                "verification": [
+                    { "command": "bun test fake", "passed": true }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(err_sub.as_deref(), Some("task_not_found"), "{sub_body}");
+
+    // 5. Environment-skipped check (`skipped: true`, `passed: false`) normalizes
+    //    `passed` to `None` so it never creates a failing claim on a Bot task.
+    let (bot_token, _) = handed(&state, &bot, 1, Role::Bot, "bot-asid").await;
+    let bot2 = run_task(&state, "bot-asid", TaskState::Working, 0).await;
+    let (bot2_token, _) = handed(&state, &bot2, 1, Role::Bot, "bot-asid").await;
+    let _ = bot_token;
+    let (_, err_b2, b2_body) = call(
+        &state,
+        &bot2_token,
+        "tasks.complete",
+        json!({
+            "task_id": bot2.0,
+            "summary": "Unit tests green; DB suite skipped in sandbox",
+            "result": {
+                "verification": [
+                    {
+                        "command": "bun test --isolate plugins/platform/db",
+                        "passed": false,
+                        "skipped": true,
+                        "note": "no PostgreSQL socket in sandbox"
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(err_b2, None, "{b2_body}");
+    let stored_bot2 = state.tasks.result_of(&bot2).await.unwrap().unwrap();
+    assert_eq!(stored_bot2.verification[0].passed, None);
+    assert!(stored_bot2.verification[0].skipped);
+    assert_eq!(
+        stored_bot2.verification[0].note.as_deref(),
+        Some("no PostgreSQL socket in sandbox")
+    );
+}
+
+#[tokio::test]
 async fn queued_send_blocks_premature_done_until_follow_up_user_turn_arrives() {
     let state = with_agent().await;
     let bot = run_task(&state, "bot-q", TaskState::Working, 0).await;

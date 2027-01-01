@@ -619,8 +619,26 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
         }
     };
     state.tasks.session_named(asid, &session.title).await;
-    if session.status == AgentSessionStatus::Failed {
+    let blocked =
+        task.state == TaskState::Waiting && state.tasks.blocked_at(&task.id).await.is_some();
+    let unexpected_disconnect = session.status == AgentSessionStatus::Unknown
+        && session
+            .error
+            .as_ref()
+            .is_some_and(|e| e.name == "AcpDisconnected")
+        && (matches!(
+            task.state,
+            TaskState::Queued | TaskState::Dispatching | TaskState::Working
+        ) || (task.state == TaskState::Waiting && !blocked));
+    if session.status == AgentSessionStatus::Failed || unexpected_disconnect {
         let error = session.error.as_ref();
+        if state
+            .tasks
+            .claim_or_hold_unexpected_cancel_auto_resume(state, task, asid, error)
+            .await
+        {
+            return false;
+        }
         if let Some(to) = state
             .tasks
             .on_session_end(
@@ -639,8 +657,6 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
     }
     // A paused task whose session runs again works; a blocked one only on a
     // turn after the one that reported it (`TaskService::settle`).
-    let blocked =
-        task.state == TaskState::Waiting && state.tasks.blocked_at(&task.id).await.is_some();
     if is_running(session.status) {
         state.tasks.note_busy_seen(asid);
     }

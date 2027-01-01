@@ -217,6 +217,30 @@ impl SessionService {
         Ok(info)
     }
 
+    /// Create an ordinary non-isolated delegated session with its own
+    /// per-session runtime `mcp_servers` credential (`AgentPort::create_delegated_session`).
+    pub async fn create_delegated_session(
+        &self,
+        directory: Option<&str>,
+        model: Option<&ModelRef>,
+        mode: Option<&str>,
+        auto_approve: bool,
+        mcp_servers: &serde_json::Value,
+    ) -> Result<AgentSessionInfo, AgentError> {
+        let auto_approve = self.permissions.configured().unwrap_or(auto_approve);
+        let mut info = self
+            .agent
+            .create_delegated_session(directory, model, mode, auto_approve, mcp_servers)
+            .await?;
+        self.stamp(&mut info);
+        self.observe_runtime(&mut info).await;
+        self.mirror.update_session(info.clone()).await;
+        if let Some(memory) = &self.memory {
+            memory.mark_history_initialized(&info.asid).await;
+        }
+        Ok(info)
+    }
+
     pub async fn fork_session(
         &self,
         asid: &str,
