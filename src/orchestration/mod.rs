@@ -244,6 +244,10 @@ pub struct RunState {
     pub advisor_summary: Option<String>,
     #[serde(default)]
     pub skip_review: bool,
+    /// The per-session Smart Orchestration switch was turned off while this
+    /// run was open: finish without automatic final verification or review.
+    #[serde(default)]
+    pub session_orchestration_off: bool,
     /// The `attention` as of the last commit. Only compared, never served:
     /// a pass that finds it changed commits, which publishes the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +318,7 @@ impl Default for RunState {
             advisor_task_id: None,
             advisor_summary: None,
             skip_review: false,
+            session_orchestration_off: false,
             attention: None,
             items: Vec::new(),
             hold: Hold::None,
@@ -2146,6 +2151,7 @@ impl Run {
             .auto_review
             .unwrap_or(self.request.reviewer.is_some())
             && self.effective_reviewer().is_some()
+            && !self.state.session_orchestration_off
     }
 
     fn coding_prompt(&self) -> String {

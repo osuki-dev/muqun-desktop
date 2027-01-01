@@ -198,6 +198,83 @@ pub(crate) fn spawners(home: &Path, id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Direct spawn edges `(parent, child)` recorded by Codex's state database,
+/// newest first. A parent filter queries only that parent; an unfiltered query
+/// is restricted to `allowed_parents` so listings never probe historical
+/// children of unrelated conversations. Missing tables or unreadable stores
+/// simply yield no edges. Blocking.
+pub(crate) fn spawn_edges(
+    home: &Path,
+    parent_id: Option<&str>,
+    allowed_parents: &[String],
+    limit: usize,
+) -> Vec<(String, String)> {
+    let cap = if parent_id.is_some() { 64 } else { 24 };
+    let limit = limit.min(cap).max(1) as i64;
+    let Some(db) = open(home) else {
+        return Vec::new();
+    };
+    if parent_id.is_none() && allowed_parents.is_empty() {
+        return Vec::new();
+    }
+    let query = |joined: bool| -> Option<Vec<(String, String)>> {
+        let mut sql = if joined {
+            "SELECT e.parent_thread_id, e.child_thread_id FROM thread_spawn_edges e \
+             JOIN threads t ON t.id = e.child_thread_id"
+                .to_owned()
+        } else {
+            "SELECT e.parent_thread_id, e.child_thread_id FROM thread_spawn_edges e".to_owned()
+        };
+        let mut conditions = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if joined {
+            conditions.push("t.archived = 0".to_owned());
+        }
+        if let Some(parent) = parent_id {
+            conditions.push("e.parent_thread_id = ?".to_owned());
+            params.push(rusqlite::types::Value::Text(parent.to_owned()));
+        } else {
+            let placeholders = allowed_parents
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(",");
+            conditions.push(format!("e.parent_thread_id IN ({placeholders})"));
+            params.extend(
+                allowed_parents
+                    .iter()
+                    .cloned()
+                    .map(rusqlite::types::Value::Text),
+            );
+        }
+        sql.push_str(" WHERE ");
+        sql.push_str(&conditions.join(" AND "));
+        sql.push_str(if joined {
+            " ORDER BY t.updated_at DESC, e.rowid DESC LIMIT ?"
+        } else {
+            " ORDER BY e.rowid DESC LIMIT ?"
+        });
+        params.push(rusqlite::types::Value::Integer(limit));
+        let mut select = db.prepare(&sql).ok()?;
+        let rows = select
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .ok()?;
+        let mut edges = Vec::new();
+        for row in rows {
+            let Ok((parent, child)) = row else {
+                continue;
+            };
+            if !parent.is_empty() && !child.is_empty() && parent != child {
+                edges.push((parent, child));
+            }
+        }
+        Some(edges)
+    };
+    query(true).or_else(|| query(false)).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -229,5 +229,18 @@ pub(super) async fn write_session_switch(
             },
         );
     }
+    if changed || !enabled {
+        let runs = store::list(&state.db).await.map_err(internal)?;
+        for run in runs {
+            if crate::orchestration::attention::finished(&run) {
+                continue;
+            }
+            let bound = run.state.coder_asid.as_deref() == Some(asid.as_str())
+                || run.request.asid.as_deref() == Some(asid.as_str());
+            if bound {
+                kernel::submit_later(&state, &run.id, Input::SessionSwitch { enabled });
+            }
+        }
+    }
     Ok(Json(json!({"asid": asid, "enabled": enabled})))
 }

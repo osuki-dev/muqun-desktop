@@ -105,6 +105,17 @@ impl AcpProvider for ClaudeProvider {
     ) -> AgentFuture<'a, Vec<crate::agents::domain::TimelineItem>> {
         Box::pin(super::recovery::live_timeline(directory, id, stop))
     }
+    const OFFLINE_SUBAGENT_TRANSCRIPTS: bool = true;
+    fn offline_transcript_timeline<'a>(
+        directory: &'a str,
+        id: &'a str,
+        limit: usize,
+        stop: &'a tokio_util::sync::CancellationToken,
+    ) -> Option<AgentFuture<'a, Option<Vec<crate::agents::domain::TimelineItem>>>> {
+        Some(Box::pin(super::recovery::offline_subagent_timeline(
+            directory, id, limit, stop,
+        )))
+    }
     const PREVIEW_TIMELINE: bool = true;
     const PREVIEW_NEEDS_DIRECTORY: bool = true;
     fn preview_timeline<'a>(

@@ -52,8 +52,9 @@ fn open(path: &Path) -> Result<rusqlite::Connection, AgentError> {
     .map_err(|_| unavailable())
 }
 
-/// Top-level conversations as ACP `session/list` rows, newest first. Subagent
-/// conversations, never-prompted ones and ones without a folder are left out.
+/// Conversations as ACP `session/list` rows, newest first. Subagent
+/// conversations keep their parent id and `subagent` mode; never-prompted
+/// ones and ones without a folder are left out.
 pub(super) async fn list(
     directory: Option<&str>,
     stop: &CancellationToken,
@@ -112,19 +113,23 @@ pub(super) fn list_at(
     let sql = if has_app_dir {
         "SELECT conversation_id, title, preview, workspace_uris,
                 max(strftime('%Y-%m-%dT%H:%M:%fZ', last_modified_time),
-                    strftime('%Y-%m-%dT%H:%M:%fZ', last_user_input_time))
+                    strftime('%Y-%m-%dT%H:%M:%fZ', last_user_input_time)),
+                parent_conversation_id
          FROM conversation_summaries
-         WHERE nesting_depth = 0
-           AND parent_conversation_id = ''
+         WHERE ((nesting_depth = 0 AND parent_conversation_id = '')
+                OR parent_conversation_id != '')
            AND step_count > 0
            AND (app_data_dir = '' OR app_data_dir = ?2)
          ORDER BY 5 DESC LIMIT ?1"
     } else {
         "SELECT conversation_id, title, preview, workspace_uris,
                 max(strftime('%Y-%m-%dT%H:%M:%fZ', last_modified_time),
-                    strftime('%Y-%m-%dT%H:%M:%fZ', last_user_input_time))
+                    strftime('%Y-%m-%dT%H:%M:%fZ', last_user_input_time)),
+                parent_conversation_id
          FROM conversation_summaries
-         WHERE nesting_depth = 0 AND parent_conversation_id = '' AND step_count > 0
+         WHERE ((nesting_depth = 0 AND parent_conversation_id = '')
+                OR parent_conversation_id != '')
+           AND step_count > 0
          ORDER BY 5 DESC LIMIT ?1"
     };
     let mut query = db.prepare(sql).map_err(|_| unavailable())?;
@@ -135,6 +140,7 @@ pub(super) fn list_at(
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(5)?,
         ))
     };
     let collected: Vec<_> = if has_app_dir {
@@ -153,11 +159,15 @@ pub(super) fn list_at(
         if stop.is_cancelled() {
             return Err(unavailable());
         }
-        let (id, title, preview, workspaces, updated) = row.map_err(|_| unavailable())?;
+        let (id, title, preview, workspaces, updated, parent) = row.map_err(|_| unavailable())?;
+        let parent = parent.trim().to_owned();
         let Some(cwd) = first_folder(&workspaces) else {
             continue;
         };
         if !valid_id(&id) || directory.is_some_and(|wanted| wanted != cwd) {
+            continue;
+        }
+        if !parent.is_empty() && !valid_id(&parent) {
             continue;
         }
         if require_step_file && !conversations_dir.join(format!("{id}.db")).is_file() {
@@ -178,6 +188,10 @@ pub(super) fn list_at(
         let mut session = json!({ "sessionId": id, "cwd": cwd });
         if !title.is_empty() {
             session["title"] = json!(title);
+        }
+        if !parent.is_empty() {
+            session["parentId"] = json!(parent);
+            session["mode"] = json!("subagent");
         }
         // `agy` writes year 1 for a time it never recorded.
         if let Some(updated) = updated.filter(|time| !time.starts_with("0001-")) {

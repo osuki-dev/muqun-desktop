@@ -1010,6 +1010,17 @@ pub(crate) async fn apply_session_parent_links(
     }
 }
 
+/// Root queries must not surface a subagent row that lacks a parent id.
+fn keeps_session_query(
+    query: &SessionQuery,
+    info: &crate::agents::domain::AgentSessionInfo,
+) -> bool {
+    if !query.keeps_parent(info.parent_id.as_deref()) {
+        return false;
+    }
+    !(query.parent_id.as_deref() == Some("null") && info.mode.as_deref() == Some("subagent"))
+}
+
 /// Provider parent filters cannot know about children delegated by another
 /// agent. Recover those exact sessions from the durable Gateway links instead
 /// of asking a provider to interpret a foreign parent id.
@@ -1019,80 +1030,82 @@ async fn append_linked_children(
     agent_id: Option<&str>,
     sessions: &mut Vec<crate::agents::domain::AgentSessionInfo>,
 ) {
-    let Some(parent) = query.parent_id.as_deref().filter(|id| *id != "null") else {
+    let wanted = query.parent_id.as_deref();
+    if wanted == Some("null") {
         return;
-    };
+    }
     let Ok(links) = crate::orchestration::all_session_parents(&state.db).await else {
         return;
     };
-    let missing: Vec<_> = links
+    let missing: Vec<(String, String)> = links
         .iter()
         .filter(|(child, owner)| {
-            owner.as_str() == parent
+            wanted.is_none_or(|parent| owner.as_str() == parent)
                 && !state.agent_runtime.is_ephemeral_session(child)
                 && !state.agent_runtime.is_recently_missing_session(child)
                 && !sessions.iter().any(|s| s.asid.0 == **child)
         })
-        .map(|(child, _)| child.clone())
+        .map(|(child, owner)| (child.clone(), owner.clone()))
         .collect();
     if missing.is_empty() {
         return;
     }
-    let resolved = futures::future::join_all(missing.into_iter().map(|child| async move {
-        let manager = if let Some(target_kind) = agent_id.filter(|id| !id.trim().is_empty()) {
-            if let Some(recorded) = state.agent_runtime.recorded_session_agent(&child).await {
-                if recorded != target_kind {
+    let resolved =
+        futures::future::join_all(missing.into_iter().map(|(child, parent)| async move {
+            let manager = if let Some(target_kind) = agent_id.filter(|id| !id.trim().is_empty()) {
+                if let Some(recorded) = state.agent_runtime.recorded_session_agent(&child).await {
+                    if recorded != target_kind {
+                        return None;
+                    }
+                }
+                state
+                    .agent_runtime
+                    .request_manager_for_agent(target_kind)
+                    .await?
+            } else {
+                match state
+                    .agent_runtime
+                    .request_manager_for_session(&child)
+                    .await
+                {
+                    Ok(manager) => manager,
+                    Err(super::SessionOwnerMiss::Unknown) => {
+                        state.agent_runtime.remember_missing_session(&child);
+                        return None;
+                    }
+                    Err(super::SessionOwnerMiss::OwnerNotAttached(_)) => return None,
+                }
+            };
+            let mut info = match manager.sessions().get_session(&child).await {
+                Ok(info) => info,
+                Err(super::ports::agent::AgentError::SessionNotFound(_)) => {
+                    if agent_id.is_none() {
+                        state.agent_runtime.remember_missing_session(&child);
+                    }
                     return None;
                 }
-            }
+                Err(_) => return None,
+            };
             state
                 .agent_runtime
-                .request_manager_for_agent(target_kind)
-                .await?
-        } else {
-            match state
-                .agent_runtime
-                .request_manager_for_session(&child)
-                .await
+                .record_session_route(&info.asid.0, manager.agent().kind())
+                .await;
+            if info.deleted
+                || query
+                    .directory
+                    .as_deref()
+                    .is_some_and(|dir| info.directory.as_deref() != Some(dir))
+                || query
+                    .search
+                    .as_deref()
+                    .is_some_and(|text| !info.title.to_lowercase().contains(&text.to_lowercase()))
             {
-                Ok(manager) => manager,
-                Err(super::SessionOwnerMiss::Unknown) => {
-                    state.agent_runtime.remember_missing_session(&child);
-                    return None;
-                }
-                Err(super::SessionOwnerMiss::OwnerNotAttached(_)) => return None,
-            }
-        };
-        let mut info = match manager.sessions().get_session(&child).await {
-            Ok(info) => info,
-            Err(super::ports::agent::AgentError::SessionNotFound(_)) => {
-                if agent_id.is_none() {
-                    state.agent_runtime.remember_missing_session(&child);
-                }
                 return None;
             }
-            Err(_) => return None,
-        };
-        state
-            .agent_runtime
-            .record_session_route(&info.asid.0, manager.agent().kind())
-            .await;
-        if info.deleted
-            || query
-                .directory
-                .as_deref()
-                .is_some_and(|dir| info.directory.as_deref() != Some(dir))
-            || query
-                .search
-                .as_deref()
-                .is_some_and(|text| !info.title.to_lowercase().contains(&text.to_lowercase()))
-        {
-            return None;
-        }
-        info.parent_id = Some(parent.to_owned());
-        Some(info)
-    }))
-    .await;
+            info.parent_id = Some(parent);
+            Some(info)
+        }))
+        .await;
     sessions.extend(resolved.into_iter().flatten());
 }
 
@@ -1162,7 +1175,7 @@ async fn do_list_agent_sessions(
     filter_superseded_bot_sessions(state, &mut sessions).await;
     drop_missing_directory_sessions(&mut sessions, query.directory.as_deref());
     apply_session_parent_links(state, &mut sessions).await;
-    sessions.retain(|session| query.keeps_parent(session.parent_id.as_deref()));
+    sessions.retain(|session| keeps_session_query(query, session));
 
     // Sort newest first
     sessions.sort_by_key(|b| std::cmp::Reverse(b.updated_ms));
@@ -3906,13 +3919,20 @@ async fn list_agent_sessions_page(
         .list_sessions_page(&session_query)
         .await
         .map_err(agent_error)?;
+    append_linked_children(
+        &state,
+        &session_query,
+        query.agent_id.as_deref(),
+        &mut page.data,
+    )
+    .await;
     page.data
         .retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
     filter_superseded_bot_sessions(&state, &mut page.data).await;
     drop_missing_directory_sessions(&mut page.data, query.directory.as_deref());
     apply_session_parent_links(&state, &mut page.data).await;
     page.data
-        .retain(|session| session_query.keeps_parent(session.parent_id.as_deref()));
+        .retain(|session| keeps_session_query(&session_query, session));
     for session in &page.data {
         state
             .agent_runtime
@@ -4598,7 +4618,7 @@ async fn do_list_agent_session_descendants(
             combined.retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
             filter_superseded_bot_sessions(state, &mut combined).await;
             apply_session_parent_links(state, &mut combined).await;
-            combined.retain(|info| q.keeps_parent(info.parent_id.as_deref()));
+            combined.retain(|info| keeps_session_query(&q, info));
             for session in combined {
                 if !seen.insert(session.asid.0.clone()) {
                     continue;
@@ -7455,6 +7475,30 @@ mod tests {
             body_json(response).await["data"]["info"]["parent_id"],
             "lead"
         );
+    }
+
+    #[tokio::test]
+    async fn root_lists_exclude_subagent_mode_even_when_parent_id_is_missing() {
+        let mut agent = FakeAgent::new("claude");
+        let mut subagent = crate::test_support::fake_session("subagent-row", 2);
+        subagent.mode = Some("subagent".into());
+        subagent.parent_id = None;
+        let root = crate::test_support::fake_session("root-row", 1);
+        agent.sessions = vec![root, subagent];
+        let state = state_with(vec![agent]).await;
+        let response = get_response(
+            state.clone(),
+            "/api/agent-sessions?roots=true",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(ids(&body["data"]), [("root-row".into(), "claude".into())]);
+        // The same row remains openable directly.
+        let response =
+            get_response(state, "/api/agent-sessions/subagent-row", device_headers()).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

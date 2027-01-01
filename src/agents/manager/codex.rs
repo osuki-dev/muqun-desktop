@@ -64,6 +64,7 @@ impl Context {
             self.driver.client().stop();
             return;
         };
+        self.driver.observe_thread_started(thread);
         let Ok(mut info) = self.driver.project_session(thread).await else {
             self.driver.client().stop();
             return;
@@ -417,6 +418,7 @@ impl Context {
         match event {
             CodexEvent::PreparationBarrier { completed } => completed.notify_one(),
             CodexEvent::Attached { thread } => {
+                self.driver.observe_thread_started(&thread);
                 if let Ok(info) = self.driver.project_session(&thread).await {
                     self.update_info(info).await;
                 } else {
@@ -543,6 +545,7 @@ impl Context {
             return;
         }
         if method == "thread/started" {
+            self.driver.observe_thread_started(&params["thread"]);
             self.session(&params["thread"], 0).await;
             return;
         }
@@ -750,6 +753,7 @@ impl Context {
                 if let Some(turn) = ended_turn {
                     if let Some(items) = params["turn"]["items"].as_array() {
                         for item in items {
+                            self.driver.observe_subagent_item(thread, item);
                             for id in self.driver.observe_async_answers(thread, turn, item).await {
                                 self.resolve(
                                     thread,
@@ -790,6 +794,7 @@ impl Context {
                 let Some(turn) = params["turnId"].as_str() else {
                     return;
                 };
+                self.driver.observe_subagent_item(thread, &params["item"]);
                 if method == "item/completed" {
                     if params["item"]["type"] == "contextCompaction"
                         && self.driver.client().active_turn(thread).as_deref() == Some(turn)

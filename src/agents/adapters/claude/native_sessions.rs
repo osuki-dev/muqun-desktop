@@ -19,6 +19,7 @@ const CHUNK: u64 = 64 * 1024;
 const MAX_ENCODED: usize = 200;
 const MAX_PROJECTS: usize = 1024;
 const MAX_ENTRIES: usize = 16_384;
+const MAX_SUBAGENT_FILES: usize = 256;
 const MAX_ROWS: usize = 4096;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_CACHED: usize = 8192;
@@ -219,6 +220,55 @@ pub(crate) fn valid_session_id(id: &str) -> bool {
             8 | 13 | 18 | 23 => *byte == b'-',
             _ => byte.is_ascii_hexdigit(),
         })
+}
+
+/// A sidechain transcript's file stem (`agent-*.jsonl` without the suffix).
+pub(crate) fn valid_subagent_id(id: &str) -> bool {
+    id.starts_with("agent-")
+        && id.len() > "agent-".len()
+        && id.len() <= 200
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// Locate one subagent transcript `<parent>/subagents/<id>.jsonl` in the
+/// project buckets of `directory`. Ambiguous matches are not guessed.
+pub(crate) fn find_subagent_transcript(
+    root: &Path,
+    directory: &str,
+    id: &str,
+) -> Result<Option<PathBuf>, AgentError> {
+    if !valid_subagent_id(id) || !Path::new(directory).is_absolute() {
+        return Ok(None);
+    }
+    let mut found = Vec::new();
+    for dir in project_dirs(root, directory) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.take(MAX_PROJECTS).filter_map(Result::ok) {
+            let name = entry.file_name();
+            let Some(parent) = name.to_str().filter(|name| valid_session_id(name)) else {
+                continue;
+            };
+            let candidate = dir
+                .join(parent)
+                .join("subagents")
+                .join(format!("{id}.jsonl"));
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|stat| stat.is_file()) {
+                found.push(candidate);
+            }
+        }
+    }
+    found.sort();
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        _ => Err(AgentError::NotAvailable(
+            "Claude Code subagent transcript is ambiguous".into(),
+        )),
+    }
 }
 
 /// The project directories under `root` that belong to `cwd`.
@@ -481,12 +531,18 @@ fn list_in(
         let Ok(files) = std::fs::read_dir(&dir) else {
             continue;
         };
+        let mut parents = Vec::new();
         for file in files.filter_map(Result::ok) {
             entries += 1;
             if entries > MAX_ENTRIES {
                 break;
             }
             let name = file.file_name();
+            if let Some(name) = name.to_str() {
+                if valid_session_id(name) && file.path().is_dir() {
+                    parents.push(name.to_owned());
+                }
+            }
             let Some(id) = name
                 .to_str()
                 .and_then(|name| name.strip_suffix(".jsonl"))
@@ -494,6 +550,7 @@ fn list_in(
             else {
                 continue;
             };
+            parents.push(id.to_owned());
             let path = file.path();
             let Ok(stat) = std::fs::symlink_metadata(&path) else {
                 continue;
@@ -529,6 +586,73 @@ fn list_in(
                 }),
             ));
         }
+        parents.sort();
+        parents.dedup();
+        for parent in parents {
+            if let Some(error) = cancelled() {
+                return Err(error);
+            }
+            let subagents = dir.join(&parent).join("subagents");
+            let Ok(sub_files) = std::fs::read_dir(&subagents) else {
+                continue;
+            };
+            let mut sub_entries = 0;
+            for file in sub_files.filter_map(Result::ok) {
+                entries += 1;
+                sub_entries += 1;
+                if entries > MAX_ENTRIES || sub_entries > MAX_SUBAGENT_FILES {
+                    break;
+                }
+                let name = file.file_name();
+                let Some(id) = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".jsonl"))
+                    .filter(|id| valid_subagent_id(id))
+                else {
+                    continue;
+                };
+                let path = file.path();
+                let Ok(stat) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !stat.is_file() || !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                let Some(summary) = summarize_subagent(&path, &stat) else {
+                    continue;
+                };
+                let meta = read_subagent_meta(&path);
+                let cwd = match (&summary.cwd, directory) {
+                    (Some(cwd), Some(wanted)) if cwd != wanted => continue,
+                    (Some(cwd), _) => cwd.clone(),
+                    (None, Some(wanted)) => wanted.to_owned(),
+                    (None, None) => continue,
+                };
+                let updated = stat
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |at| at.as_millis() as u64);
+                let title = meta
+                    .description
+                    .map(|description| clean_title(&description))
+                    .filter(|title| !title.is_empty())
+                    .or_else(|| summary.title.filter(|title| !title.trim().is_empty()))
+                    .unwrap_or_else(|| id.to_owned());
+                let mut row = json!({
+                    "sessionId": id,
+                    "cwd": cwd,
+                    "title": title,
+                    "updatedAt": crate::agents::adapters::t3::client::iso_from_ms(updated),
+                    "parentId": parent,
+                    "mode": "subagent",
+                });
+                if let Some(role) = meta.agent_type {
+                    row["agentRole"] = json!(role);
+                }
+                rows.push((updated, row));
+            }
+        }
         if entries > MAX_ENTRIES {
             break;
         }
@@ -538,22 +662,86 @@ fn list_in(
     Ok(rows.into_iter().map(|(_, row)| row).collect())
 }
 
-/// A listable transcript's summary, or `None` for a sidechain or one with
-/// no title or prompt (the SDK hides those too).
+/// A listable root transcript's summary, or `None` for a sidechain or one
+/// with no title or prompt (the SDK hides those too).
 fn summarize(path: &Path, stat: &std::fs::Metadata) -> Option<Summary> {
+    cached_summary(path, stat).filter(|s| !s.sidechain && s.title.is_some())
+}
+
+/// A sidechain subagent transcript's raw summary; its title is optional
+/// because `<id>.meta.json` may supply the description.
+fn summarize_subagent(path: &Path, stat: &std::fs::Metadata) -> Option<Summary> {
+    cached_summary(path, stat)
+}
+
+/// The raw summary shared by root and subagent listings through the bounded
+/// mtime/size fingerprint cache.
+fn cached_summary(path: &Path, stat: &std::fs::Metadata) -> Option<Summary> {
     let print = fingerprint(stat);
     if let Some((known, summary)) = cache().lock().unwrap().get(path) {
         if *known == print {
             return summary.clone();
         }
     }
-    let summary = read_summary(path, stat.len()).filter(|s| !s.sidechain && s.title.is_some());
+    let summary = read_summary(path, stat.len());
     let mut cache = cache().lock().unwrap();
     if cache.len() >= MAX_CACHED {
         cache.clear();
     }
     cache.insert(path.to_owned(), (print, summary.clone()));
     summary
+}
+
+const MAX_META_BYTES: u64 = 16 * 1024;
+
+#[derive(Default)]
+struct SubagentMeta {
+    description: Option<String>,
+    agent_type: Option<String>,
+}
+
+/// Claude Code's optional `<id>.meta.json` beside a subagent transcript.
+fn read_subagent_meta(path: &Path) -> SubagentMeta {
+    let meta_path = path.with_extension("meta.json");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(&meta_path) else {
+        return SubagentMeta::default();
+    };
+    let Ok(stat) = file.metadata() else {
+        return SubagentMeta::default();
+    };
+    if !stat.is_file() || stat.len() == 0 || stat.len() > MAX_META_BYTES {
+        return SubagentMeta::default();
+    }
+    let mut bytes = Vec::new();
+    if (&file)
+        .take(MAX_META_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_META_BYTES
+    {
+        return SubagentMeta::default();
+    }
+    let Ok(meta) = serde_json::from_slice::<Value>(&bytes) else {
+        return SubagentMeta::default();
+    };
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    SubagentMeta {
+        description: text(meta.get("description")),
+        agent_type: text(meta.get("agentType")).or_else(|| text(meta.get("agent_type"))),
+    }
 }
 
 fn read_summary(path: &Path, len: u64) -> Option<Summary> {

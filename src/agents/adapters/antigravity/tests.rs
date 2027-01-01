@@ -116,13 +116,14 @@ fn listing_reads_top_level_conversations_with_folders_newest_first() {
     assert_eq!(
         store::list_at(&root.0, None, &stop).unwrap(),
         [
+            json!({"sessionId":"c-subagent","cwd":"/work/app","title":"Child","updatedAt":"2026-10-31T10:00:00.000Z","parentId":"a-titled","mode":"subagent"}),
             json!({"sessionId":"b-untitled","cwd":"/work/my app","title":"Reply with PONG","updatedAt":"2026-10-31T09:00:00.000Z"}),
             json!({"sessionId":"a-titled","cwd":"/work/app","title":"Fix the build","updatedAt":"2026-10-30T08:00:00.500Z"}),
             json!({"sessionId":"f-undated","cwd":"/work/app","title":"Undated"}),
         ]
     );
     let scoped = store::list_at(&root.0, Some("/work/app"), &stop).unwrap();
-    assert_eq!(scoped.len(), 2);
+    assert_eq!(scoped.len(), 3);
     let absent = Path::new("/nonexistent-muqun-antigravity");
     assert!(store::list_at(absent, None, &stop).unwrap().is_empty());
 }
@@ -691,4 +692,61 @@ async fn login_gates_sessions_and_choices_reach_agy_with_muqun_tools() {
     assert_eq!(cleaned_ids, [id.as_str(), "saved-conv-1", "missing-saved"]);
 
     driver.shutdown().await;
+}
+
+#[test]
+fn subagent_conversation_lists_with_parent_and_mode_and_reads_its_snapshot() {
+    let root = scratch();
+    let db = rusqlite::Connection::open(root.0.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '',
+           preview text NOT NULL DEFAULT '', step_count integer NOT NULL DEFAULT 0,
+           last_modified_time datetime NOT NULL, workspace_uris text NOT NULL,
+           parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
+           last_user_input_time datetime NOT NULL);",
+    )
+    .unwrap();
+    let ts = "2026-12-22 10:00:00+00:00";
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES ('parent-1','Parent','',2,?1,'[\"file:///work/app\"]','',0,?1)",
+        [ts],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES ('child-1','Child agent','',1,?1,'[\"file:///work/app\"]','parent-1',1,?1)",
+        [ts],
+    )
+    .unwrap();
+    drop(db);
+    let child_db =
+        rusqlite::Connection::open(root.0.join("conversations").join("child-1.db")).unwrap();
+    child_db
+        .execute_batch(
+            "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);",
+        )
+        .unwrap();
+    let user = [vec![0x08, 0x0e], field(19, &field(2, b"review the change"))].concat();
+    let reply = field(20, &field(1, b"looks good"));
+    child_db
+        .execute("INSERT INTO steps VALUES (0,14,?1)", [user])
+        .unwrap();
+    child_db
+        .execute("INSERT INTO steps VALUES (1,15,?1)", [reply])
+        .unwrap();
+    drop(child_db);
+
+    let stop = CancellationToken::new();
+    let rows = store::list_at(&root.0, Some("/work/app"), &stop).unwrap();
+    let child = rows
+        .iter()
+        .find(|row| row["sessionId"] == "child-1")
+        .expect("subagent conversation listed");
+    assert_eq!(child["parentId"], "parent-1");
+    assert_eq!(child["mode"], "subagent");
+    let info = crate::agents::adapters::acp::mapper::session("child-1", "/work/app", child);
+    assert_eq!(info.parent_id.as_deref(), Some("parent-1"));
+    assert_eq!(info.mode.as_deref(), Some("subagent"));
+    let snapshot = store::snapshot_at(&root.0, "child-1", &stop).unwrap();
+    assert_eq!(snapshot.last_user.as_deref(), Some("review the change"));
+    assert_eq!(snapshot.last_assistant.as_deref(), Some("looks good"));
 }

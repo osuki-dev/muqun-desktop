@@ -403,6 +403,20 @@ pub trait AcpProvider: Send + Sync + 'static {
     ) -> AgentFuture<'a, Vec<TimelineItem>> {
         unsupported("reading a session held by a terminal")
     }
+    /// Whether [`Self::offline_transcript_timeline`] can render a sidechain
+    /// subagent transcript without ever asking the agent to load it.
+    const OFFLINE_SUBAGENT_TRANSCRIPTS: bool = false;
+    /// Timeline for an offline-only subagent transcript. `None` means the
+    /// provider does not support this hook; `Ok(None)` means this id is not an
+    /// offline subagent transcript.
+    fn offline_transcript_timeline<'a>(
+        _directory: &'a str,
+        _id: &'a str,
+        _limit: usize,
+        _stop: &'a CancellationToken,
+    ) -> Option<AgentFuture<'a, Option<Vec<TimelineItem>>>> {
+        None
+    }
     /// Whether [`Self::preview_timeline`] can read recent messages directly
     /// from the native store without spawning an ACP child.
     const PREVIEW_TIMELINE: bool = false;
@@ -3019,6 +3033,40 @@ impl<P: AcpProvider> AcpDriver<P> {
         self.sessions.lock().unwrap().get(id).cloned()
     }
 
+    async fn offline_subagent_timeline(
+        &self,
+        id: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<TimelineItem>>, AgentError> {
+        if !P::OFFLINE_SUBAGENT_TRANSCRIPTS
+            || self.retained(id).is_some()
+            || self.dormant.lock().unwrap().contains_key(id)
+        {
+            return Ok(None);
+        }
+        let info = match self.mirror.session_info(&AgentSessionId::from(id)).await {
+            Some(info) => info,
+            None => match self.native_session_info(id).await {
+                Ok(info) => info,
+                Err(_) => return Ok(None),
+            },
+        };
+        if info.mode.as_deref() != Some("subagent") {
+            return Ok(None);
+        }
+        let Some(directory) = info
+            .directory
+            .as_deref()
+            .filter(|directory| std::path::Path::new(directory).is_absolute())
+        else {
+            return Ok(None);
+        };
+        let Some(future) = P::offline_transcript_timeline(directory, id, limit, &self.stop) else {
+            return Ok(None);
+        };
+        future.await
+    }
+
     async fn native_sessions(
         &self,
         directory: Option<&str>,
@@ -4108,6 +4156,9 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         // App-facing asid: keep a rebound identity; otherwise the native one.
         let id = app_id.unwrap_or_else(|| native_id.clone());
+        let subagent = existing
+            .as_ref()
+            .is_some_and(|info| info.mode.as_deref() == Some("subagent"));
         let mut info = existing.unwrap_or_else(|| mapper::session(&id, directory, &value));
         info.asid = AgentSessionId::from(id.as_str());
         info.status = AgentSessionStatus::Idle;
@@ -4125,6 +4176,9 @@ impl<P: AcpProvider> AcpDriver<P> {
         if P::SESSION_MODES {
             (catalog.modes, catalog.defaults.mode) = mapper::session_modes(&value);
             info.mode.clone_from(&catalog.defaults.mode);
+        }
+        if subagent {
+            info.mode = Some("subagent".into());
         }
         if new_session {
             self.owned.lock().unwrap().mark(&id);
@@ -6731,6 +6785,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                     "history page limit must be positive".into(),
                 ));
             }
+            if self.offline_subagent_timeline(id, 0).await?.is_some() {
+                return Ok(Vec::new());
+            }
             // An ACP load keeps the newest window of the native replay; the
             // mirror pages those rows before this hook runs, and nothing older
             // is served from here.
@@ -7057,6 +7114,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 }
                 return Ok(());
             }
+            if self.offline_subagent_timeline(id, 0).await?.is_some() {
+                return Ok(());
+            }
             if self.readonly_empty_snapshot(id).await? {
                 return Ok(());
             }
@@ -7285,6 +7345,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
         id: &'a str,
     ) -> AgentFuture<'a, Vec<PermissionRequest>> {
         Box::pin(async move {
+            if self.offline_subagent_timeline(id, 0).await?.is_some() {
+                return Ok(Vec::new());
+            }
             if self.readonly_empty_snapshot(id).await? {
                 return Ok(Vec::new());
             }
@@ -7310,6 +7373,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             if let Some(session) = self.retained(id) {
                 let state = session.state.lock().await;
                 return Ok(state.forms.values().map(|e| e.form.clone()).collect());
+            }
+            if self.offline_subagent_timeline(id, 0).await?.is_some() {
+                return Ok(Vec::new());
             }
             self.get_session(id).await?;
             Ok(Vec::new())
@@ -7457,6 +7523,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     ) -> AgentFuture<'a, AgentCatalog> {
         Box::pin(async move {
             if let Some(id) = id {
+                if self.offline_subagent_timeline(id, 0).await?.is_some() {
+                    return Ok(AgentCatalog::default());
+                }
                 if self.readonly_empty_snapshot(id).await? {
                     return Ok(AgentCatalog::default());
                 }
@@ -7501,12 +7570,11 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             }
         })
     }
-    fn get_timeline<'a>(
-        &'a self,
-        id: &'a str,
-        _limit: usize,
-    ) -> AgentFuture<'a, Vec<TimelineItem>> {
+    fn get_timeline<'a>(&'a self, id: &'a str, limit: usize) -> AgentFuture<'a, Vec<TimelineItem>> {
         Box::pin(async move {
+            if let Some(items) = self.offline_subagent_timeline(id, limit).await? {
+                return Ok(items);
+            }
             if self.readonly_empty_snapshot(id).await? {
                 return Ok(Vec::new());
             }
@@ -7537,6 +7605,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
         limit: usize,
     ) -> AgentFuture<'a, Option<Vec<TimelineItem>>> {
         Box::pin(async move {
+            if let Some(items) = self.offline_subagent_timeline(id, limit).await? {
+                return Ok(Some(items));
+            }
             if !P::PREVIEW_TIMELINE {
                 return Ok(None);
             }
