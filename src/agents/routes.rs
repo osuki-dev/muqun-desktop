@@ -2161,6 +2161,13 @@ async fn do_find_agent_files(
     Ok(Json(content_envelope(json!(hits))))
 }
 
+fn resets_client_briefing_slash_command(text: &str) -> bool {
+    let Some(token) = text.split_whitespace().next() else {
+        return false;
+    };
+    matches!(token, "/clear" | "/compact")
+}
+
 async fn do_send_agent_prompt(
     state: &AppState,
     asid: &str,
@@ -2200,7 +2207,10 @@ async fn do_send_agent_prompt(
         state, &manager, asid, &body.text,
     )
     .await;
-    let session_dir = if context.is_some() || body.text.contains('$') {
+    let is_slash_command = crate::agents::domain::looks_like_slash_command(&body.text);
+    let reset_client_briefing =
+        is_slash_command && resets_client_briefing_slash_command(&body.text);
+    let session_dir = if context.is_some() || (!is_slash_command && body.text.contains('$')) {
         Some(
             manager
                 .sessions()
@@ -2212,11 +2222,9 @@ async fn do_send_agent_prompt(
     } else {
         None
     };
-    let (expanded_user_text, display_user_text) = if body.text.contains('$') {
-        super::skill_mentions::expand_prompt_skill_mentions(
-            &body.text,
-            session_dir.as_ref().and_then(Option::as_deref),
-        )
+    let (expanded_user_text, display_user_text) = if !is_slash_command && body.text.contains('$') {
+        let prompt_skills = crate::mcp::skills::user_facing_prompt_skills().await;
+        super::skill_mentions::expand_prompt_skill_mentions(&body.text, &prompt_skills)
     } else {
         (body.text.clone(), body.text.clone())
     };
@@ -2238,10 +2246,14 @@ async fn do_send_agent_prompt(
         Some(inj) if !inj.appendix.is_empty() => format!("{text}\n\n{}", inj.appendix),
         _ => text,
     };
-    let text = if let Some(ref client_caps) = body.client_capabilities {
-        crate::mcp::inject::brief_client_capabilities(asid, &text, client_caps)
+    let (text, pending_client_briefing) = if !is_slash_command {
+        if let Some(ref client_caps) = body.client_capabilities {
+            crate::mcp::inject::prepare_client_capabilities_briefing(asid, &text, client_caps)
+        } else {
+            (text, None)
+        }
     } else {
-        text
+        (text, None)
     };
     let text = if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
         let ready = if body.computer_ids.is_empty() {
@@ -2307,7 +2319,6 @@ async fn do_send_agent_prompt(
         )
         .await
         .inspect_err(|_| {
-            crate::mcp::inject::forget_client_briefing(asid);
             state.tasks.person_prompt_failed(asid, prompted);
         })
         .map_err(|e| match e {
@@ -2316,6 +2327,12 @@ async fn do_send_agent_prompt(
             | super::ports::agent::AgentError::OpenRequired(_) => agent_error(e),
             _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
         })?;
+    if let Some(briefing) = pending_client_briefing.as_deref() {
+        crate::mcp::inject::commit_client_briefing(asid, briefing);
+    }
+    if reset_client_briefing {
+        crate::mcp::inject::forget_client_briefing(asid);
+    }
     if let Some(inj) = bot_injection {
         crate::orchestration::bots::runtime::finish_direct_bot_prompt(state, inj).await;
     }
@@ -2532,14 +2549,16 @@ async fn do_handoff_agent_session(
         }
     }
 
-    let (expanded_handoff_text, linked_handoff_text) = if body.text.contains('$') {
-        super::skill_mentions::expand_prompt_skill_mentions(
-            &body.text,
-            target_info.directory.as_deref(),
-        )
-    } else {
-        (body.text.clone(), body.text.clone())
-    };
+    let is_slash_command = crate::agents::domain::looks_like_slash_command(&body.text);
+    let reset_client_briefing =
+        is_slash_command && resets_client_briefing_slash_command(&body.text);
+    let (expanded_handoff_text, linked_handoff_text) =
+        if !is_slash_command && body.text.contains('$') {
+            let prompt_skills = crate::mcp::skills::user_facing_prompt_skills().await;
+            super::skill_mentions::expand_prompt_skill_mentions(&body.text, &prompt_skills)
+        } else {
+            (body.text.clone(), body.text.clone())
+        };
     let wire_text = super::handoff::format_handoff_wire_prompt(
         &expanded_handoff_text,
         handoff_context.as_deref(),
@@ -2558,10 +2577,18 @@ async fn do_handoff_agent_session(
         Some(inj) if !inj.appendix.is_empty() => format!("{wire_text}\n\n{}", inj.appendix),
         _ => wire_text,
     };
-    let wire_text = if let Some(ref client_caps) = body.client_capabilities {
-        crate::mcp::inject::brief_client_capabilities(&target_info.asid.0, &wire_text, client_caps)
+    let (wire_text, pending_client_briefing) = if !is_slash_command {
+        if let Some(ref client_caps) = body.client_capabilities {
+            crate::mcp::inject::prepare_client_capabilities_briefing(
+                &target_info.asid.0,
+                &wire_text,
+                client_caps,
+            )
+        } else {
+            (wire_text, None)
+        }
     } else {
-        wire_text
+        (wire_text, None)
     };
     let wire_text = if discover_tools {
         crate::mcp::inject::brief_session(
@@ -2601,7 +2628,6 @@ async fn do_handoff_agent_session(
         )
         .await
         .inspect_err(|_| {
-            crate::mcp::inject::forget_client_briefing(&target_sid.0);
             state.tasks.person_prompt_failed(&target_sid.0, prompted);
         })
         .map_err(|e| match e {
@@ -2610,6 +2636,12 @@ async fn do_handoff_agent_session(
             | super::ports::agent::AgentError::OpenRequired(_) => agent_error(e),
             _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
         })?;
+    if let Some(briefing) = pending_client_briefing.as_deref() {
+        crate::mcp::inject::commit_client_briefing(&target_sid.0, briefing);
+    }
+    if reset_client_briefing {
+        crate::mcp::inject::forget_client_briefing(&target_sid.0);
+    }
     if let Some(inj) = bot_injection {
         crate::orchestration::bots::runtime::finish_direct_bot_prompt(state, inj).await;
     }
@@ -2673,6 +2705,7 @@ async fn do_revert_agent_session(
         .revert_session(&AgentSessionId(asid.to_string()), &body.message_id)
         .await
         .map_err(|e| api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()))?;
+    crate::mcp::inject::forget_client_briefing(asid);
 
     Ok(Json(content_envelope(json!({
         "status": "ok",
@@ -3771,7 +3804,7 @@ pub async fn get_global_agent_catalog(
         merged_mcp.extend(cat.mcp);
     }
 
-    for gw_skill in crate::mcp::skills::gateway_catalog_skill_infos() {
+    for gw_skill in crate::mcp::skills::gateway_catalog_skill_infos().await {
         if !merged_skills
             .iter()
             .any(|existing: &crate::agents::domain::SkillInfo| {
@@ -4738,6 +4771,7 @@ async fn do_delete_agent_session(
         .delete_session(asid)
         .await
         .map_err(agent_error)?;
+    crate::mcp::inject::forget_client_briefing(asid);
     // OpenCode deletes the children too, but it also announces each one on the
     // stream, so the mirror only has to forget this session here.
     manager
@@ -4903,6 +4937,7 @@ async fn clear_agent_session_revert(
         .clear_revert(&asid)
         .await
         .map_err(agent_error)?;
+    crate::mcp::inject::forget_client_briefing(&asid);
     Ok(Json(content_envelope(json!({ "cleared": true }))))
 }
 
@@ -5217,6 +5252,7 @@ async fn stage_agent_session_revert(
         .stage_revert(&asid, message_id, body.files)
         .await
         .map_err(agent_error)?;
+    crate::mcp::inject::forget_client_briefing(&asid);
     // `Session.Revert` comes back under `data`; it is mapped rather than
     // forwarded so the app reads the same snake_case shape it already reads
     // on `info.revert`.
@@ -5241,6 +5277,7 @@ async fn commit_agent_session_revert(
         .commit_revert(&asid)
         .await
         .map_err(agent_error)?;
+    crate::mcp::inject::forget_client_briefing(&asid);
     Ok(Json(content_envelope(json!({ "committed": true }))))
 }
 
@@ -5251,7 +5288,7 @@ pub async fn list_gateway_skills(
 ) -> ApiResult<Json<Value>> {
     require_device(&state, &headers)?;
     Ok(Json(content_envelope(
-        crate::mcp::skills::gateway_skills_api_json(query.trigger.as_deref()),
+        crate::mcp::skills::gateway_skills_api_json(query.trigger.as_deref()).await,
     )))
 }
 
@@ -5280,8 +5317,10 @@ async fn activate_agent_skill(
         .await
     {
         Ok(()) => Ok(Json(content_envelope(json!({ "status": "ok" })))),
-        Err(err) => {
-            if let Some(resolved) = crate::mcp::skills::find_skill(skill) {
+        Err(super::ports::agent::AgentError::Unsupported(what))
+            if what == "activate_skill" && body.resume != Some(false) =>
+        {
+            if let Some(resolved) = crate::mcp::skills::find_user_facing_skill(skill).await {
                 let _ = do_send_agent_prompt(
                     &state,
                     &asid,
@@ -5300,9 +5339,12 @@ async fn activate_agent_skill(
                 .await?;
                 Ok(Json(content_envelope(json!({ "status": "ok" }))))
             } else {
-                Err(agent_error(err))
+                Err(agent_error(super::ports::agent::AgentError::Unsupported(
+                    what,
+                )))
             }
         }
+        Err(err) => Err(agent_error(err)),
     }
 }
 
@@ -5319,6 +5361,7 @@ async fn compact_agent_session(
         .compact_session(&asid, delivery.as_deref())
         .await
         .map_err(agent_error)?;
+    crate::mcp::inject::forget_client_briefing(&asid);
     // The reply is the inbox item the request was admitted as.
     Ok(Json(content_envelope(json!({
         "requested": true,

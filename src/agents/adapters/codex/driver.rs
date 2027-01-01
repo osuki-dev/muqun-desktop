@@ -1666,7 +1666,7 @@ impl CodexDriver {
             result = tokio::time::timeout_at(deadline, proof) => result.ok().flatten(),
         };
         if let Some(display) = display {
-            info.title = display;
+            info.title = crate::agents::skill_mentions::collapse_skill_blocks_to_plain(&display);
         }
         Ok(info)
     }

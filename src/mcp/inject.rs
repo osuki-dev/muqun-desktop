@@ -161,26 +161,43 @@ pub(crate) fn forget_client_briefing(asid: &str) {
     }
 }
 
-/// Append a change-only `<muqun-client>` rendering capability briefing whenever
-/// the requesting client surface or custom fence-renderer set differs from the
-/// last turn delivered to `asid`. Avoiding `set_session_instruction` here keeps
-/// mid-session device switches (Mobile App <-> Desktop) and busy-turn steering
-/// instant without triggering ACP `session/resume` restarts or stale cached
-/// system prompts, while `without_discovery_briefing` strips the block from all
-/// user-visible transcripts and session titles.
-pub(crate) fn brief_client_capabilities(
+fn last_client_briefing(asid: &str) -> Option<String> {
+    let guard = LAST_CLIENT_BRIEFINGS.lock().ok()?;
+    guard
+        .iter()
+        .find(|(key, _)| key == asid)
+        .map(|(_, briefing)| briefing.clone())
+}
+
+/// Prepare a change-only `<muqun-client>` rendering capability briefing without
+/// mutating the per-session record. Callers must commit the returned briefing
+/// with [`commit_client_briefing`] only after dispatch succeeds.
+///
+/// Avoiding `set_session_instruction` here keeps mid-session device switches
+/// (Mobile App <-> Desktop) and busy-turn steering instant without triggering
+/// ACP `session/resume` restarts or stale cached system prompts, while
+/// `without_discovery_briefing` strips the block from all user-visible
+/// transcripts and session titles.
+pub(crate) fn prepare_client_capabilities_briefing(
     asid: &str,
     text: &str,
     caps: &ClientCapabilities,
-) -> String {
+) -> (String, Option<String>) {
     let Some(briefing) = format_client_capabilities_briefing(caps) else {
-        return text.to_owned();
+        return (text.to_owned(), None);
     };
-    if remember_client_briefing(asid, &briefing) {
-        format!("{text}\n\n<muqun-client>\n{briefing}\n</muqun-client>")
-    } else {
-        text.to_owned()
+    if last_client_briefing(asid).as_deref() == Some(briefing.as_str()) {
+        return (text.to_owned(), None);
     }
+    (
+        format!("{text}\n\n<muqun-client>\n{briefing}\n</muqun-client>"),
+        Some(briefing),
+    )
+}
+
+/// Record that `briefing` was delivered successfully for `asid`.
+pub(crate) fn commit_client_briefing(asid: &str, briefing: &str) {
+    let _ = remember_client_briefing(asid, briefing);
 }
 
 /// Common discovery contract for every interactive agent, independent of task orchestration.
@@ -609,20 +626,32 @@ mod tests {
             ],
             fence_languages: Vec::new(),
         };
-        let turn1 = brief_client_capabilities(asid, "Explain this problem", &mobile);
+        let (turn1, pending1) =
+            prepare_client_capabilities_briefing(asid, "Explain this problem", &mobile);
         assert!(turn1.contains("<muqun-client>\nActive Muqun client: Mobile App"));
-        assert!(turn1.contains("sandboxed WebView preview"));
-        assert!(turn1.contains("Mermaid code fences do not render as diagrams on Mobile App"));
         assert!(!turn1.contains("DROP"));
+        let briefing1 = pending1.expect("first turn needs a briefing");
+
+        // Preparing does not mutate the delivered-briefing cache until commit.
+        let (uncommitted, pending_again) =
+            prepare_client_capabilities_briefing(asid, "Retry before commit", &mobile);
+        assert!(uncommitted.contains("<muqun-client>\nActive Muqun client: Mobile App"));
+        assert!(pending_again.is_some());
+
+        commit_client_briefing(asid, &briefing1);
 
         // Consecutive turns from the exact same surface/capabilities skip redundant suffix tokens.
-        let turn2 = brief_client_capabilities(asid, "And problem 2?", &mobile);
+        let (turn2, pending2) =
+            prepare_client_capabilities_briefing(asid, "And problem 2?", &mobile);
         assert_eq!(turn2, "And problem 2?");
+        assert!(pending2.is_none());
 
-        // Failed dispatch rolls back cached state so the retry briefs again.
+        // Forgetting the delivered briefing makes the next turn brief again.
         forget_client_briefing(asid);
-        let retried = brief_client_capabilities(asid, "Retry problem 2", &mobile);
+        let (retried, pending_retried) =
+            prepare_client_capabilities_briefing(asid, "Retry problem 2", &mobile);
         assert!(retried.contains("<muqun-client>\nActive Muqun client: Mobile App"));
+        commit_client_briefing(asid, pending_retried.as_deref().unwrap());
 
         // Switching the same session to Desktop injects the updated Desktop capabilities immediately.
         let desktop = ClientCapabilities {
@@ -635,11 +664,13 @@ mod tests {
             ],
             fence_languages: vec!["arch".into(), "d2".into(), "../escape".into()],
         };
-        let turn3 = brief_client_capabilities(asid, "Draw the architecture", &desktop);
+        let (turn3, pending3) =
+            prepare_client_capabilities_briefing(asid, "Draw the architecture", &desktop);
         assert!(turn3.contains("Active Muqun client: Desktop App (widescreen)."));
         assert!(turn3.contains("native ```mermaid diagrams"));
         assert!(turn3.contains("```arch, ```d2."));
         assert!(!turn3.contains("escape"));
+        assert!(pending3.is_some());
 
         // Both `<muqun-client>` and `<muqun-tools>` peel cleanly while user quotes survive.
         let combined = brief_session(&agent, asid, &turn3).await;

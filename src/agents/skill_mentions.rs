@@ -385,15 +385,25 @@ fn collect_dollar_id_candidates(text: &str) -> Vec<String> {
     out
 }
 
-/// Expand standalone `$<skill-id>` mentions (Gateway built-in/custom skills or
-/// local workspace/home `SKILL.md` files) into `<skill ...>...</skill>` blocks
-/// for the wire prompt sent to the agent, while rewriting the visible user
-/// message into clickable `[$<skill-id>](file:///...)` Markdown links.
+/// One preloaded user-facing Gateway skill available for `$skill` prompt expansion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSkill {
+    pub name: String,
+    pub location: Option<String>,
+    pub content: String,
+}
+
+/// Expand standalone `$<skill-id>` mentions that match the preloaded
+/// user-facing Gateway skills into `<skill ...>...</skill>` blocks for the
+/// wire prompt sent to the agent, while rewriting the visible user message
+/// into clickable `[$<skill-id>](file:///...)` Markdown links.
 ///
-/// Code fences, inline code spans, existing Markdown links, and LaTeX math
-/// (`$...$` / `$$...$$`) remain completely untouched.
-pub fn expand_prompt_skill_mentions(text: &str, workspace_cwd: Option<&str>) -> (String, String) {
-    if !text.contains('$') {
+/// Only the supplied Gateway skills are expanded; local workspace/home agent
+/// skills and arbitrary `$name` tokens remain untouched. Code fences, inline
+/// code spans, existing Markdown links, and LaTeX math (`$...$` / `$$...$$`)
+/// also remain untouched.
+pub fn expand_prompt_skill_mentions(text: &str, skills: &[PromptSkill]) -> (String, String) {
+    if !text.contains('$') || skills.is_empty() {
         return (text.to_owned(), text.to_owned());
     }
     let candidates = collect_dollar_id_candidates(text);
@@ -401,48 +411,36 @@ pub fn expand_prompt_skill_mentions(text: &str, workspace_cwd: Option<&str>) -> 
         return (text.to_owned(), text.to_owned());
     }
 
-    let workspace = workspace_cwd
-        .map(str::trim)
-        .filter(|cwd| !cwd.is_empty())
-        .map(Path::new);
-    let home = dirs::home_dir();
-    const MAX_LOCAL_SKILL_BYTES: u64 = 256 * 1024;
-
     let mut resolved_map: HashMap<String, ResolvedPromptSkill> = HashMap::new();
     for cand in candidates {
-        if let Some(gw_skill) = crate::mcp::skills::find_skill(&cand) {
-            let location = crate::mcp::skills::public_skill_location(&gw_skill);
-            let body = gw_skill.skill_md_text();
-            if !body.trim().is_empty() {
-                resolved_map.insert(
-                    cand,
-                    ResolvedPromptSkill {
-                        name: gw_skill.name,
-                        location,
-                        body,
-                    },
-                );
-                continue;
-            }
+        let Some(skill) = skills.iter().find(|skill| {
+            let name = skill
+                .name
+                .trim()
+                .strip_prefix('$')
+                .unwrap_or(skill.name.trim())
+                .trim();
+            name.eq_ignore_ascii_case(&cand)
+        }) else {
+            continue;
+        };
+        let name = skill
+            .name
+            .trim()
+            .strip_prefix('$')
+            .unwrap_or(skill.name.trim())
+            .trim();
+        if name.is_empty() || skill.content.trim().is_empty() {
+            continue;
         }
-        if let Some(local_path) = resolve_local_skill_file_in(&cand, workspace, home.as_deref()) {
-            if let Ok(meta) = std::fs::metadata(&local_path) {
-                if meta.is_file() && meta.len() <= MAX_LOCAL_SKILL_BYTES {
-                    if let Ok(body) = std::fs::read_to_string(&local_path) {
-                        if !body.trim().is_empty() {
-                            resolved_map.insert(
-                                cand.clone(),
-                                ResolvedPromptSkill {
-                                    name: cand,
-                                    location: Some(local_path.to_string_lossy().into_owned()),
-                                    body,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        resolved_map.insert(
+            cand,
+            ResolvedPromptSkill {
+                name: name.to_owned(),
+                location: skill.location.clone(),
+                body: skill.content.clone(),
+            },
+        );
     }
 
     if resolved_map.is_empty() {
@@ -1618,12 +1616,12 @@ mod tests {
 
         // LaTeX math must NEVER be touched.
         for untouched in [
-            r"$\text{测量值}-\text{请求总数}$",
+            r"$\text{measured}-\text{requested}$",
             "$x + y$",
             "$x + 1$",
             "$x + 1 $",
             "$$x + y$$",
-            "设基数为 $1$，系数为 $(1+\\text{增长率})$，求 $x + y$",
+            "Let base be $1$, factor be $(1+\\text{growth})$, find $x + y$",
             "`$release-checklist`",
             "```\n$release-checklist\n```",
             "[$release-checklist](file:///home/dev/.agents/skills/release-checklist/SKILL.md)",
@@ -1675,8 +1673,15 @@ mod tests {
 
     #[test]
     fn expands_gateway_prompt_skills_while_preserving_latex_and_roundtripping_collapse() {
+        let temp = tempfile::tempdir().unwrap();
+        let location = temp.path().join("homework-check").join("SKILL.md");
+        let skills = vec![PromptSkill {
+            name: "homework-check".into(),
+            location: Some(location.to_string_lossy().into_owned()),
+            content: "# Homework & Worksheet Review\nCheck each answer in order.".into(),
+        }];
         let input = "$homework-check Please check question 3 where $x^2 - 5x + 6 = 0$";
-        let (wire, display) = expand_prompt_skill_mentions(input, None);
+        let (wire, display) = expand_prompt_skill_mentions(input, &skills);
         assert!(wire.contains("<skill name=\"homework-check\""));
         assert!(wire.contains("# Homework & Worksheet Review"));
         assert!(wire.contains("$x^2 - 5x + 6 = 0$"));
@@ -1688,5 +1693,21 @@ mod tests {
             collapse_skill_blocks_to_plain(&truncated_title),
             "$homework-check"
         );
+
+        // Only preloaded user-facing Gateway skills expand; arbitrary $tokens stay untouched.
+        let (unchanged_wire, unchanged_display) = expand_prompt_skill_mentions(
+            "Use $local-only and $release-checklist with $homework-check",
+            &skills[..1],
+        );
+        assert!(unchanged_wire.contains("$local-only"));
+        assert!(unchanged_wire.contains("$release-checklist"));
+        assert!(unchanged_wire.contains("<skill name=\"homework-check\""));
+        assert!(unchanged_display.contains("$local-only"));
+        assert!(unchanged_display.contains("$release-checklist"));
+
+        // No preloaded skills means no expansion and no filesystem lookup.
+        let (empty_wire, empty_display) = expand_prompt_skill_mentions("$homework-check", &[]);
+        assert_eq!(empty_wire, "$homework-check");
+        assert_eq!(empty_display, "$homework-check");
     }
 }

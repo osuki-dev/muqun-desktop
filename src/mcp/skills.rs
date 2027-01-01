@@ -6,8 +6,11 @@
 //! - standard MCP `resources/list`, `resources/read`, and `resources/directory/read`, and
 //! - a compact fallback `skills.read` tool for clients that do not yet speak SEP-2640.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use rmcp::model::{
     CacheScope, GetSkillResult, ListResourcesResult, ListSkillsResult, ReadResourceDirectoryResult,
@@ -19,6 +22,7 @@ use serde_json::{json, Value};
 
 /// Cache freshness hint (SEP-2549) for static built-in / local skill reads (5 min).
 const SKILL_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
+const USER_FACING_SKILLS_TTL: Duration = Duration::from_secs(2);
 const MAX_USER_SKILLS: usize = 64;
 const MAX_FILES_PER_SKILL: usize = 32;
 const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
@@ -31,6 +35,7 @@ pub(crate) struct BuiltinSkill {
     pub title: &'static str,
     pub description: &'static str,
     pub triggers: &'static [&'static str],
+    pub user_facing: bool,
     pub body: &'static str,
 }
 
@@ -40,6 +45,7 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkill] = &[
         title: "Muqun Fleet Discovery & Command Execution",
         description: "Choose between fleet.describe, exec.run, and tasks.delegate across this computer and linked computers.",
         triggers: &[],
+        user_facing: false,
         body: "\
 ---
 name: fleet-and-exec
@@ -78,6 +84,7 @@ Use this playbook before launching commands or sub-tasks on this computer or lin
         title: "Muqun Parallel Fan-Out, Result Notices & Warm Reuse",
         description: "Run independent sub-tasks in parallel with barrier_group result coalescing, batch tasks.wait, and reuse_task_id.",
         triggers: &[],
+        user_facing: false,
         body: "\
 ---
 name: parallel-tasks
@@ -106,6 +113,7 @@ Minimize turns, cold-start latency, and polling tokens when coordinating multipl
         title: "Muqun Cross-Machine Delegation & File Sharing",
         description: "Coordinate work across linked computers safely: mentions, one-hop limits, unknown timeouts, files.present, files.transfer, and git.sync.",
         triggers: &[],
+        user_facing: false,
         body: "\
 ---
 name: cross-machine-work
@@ -139,6 +147,7 @@ Follow these rules whenever a task spans multiple linked computers.
         title: "Muqun Task Completion & Verification Protocol",
         description: "Close Muqun tasks cleanly with tasks.complete (done or blocked) and avoid redundant protocol text in delegated goals.",
         triggers: &[],
+        user_facing: false,
         body: "\
 ---
 name: task-completion
@@ -165,6 +174,7 @@ description: Close Muqun tasks cleanly with tasks.complete (done or blocked) and
         title: "Authoring & Hot-Reloading Muqun Desktop Plugins",
         description: "Create, verify, and hot-load custom Muqun Desktop plugins (inline Markdown fence renderers, panels, background lifecycle & config sync) using @muqun/desktop.",
         triggers: &[],
+        user_facing: false,
         body: "\
 ---
 name: desktop-plugins
@@ -312,6 +322,7 @@ muqun-desktop --verify-plugin ~/.config/muqun-desktop/plugins/<plugin-id>
         title: "Check homework",
         description: "Review scanned homework or exam pages in order, mark right or wrong, pinpoint where each mistake happened, and explain why.",
         triggers: &["document-scan"],
+        user_facing: true,
         body: "\
 ---
 name: homework-check
@@ -341,6 +352,7 @@ Review the attached or referenced homework / exam pages in page and problem orde
         title: "Guided hints",
         description: "Tutor step by step through scanned homework pages with concept highlights and short hints without revealing final answers.",
         triggers: &["document-scan"],
+        user_facing: true,
         body: "\
 ---
 name: homework-hints
@@ -367,6 +379,7 @@ Guide the learner through the attached homework or worksheet pages step by step 
         title: "Mistake drills",
         description: "Distill missed problems from scanned pages into a structured mistake notebook with error causes, clean solutions, and 2 practice drills.",
         triggers: &["document-scan"],
+        user_facing: true,
         body: "\
 ---
 name: mistake-notebook
@@ -392,6 +405,7 @@ Build a concise, reusable mistake notebook from the missed or marked problems in
         title: "Extract & structure",
         description: "Extract text, tables, formulas, or form/receipt fields from scanned pages into clean structured Markdown.",
         triggers: &["document-scan"],
+        user_facing: true,
         body: "\
 ---
 name: document-extract
@@ -423,7 +437,7 @@ pub(crate) struct ResolvedSkill {
     pub description: String,
     pub triggers: Vec<String>,
     pub overridden: bool,
-    pub source_location: Option<PathBuf>,
+    pub user_facing: bool,
     /// Relative POSIX path (e.g. `SKILL.md`, `references/guide.md`) -> UTF-8 bytes.
     pub files: BTreeMap<String, Vec<u8>>,
 }
@@ -467,7 +481,18 @@ fn user_skills_dir() -> Option<PathBuf> {
 }
 
 fn home_agents_skills_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|dir| dir.join(".agents").join("skills"))
+    #[cfg(test)]
+    {
+        Some(
+            crate::platform::store::test_files_dir()
+                .join(".agents")
+                .join("skills"),
+        )
+    }
+    #[cfg(not(test))]
+    {
+        dirs::home_dir().map(|dir| dir.join(".agents").join("skills"))
+    }
 }
 
 pub(crate) fn all_skills() -> Vec<ResolvedSkill> {
@@ -498,14 +523,18 @@ pub(crate) fn all_skills_with_dirs(
                 description: b.description.to_owned(),
                 triggers: b.triggers.iter().map(|s| (*s).to_owned()).collect(),
                 overridden: false,
-                source_location: None,
+                user_facing: b.user_facing,
                 files,
             }
         })
         .collect();
     if let Some(dir) = user_dir {
-        for mut user_skill in load_user_skills(dir, false) {
+        for mut user_skill in load_user_skills(dir, false, false) {
             if let Some(existing) = out.iter_mut().find(|s| s.name == user_skill.name) {
+                if !existing.user_facing && existing.namespace == "muqun" {
+                    // Internal protocol playbooks are never overridden by user skills.
+                    continue;
+                }
                 user_skill.overridden = true;
                 *existing = user_skill;
             } else {
@@ -514,15 +543,15 @@ pub(crate) fn all_skills_with_dirs(
         }
     }
     if let Some(agents_dir) = home_agents_dir {
-        for agent_skill in load_user_skills(agents_dir, true) {
-            if agent_skill.triggers.is_empty() {
-                continue;
-            }
+        for mut agent_skill in load_user_skills(agents_dir, true, true) {
             if let Some(existing) = out.iter_mut().find(|s| s.name == agent_skill.name) {
+                if !existing.user_facing && existing.namespace == "muqun" {
+                    // Internal protocol playbooks are never overridden by user skills.
+                    continue;
+                }
                 if !existing.overridden && existing.namespace == "muqun" {
-                    let mut replacement = agent_skill;
-                    replacement.overridden = true;
-                    *existing = replacement;
+                    agent_skill.overridden = true;
+                    *existing = agent_skill;
                 }
             } else {
                 out.push(agent_skill);
@@ -541,7 +570,7 @@ fn valid_skill_segment(seg: &str) -> bool {
         && !matches!(seg, "." | "..")
 }
 
-fn load_user_skills(root: &Path, allow_symlinks_in_home: bool) -> Vec<ResolvedSkill> {
+fn discover_skill_dirs(root: &Path, allow_symlinks_in_home: bool) -> Vec<(String, PathBuf)> {
     let Ok(canonical_root) = root.canonicalize() else {
         return Vec::new();
     };
@@ -576,52 +605,99 @@ fn load_user_skills(root: &Path, allow_symlinks_in_home: bool) -> Vec<ResolvedSk
         })
         .collect();
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    dirs
+}
 
+fn read_skill_header_prefix(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(4096).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn load_skill_from_dir(
+    dir_name: &str,
+    skill_dir: &Path,
+    require_triggers: bool,
+) -> Option<ResolvedSkill> {
+    let skill_md = skill_dir.join(SKILL_MD);
+    let meta = std::fs::metadata(&skill_md).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SKILL_FILE_BYTES {
+        return None;
+    }
+    let body_bytes = std::fs::read(&skill_md).ok()?;
+    let body = String::from_utf8_lossy(&body_bytes);
+    let fm = parse_frontmatter(&body);
+    if require_triggers && fm.triggers.is_empty() {
+        return None;
+    }
+    // SEP-2640 requires the URI parent segment to match frontmatter `name`.
+    let name = match fm.name {
+        Some(n) if n == dir_name => n,
+        None => dir_name.to_owned(),
+        Some(_) => return None,
+    };
+    let title = fm.title.unwrap_or_else(|| name.clone());
+    let description = fm
+        .description
+        .unwrap_or_else(|| format!("User skill {name}"));
+    let mut files = BTreeMap::new();
+    let mut visited = 0usize;
+    collect_skill_files(skill_dir, skill_dir, "", 0, &mut visited, &mut files);
+    if !files.contains_key(SKILL_MD) {
+        return None;
+    }
+    Some(ResolvedSkill {
+        namespace: "user".to_owned(),
+        name,
+        title,
+        description,
+        triggers: fm.triggers,
+        overridden: false,
+        user_facing: true,
+        files,
+    })
+}
+
+fn load_user_skills(
+    root: &Path,
+    allow_symlinks_in_home: bool,
+    require_triggers: bool,
+) -> Vec<ResolvedSkill> {
+    let dirs = discover_skill_dirs(root, allow_symlinks_in_home);
     let mut out = Vec::new();
-    for (dir_name, skill_dir) in dirs.into_iter().take(MAX_USER_SKILLS) {
-        let skill_md = skill_dir.join(SKILL_MD);
-        let Ok(meta) = std::fs::metadata(&skill_md) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_SKILL_FILE_BYTES {
-            continue;
+    if require_triggers {
+        let mut triggered = Vec::new();
+        for (dir_name, skill_dir) in dirs {
+            let skill_md = skill_dir.join(SKILL_MD);
+            let Ok(meta) = std::fs::metadata(&skill_md) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_SKILL_FILE_BYTES {
+                continue;
+            }
+            let Some(header) = read_skill_header_prefix(&skill_md) else {
+                continue;
+            };
+            if parse_frontmatter(&header).triggers.is_empty() {
+                continue;
+            }
+            triggered.push((dir_name, skill_dir));
+            if triggered.len() >= MAX_USER_SKILLS {
+                break;
+            }
         }
-        let Ok(body_bytes) = std::fs::read(&skill_md) else {
-            continue;
-        };
-        let body = String::from_utf8_lossy(&body_bytes);
-        let fm = parse_frontmatter(&body);
-        // SEP-2640 requires the URI parent segment to match frontmatter `name`.
-        let name = match fm.name {
-            Some(n) if n == dir_name => n,
-            None => dir_name.clone(),
-            Some(_) => continue,
-        };
-        let title = fm.title.unwrap_or_else(|| name.clone());
-        let description = fm
-            .description
-            .unwrap_or_else(|| format!("User skill {name}"));
-        let mut files = BTreeMap::new();
-        let mut visited = 0usize;
-        collect_skill_files(&skill_dir, &skill_dir, "", 0, &mut visited, &mut files);
-        if !files.contains_key(SKILL_MD) {
-            continue;
+        for (dir_name, skill_dir) in triggered {
+            if let Some(skill) = load_skill_from_dir(&dir_name, &skill_dir, true) {
+                out.push(skill);
+            }
         }
-        let source_location = if allow_symlinks_in_home {
-            Some(skill_md)
-        } else {
-            None
-        };
-        out.push(ResolvedSkill {
-            namespace: "user".to_owned(),
-            name,
-            title,
-            description,
-            triggers: fm.triggers,
-            overridden: false,
-            source_location,
-            files,
-        });
+    } else {
+        for (dir_name, skill_dir) in dirs.into_iter().take(MAX_USER_SKILLS) {
+            if let Some(skill) = load_skill_from_dir(&dir_name, &skill_dir, false) {
+                out.push(skill);
+            }
+        }
     }
     out
 }
@@ -942,32 +1018,243 @@ fn get_skill_in(uri: &str, skills: &[ResolvedSkill]) -> Result<GetSkillResult, E
         .with_cache_scope(CacheScope::Public))
 }
 
-/// Materialize a previewable `SKILL.md` path under the public user cache directory
-/// (`<cache_dir>/muqun-gateway/skills/<name>/SKILL.md`) when the skill has no
-/// direct home-readable path, keeping `<config_dir>` private while allowing
-/// clickable `$skill` pills in Mobile App and Desktop to preview `SKILL.md`.
-pub(crate) fn public_skill_location(skill: &ResolvedSkill) -> Option<String> {
-    if let Some(ref src) = skill.source_location {
-        if src.is_file() {
-            return Some(src.to_string_lossy().into_owned());
+pub(crate) fn find_user_facing_skill_in(
+    key: &str,
+    skills: &[ResolvedSkill],
+) -> Option<ResolvedSkill> {
+    find_skill_in(key, skills).filter(|skill| skill.user_facing)
+}
+
+pub(crate) async fn find_user_facing_skill(key: &str) -> Option<ResolvedSkill> {
+    let skills = cached_user_facing_skills().await;
+    find_user_facing_skill_in(key, &skills)
+}
+
+#[derive(Clone)]
+struct CachedUserFacingSkills {
+    key: (Option<PathBuf>, Option<PathBuf>),
+    loaded_at: Instant,
+    skills: Vec<ResolvedSkill>,
+}
+
+static USER_FACING_SKILLS_CACHE: Mutex<Option<CachedUserFacingSkills>> = Mutex::new(None);
+
+fn user_facing_skills_with_dirs(
+    user_dir: Option<&Path>,
+    home_agents_dir: Option<&Path>,
+) -> Vec<ResolvedSkill> {
+    all_skills_with_dirs(user_dir, home_agents_dir)
+        .into_iter()
+        .filter(|skill| skill.user_facing)
+        .collect()
+}
+
+pub(crate) async fn cached_user_facing_skills() -> Vec<ResolvedSkill> {
+    let config_dir = crate::config_dir().ok();
+    let agents_dir = home_agents_skills_dir();
+    let key = (config_dir.clone(), agents_dir.clone());
+    if let Ok(guard) = USER_FACING_SKILLS_CACHE.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.key == key && cached.loaded_at.elapsed() < USER_FACING_SKILLS_TTL {
+                return cached.skills.clone();
+            }
         }
     }
+    let user_dir = config_dir.map(|dir| dir.join("skills"));
+    let agents_for_scan = agents_dir;
+    let skills = tokio::task::spawn_blocking(move || {
+        user_facing_skills_with_dirs(user_dir.as_deref(), agents_for_scan.as_deref())
+    })
+    .await
+    .unwrap_or_default();
+    if let Ok(mut guard) = USER_FACING_SKILLS_CACHE.lock() {
+        *guard = Some(CachedUserFacingSkills {
+            key,
+            loaded_at: Instant::now(),
+            skills: skills.clone(),
+        });
+    }
+    skills
+}
+
+fn default_cache_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        Some(crate::platform::store::test_files_dir().join(".cache"))
+    }
+    #[cfg(not(test))]
+    {
+        dirs::cache_dir().or_else(|| dirs::home_dir().map(|home| home.join(".cache")))
+    }
+}
+
+fn production_cache_context() -> Option<(PathBuf, PathBuf)> {
+    let config_dir = crate::config_dir().ok()?;
+    let cache_root = default_cache_root()?;
+    Some((cache_root, config_dir))
+}
+
+fn mirror_scope_id(config_dir: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(config_dir.to_string_lossy().as_bytes());
+    let short: String = digest
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("skills-{short}")
+}
+
+#[cfg(unix)]
+fn enforce_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn enforce_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    enforce_mode(dir, 0o700)
+}
+
+fn ensure_mirror_root(cache_root: &Path, config_dir: &Path) -> Option<PathBuf> {
+    std::fs::create_dir_all(cache_root).ok()?;
+    let gateway_dir = cache_root.join("muqun-gateway");
+    create_private_dir(&gateway_dir).ok()?;
+    let scoped = gateway_dir.join(mirror_scope_id(config_dir));
+    create_private_dir(&scoped).ok()?;
+    Some(scoped)
+}
+
+fn write_private_skill(target: &Path, bytes: &[u8]) -> Option<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options.open(target).ok()?;
+        file.write_all(bytes).ok()?;
+        enforce_mode(target, 0o600).ok()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(target, bytes).ok()?;
+    }
+    Some(())
+}
+
+fn mirror_skill_location(skill: &ResolvedSkill, scoped_root: &Path) -> Option<String> {
     if !valid_skill_segment(&skill.name) {
         return None;
     }
     let bytes = skill.files.get(SKILL_MD)?;
-    let base = dirs::cache_dir().or_else(|| dirs::home_dir().map(|h| h.join(".cache")))?;
-    let dir = base.join("muqun-gateway").join("skills").join(&skill.name);
+    let dir = scoped_root.join(&skill.name);
+    create_private_dir(&dir).ok()?;
     let target = dir.join(SKILL_MD);
     let needs_write = match std::fs::read(&target) {
         Ok(existing) => existing != *bytes,
         Err(_) => true,
     };
     if needs_write {
-        std::fs::create_dir_all(&dir).ok()?;
-        std::fs::write(&target, bytes).ok()?;
+        write_private_skill(&target, bytes)?;
+    } else {
+        enforce_mode(&target, 0o600).ok()?;
     }
     Some(target.to_string_lossy().into_owned())
+}
+
+pub(crate) fn public_skill_location(
+    skill: &ResolvedSkill,
+    cache_root: &Path,
+    config_dir: &Path,
+) -> Option<String> {
+    let scoped_root = ensure_mirror_root(cache_root, config_dir)?;
+    mirror_skill_location(skill, &scoped_root)
+}
+
+fn prune_stale_mirror_dirs(scoped_root: &Path, active_names: &HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(scoped_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if active_names.contains(&name) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+pub(crate) fn sync_public_skill_locations(
+    skills: &[ResolvedSkill],
+    cache_root: &Path,
+    config_dir: &Path,
+) -> HashMap<String, Option<String>> {
+    let mut locations = HashMap::new();
+    let mut active = HashSet::new();
+    let scoped_root = ensure_mirror_root(cache_root, config_dir);
+    for skill in skills {
+        active.insert(skill.name.clone());
+        let location = public_skill_location(skill, cache_root, config_dir);
+        locations.insert(skill.name.clone(), location);
+    }
+    if let Some(scoped_root) = scoped_root {
+        prune_stale_mirror_dirs(&scoped_root, &active);
+    }
+    locations
+}
+
+pub(crate) fn prompt_skills_in(
+    skills: &[ResolvedSkill],
+    cache_root: &Path,
+    config_dir: &Path,
+) -> Vec<crate::agents::skill_mentions::PromptSkill> {
+    let user_facing: Vec<ResolvedSkill> = skills
+        .iter()
+        .filter(|skill| skill.user_facing)
+        .cloned()
+        .collect();
+    let locations = sync_public_skill_locations(&user_facing, cache_root, config_dir);
+    user_facing
+        .iter()
+        .filter_map(|skill| {
+            let content = skill.skill_md_text();
+            if content.trim().is_empty() {
+                return None;
+            }
+            Some(crate::agents::skill_mentions::PromptSkill {
+                name: skill.name.clone(),
+                location: locations.get(&skill.name).cloned().flatten(),
+                content,
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn user_facing_prompt_skills() -> Vec<crate::agents::skill_mentions::PromptSkill> {
+    let skills = cached_user_facing_skills().await;
+    tokio::task::spawn_blocking(move || {
+        let Some((cache_root, config_dir)) = production_cache_context() else {
+            return Vec::new();
+        };
+        prompt_skills_in(&skills, &cache_root, &config_dir)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Compact catalog returned when `skills.read` is called without a name.
@@ -991,59 +1278,105 @@ pub(crate) fn skills_catalog_json() -> Value {
 
 /// Authenticated `GET /api/skills` response (`gateway_skills_v1`), optionally
 /// filtered by `?trigger=<surface>` (e.g. `document-scan`).
-pub(crate) fn gateway_skills_api_json(trigger_filter: Option<&str>) -> Value {
+pub(crate) fn gateway_skills_api_json_in(
+    skills: &[ResolvedSkill],
+    trigger_filter: Option<&str>,
+    cache_root: &Path,
+    config_dir: &Path,
+) -> Value {
     let filter = trigger_filter
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
-    let user_dir = user_skills_dir().map(|p| p.to_string_lossy().into_owned());
-    let items: Vec<Value> = all_skills()
-        .into_iter()
-        .filter(|s| {
+    let user_facing: Vec<ResolvedSkill> = skills
+        .iter()
+        .filter(|skill| skill.user_facing)
+        .cloned()
+        .collect();
+    let locations = sync_public_skill_locations(&user_facing, cache_root, config_dir);
+    let items: Vec<Value> = user_facing
+        .iter()
+        .filter(|skill| {
             filter
                 .as_ref()
-                .is_none_or(|wanted| s.triggers.iter().any(|t| t == wanted))
+                .is_none_or(|wanted| skill.triggers.iter().any(|t| t == wanted))
         })
-        .map(|s| {
-            let location = public_skill_location(&s);
-            let uri = s.uri();
+        .map(|skill| {
+            let location = locations.get(&skill.name).cloned().flatten();
+            let uri = skill.uri();
             json!({
-                "id": s.name,
-                "name": s.title,
-                "title": s.title,
-                "description": s.description,
-                "namespace": s.namespace,
+                "id": skill.name,
+                "name": skill.title,
+                "title": skill.title,
+                "description": skill.description,
+                "namespace": skill.namespace,
                 "uri": uri,
-                "triggers": s.triggers,
-                "overridden": s.overridden,
+                "triggers": skill.triggers,
+                "overridden": skill.overridden,
                 "location": location,
             })
         })
         .collect();
     json!({
         "skills": items,
-        "user_skills_dir": user_dir,
+        "user_skills_dir": config_dir.join("skills").to_string_lossy(),
     })
 }
 
-/// Convert Gateway skills into `SkillInfo` entries so `GET /api/agents/catalog`
+pub(crate) async fn gateway_skills_api_json(trigger_filter: Option<&str>) -> Value {
+    let skills = cached_user_facing_skills().await;
+    let filter = trigger_filter.map(str::to_owned);
+    let fallback = json!({
+        "skills": [],
+        "user_skills_dir": user_skills_dir().map(|dir| dir.to_string_lossy().into_owned()),
+    });
+    let Some((cache_root, config_dir)) = production_cache_context() else {
+        return fallback;
+    };
+    tokio::task::spawn_blocking(move || {
+        gateway_skills_api_json_in(&skills, filter.as_deref(), &cache_root, &config_dir)
+    })
+    .await
+    .unwrap_or(fallback)
+}
+
+/// Convert Gateway skills into `SkillInfo` entries so `GET /api/agent-catalog`
 /// surfaces `$homework-check`, `$mistake-notebook`, and custom Gateway skills
 /// in Mobile App and Desktop `$` composer popups.
-pub(crate) fn gateway_catalog_skill_infos() -> Vec<crate::agents::domain::SkillInfo> {
-    all_skills()
-        .into_iter()
-        .map(|s| {
-            let location = public_skill_location(&s);
-            crate::agents::domain::SkillInfo {
-                id: s.name,
-                name: s.title,
-                description: s.description,
-                slash: false,
-                autoinvoke: false,
-                location,
-            }
+pub(crate) fn gateway_catalog_skill_infos_in(
+    skills: &[ResolvedSkill],
+    cache_root: &Path,
+    config_dir: &Path,
+) -> Vec<crate::agents::domain::SkillInfo> {
+    let user_facing: Vec<ResolvedSkill> = skills
+        .iter()
+        .filter(|skill| skill.user_facing)
+        .cloned()
+        .collect();
+    let locations = sync_public_skill_locations(&user_facing, cache_root, config_dir);
+    user_facing
+        .iter()
+        .map(|skill| crate::agents::domain::SkillInfo {
+            id: skill.name.clone(),
+            name: skill.title.clone(),
+            description: skill.description.clone(),
+            slash: false,
+            autoinvoke: false,
+            location: locations.get(&skill.name).cloned().flatten(),
         })
         .collect()
+}
+
+pub(crate) async fn gateway_catalog_skill_infos() -> Vec<crate::agents::domain::SkillInfo> {
+    let skills = cached_user_facing_skills().await;
+    let Some((cache_root, config_dir)) = production_cache_context() else {
+        return Vec::new();
+    };
+    tokio::task::spawn_blocking(move || {
+        gateway_catalog_skill_infos_in(&skills, &cache_root, &config_dir)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1166,5 +1499,205 @@ mod tests {
         let found = skills.iter().find(|s| s.name == "loop-skill").unwrap();
         assert!(found.files.contains_key("SKILL.md"));
         assert!(!found.files.keys().any(|k| k.contains("cycle")));
+    }
+
+    fn write_skill(root: &Path, name: &str, frontmatter: &str, body: &str) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(SKILL_MD),
+            format!("---\n{frontmatter}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn home_agents_skill_discovery_checks_triggers_before_the_64_skill_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let agents_dir = temp.path().join(".agents").join("skills");
+        for index in 0..69 {
+            let name = format!("a-{index:03}");
+            write_skill(
+                &agents_dir,
+                &name,
+                &format!("name: {name}\ndescription: Untriggered skill"),
+                "Untriggered body",
+            );
+        }
+        write_skill(
+            &agents_dir,
+            "zzz-scan",
+            "name: zzz-scan\ndescription: Scan trigger\ntriggers: [document-scan]",
+            "Scan body",
+        );
+        for index in 0..5 {
+            let name = format!("zzzz-extra-{index}");
+            write_skill(
+                &agents_dir,
+                &name,
+                &format!("name: {name}\ndescription: Later untriggered skill"),
+                "Later body",
+            );
+        }
+
+        let skills = all_skills_with_dirs(None, Some(&agents_dir));
+        let scan = skills
+            .iter()
+            .find(|skill| skill.name == "zzz-scan")
+            .expect("70th sorted skill with triggers is discovered");
+        assert_eq!(scan.triggers, vec!["document-scan".to_owned()]);
+        assert!(scan.user_facing);
+        assert_eq!(scan.namespace, "user");
+    }
+
+    #[test]
+    fn internal_protocol_playbooks_stay_builtin_and_out_of_user_facing_surfaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_dir = temp.path().join("config");
+        let skills_dir = config_dir.join("skills");
+        write_skill(
+            &skills_dir,
+            "fleet-and-exec",
+            "name: fleet-and-exec\ndescription: Attempted override",
+            "# Attempted override",
+        );
+        write_skill(
+            &skills_dir,
+            "homework-check",
+            "name: homework-check\ntitle: Custom Math Grader\ndescription: Custom rubric\ntriggers: [document-scan]",
+            "# Custom rubric",
+        );
+        write_skill(
+            &skills_dir,
+            "invoice-audit",
+            "name: invoice-audit\ntitle: Audit invoice\ndescription: Extract totals\ntriggers: [document-scan]",
+            "# Invoice audit",
+        );
+
+        let skills = all_skills_with_dirs(Some(&skills_dir), None);
+        let fleet = find_skill_in("fleet-and-exec", &skills).unwrap();
+        assert_eq!(fleet.namespace, "muqun");
+        assert!(!fleet.user_facing);
+        assert!(!fleet.skill_md_text().contains("# Attempted override"));
+        assert_eq!(
+            skills
+                .iter()
+                .filter(|skill| skill.name == "fleet-and-exec")
+                .count(),
+            1
+        );
+
+        let homework = find_skill_in("homework-check", &skills).unwrap();
+        assert_eq_homework_override(&homework);
+
+        let user_facing: Vec<String> = skills
+            .iter()
+            .filter(|skill| skill.user_facing)
+            .map(|skill| skill.name.clone())
+            .collect();
+        for internal in [
+            "fleet-and-exec",
+            "parallel-tasks",
+            "cross-machine-work",
+            "task-completion",
+            "desktop-plugins",
+        ] {
+            assert!(
+                !user_facing.iter().any(|name| name == internal),
+                "{internal}"
+            );
+        }
+        assert!(user_facing.iter().any(|name| name == "invoice-audit"));
+        assert!(user_facing.iter().any(|name| name == "homework-check"));
+
+        let cache_root = temp.path().join("cache");
+        let api =
+            gateway_skills_api_json_in(&skills, Some("document-scan"), &cache_root, &config_dir);
+        let ids: Vec<&str> = api["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"homework-check"));
+        assert!(ids.contains(&"homework-hints"));
+        assert!(ids.contains(&"mistake-notebook"));
+        assert!(ids.contains(&"document-extract"));
+        assert!(ids.contains(&"invoice-audit"));
+        assert!(!ids.contains(&"fleet-and-exec"));
+        assert!(!ids.contains(&"task-completion"));
+
+        let catalog = gateway_catalog_skill_infos_in(&skills, &cache_root, &config_dir);
+        assert!(catalog.iter().all(|info| info.id != "fleet-and-exec"));
+        assert!(catalog.iter().any(|info| info.id == "invoice-audit"));
+
+        let prompts = prompt_skills_in(&skills, &cache_root, &config_dir);
+        assert!(prompts.iter().all(|skill| skill.name != "fleet-and-exec"));
+        assert!(prompts.iter().any(|skill| skill.name == "invoice-audit"));
+    }
+
+    fn assert_eq_homework_override(homework: &ResolvedSkill) {
+        assert!(homework.overridden);
+        assert_eq!(homework.namespace, "user");
+        assert_eq!(homework.title, "Custom Math Grader");
+        assert!(homework.user_facing);
+        assert!(homework.skill_md_text().contains("# Custom rubric"));
+    }
+
+    #[test]
+    fn scoped_skill_mirror_uses_private_permissions_and_prunes_stale_skill_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_dir = temp.path().join("config");
+        let skills_dir = config_dir.join("skills");
+        write_skill(
+            &skills_dir,
+            "custom-note",
+            "name: custom-note\ndescription: Custom note\ntriggers: [document-scan]",
+            "# Custom note",
+        );
+        let skills = all_skills_with_dirs(Some(&skills_dir), None);
+        let user_facing: Vec<ResolvedSkill> = skills
+            .iter()
+            .filter(|skill| skill.user_facing)
+            .cloned()
+            .collect();
+        let cache_root = temp.path().join("cache");
+
+        let locations = sync_public_skill_locations(&user_facing, &cache_root, &config_dir);
+        let scope = mirror_scope_id(&config_dir);
+        assert_eq!(scope.len(), "skills-".len() + 12);
+        let location = locations
+            .get("custom-note")
+            .cloned()
+            .flatten()
+            .expect("mirrored location");
+        let expected = cache_root
+            .join("muqun-gateway")
+            .join(&scope)
+            .join("custom-note")
+            .join(SKILL_MD);
+        assert_eq!(PathBuf::from(&location), expected);
+        assert_eq!(std::fs::read_to_string(&expected).unwrap(), "---\nname: custom-note\ndescription: Custom note\ntriggers: [document-scan]\n---\n# Custom note\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            let scoped_root = cache_root.join("muqun-gateway").join(&scope);
+            assert_eq!(mode(&scoped_root), 0o700);
+            assert_eq!(mode(&scoped_root.join("custom-note")), 0o700);
+            assert_eq!(mode(&expected), 0o600);
+        }
+
+        let stale = cache_root
+            .join("muqun-gateway")
+            .join(&scope)
+            .join("stale-skill");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join(SKILL_MD), "stale").unwrap();
+
+        let _ = sync_public_skill_locations(&user_facing, &cache_root, &config_dir);
+        assert!(!stale.exists(), "stale mirrored skill directory is pruned");
+        assert!(expected.exists());
     }
 }

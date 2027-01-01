@@ -10,8 +10,8 @@ fn client_capabilities_schema() -> Value {
         "description": "Optional active client rendering profile (negotiated with agent_client_capabilities_v1)",
         "properties": {
             "surface": { "type": "string", "enum": ["mobile-app", "desktop", "web"] },
-            "renders": { "type": "array", "maxItems": 32, "items": { "type": "string" } },
-            "fence_languages": { "type": "array", "maxItems": 32, "items": { "type": "string" } }
+            "renders": { "type": "array", "items": { "type": "string" } },
+            "fence_languages": { "type": "array", "items": { "type": "string" } }
         }
     })
 }
@@ -119,6 +119,24 @@ pub fn openapi_spec() -> Value {
                     "required": ["kind"],
                     "properties": { "kind": { "type": "string", "enum": ["pane", "agent"] } },
                     "additionalProperties": true
+                },
+                "HandoffSessionBody": {
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "text": { "type": "string" },
+                        "client_ref": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$" },
+                        "target_asid": { "type": "string" },
+                        "target_agent_id": { "type": "string" },
+                        "model": { "type": "string" },
+                        "mode": { "type": "string" },
+                        "directory": { "type": "string" },
+                        "attachments": { "type": "array", "items": { "type": "string" } },
+                        "computer_ids": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
+                        "delivery": { "type": "string", "enum": ["steer", "queue"] },
+                        "auto_approve": { "type": "boolean" },
+                        "client_capabilities": client_capabilities_schema()
+                    }
                 }
             },
             "securitySchemes": {
@@ -1023,6 +1041,37 @@ pub fn openapi_spec() -> Value {
         "description":"Requires agent_image_versions_v1 and paired App auth. First GET the asset's version_url (/api/agent-images/{id}/version) for data.asset {id,version,etag,size,mime,name,url,download_url}; acquisition lazily reuses an immutable original or streams/copies/hashes then atomically publishes a fixed original. Version is full SHA256; ETag is the strong quoted sha256-<hex>. Send bounded Range plus exact strong If-Match to returned URL. Verify whole AEAD reply, ETag, Content-Range/length/total; never append a 200 fallback or combine versions. Wrong/weak If-Match or weak If-Range gives 412. Old unversioned routes retain weak semantics. Original authorization fence/expiry and fixed-object identity are rechecked. No per-range full-file hashing. Additional copies use available filesystem storage and deduplicate verified content, never automatically deleting unique originals. Registrations are bounded/ephemeral; 409 requires descriptor refresh, not mixing old/new parts. Copy bytes are fixed, not a claim of an instantaneous atomic source snapshot.",
         "parameters":[path_param("id"),{"in":"path","name":"variant","required":true,"schema":{"type":"string","enum":["original","download"]}},{"in":"path","name":"version","required":true,"schema":{"type":"string","pattern":"^[a-f0-9]{64}$"}}],
         "responses":{"200":{"description":"Full fixed original; never append as a range"},"206":{"description":"Fixed original range"},"304":{"description":"Version ETag matched"},"401":{"description":"Missing auth"},"403":{"description":"Invalid credential/peer"},"404":{"description":"Original authorization unavailable"},"409":{"description":"Source/version changed or registration unavailable"},"412":{"description":"Strong version precondition failed"},"416":{"description":"Range not satisfiable"},"503":{"description":"Original storage unavailable"},"507":{"description":"Version storage admission full; sources/originals preserved"}}
+    }});
+    spec["paths"]["/api/agent-sessions/{asid}/handoff"] = json!({"post": {
+        "summary": "Hand off a session to an existing session or another agent (requires agent_session_handoff_v1)",
+        "parameters": [path_param("asid")],
+        "requestBody": json_body(json!({
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": { "type": "string" },
+                "client_ref": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$" },
+                "target_asid": { "type": "string" },
+                "target_agent_id": { "type": "string" },
+                "model": { "type": "string" },
+                "mode": { "type": "string" },
+                "directory": { "type": "string" },
+                "attachments": { "type": "array", "items": { "type": "string" } },
+                "computer_ids": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
+                "delivery": { "type": "string", "enum": ["steer", "queue"] },
+                "auto_approve": { "type": "boolean" },
+                "client_capabilities": client_capabilities_schema()
+            }
+        })),
+        "responses": ok_response()
+    }});
+    spec["paths"]["/api/sessions/{session_id}/agent-sessions/{asid}/handoff"] = json!({"post": {
+        "summary": "Hand off a session through the legacy session-scoped route (requires agent_session_handoff_v1)",
+        "parameters": [path_param("session_id"), path_param("asid")],
+        "requestBody": json_body(json!({
+            "$ref": "#/components/schemas/HandoffSessionBody"
+        })),
+        "responses": ok_response()
     }});
     for (path, item) in tasks_fleet_mcp_paths() {
         spec["paths"][path] = item;
