@@ -20,6 +20,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use super::lineage;
 use super::tokens::AssistantSession;
@@ -3057,6 +3058,7 @@ impl MuqunMcp {
     async fn files_transfer(
         &self,
         Parameters(args): Parameters<TransferFileArgs>,
+        ct: CancellationToken,
     ) -> Result<CallToolResult, ErrorData> {
         let direction = match super::transfer::Direction::parse(&args.direction) {
             Ok(dir) => dir,
@@ -3102,10 +3104,12 @@ impl MuqunMcp {
             overwrite: args.overwrite.unwrap_or(false),
             resume: args.resume.unwrap_or(true),
         };
-        Ok(match super::transfer::transfer_file(&peer, request).await {
-            Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))),
-            Err(err) => fail(&err.code, &err.message),
-        })
+        Ok(
+            match super::transfer::transfer_file_with_cancel(&peer, request, &ct).await {
+                Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))),
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
     }
 
     #[tool(
@@ -3122,6 +3126,7 @@ impl MuqunMcp {
     async fn git_sync(
         &self,
         Parameters(args): Parameters<GitSyncArgs>,
+        ct: CancellationToken,
     ) -> Result<CallToolResult, ErrorData> {
         let direction = match super::transfer::Direction::parse(&args.direction) {
             Ok(dir) => dir,
@@ -3167,10 +3172,12 @@ impl MuqunMcp {
             include_uncommitted: args.include_uncommitted.unwrap_or(true),
             allow_dirty_target: args.allow_dirty_target.unwrap_or(false),
         };
-        Ok(match super::transfer::git_sync(&peer, request).await {
-            Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))),
-            Err(err) => fail(&err.code, &err.message),
-        })
+        Ok(
+            match super::transfer::git_sync_with_cancel(&peer, request, &ct).await {
+                Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))),
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
     }
 
     #[tool(
