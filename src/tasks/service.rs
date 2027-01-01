@@ -8387,7 +8387,7 @@ pub(crate) async fn workspace_progress_json(
         return None;
     }
     let since_sec = since_ms / 1000;
-    let since_arg = format!("--since=@{since_sec}");
+    let since_arg = format!("--since=@{since_sec} +0000");
     let run_git = |args: Vec<String>| {
         let dir = dir.to_owned();
         async move {
