@@ -1792,19 +1792,35 @@ impl TaskService {
                     return;
                 }
             }
-            let resume_outcome = tokio::time::timeout(Duration::from_secs(30), async {
+            const REOPEN_TIMEOUT: Duration = Duration::from_secs(90);
+            let resume_outcome: Result<bool, String> = async {
                 let manager = state_clone
                     .agent_runtime
                     .manager_for_agent(&agent_id)
                     .await
                     .ok_or_else(|| format!("agent `{agent_id}` is unavailable"))?;
-                manager
-                    .agent()
-                    .prepare_selected_session(&asid_owned)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                // Bound only `prepare_selected_session` (which cold-boots the
+                // ACP daemon, runs `initialize` + `session/load`, and boots
+                // workspace MCP servers when multiple siblings recover together).
+                // Never wrap `send_prompt_with_display` in an outer wall-clock
+                // timeout that could cancel an in-flight prompt write.
+                match tokio::time::timeout(
+                    REOPEN_TIMEOUT,
+                    manager.agent().prepare_selected_session(&asid_owned),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(e.to_string()),
+                    Err(_) => {
+                        return Err(format!(
+                            "timed out after {}s waiting to reopen session",
+                            REOPEN_TIMEOUT.as_secs()
+                        ));
+                    }
+                }
                 let Some(current) = state_clone.tasks.task(&task_id).await.ok().flatten() else {
-                    return Ok::<bool, String>(false);
+                    return Ok(false);
                 };
                 if current.state != TaskState::Working {
                     return Ok(false);
@@ -1829,7 +1845,7 @@ impl TaskService {
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(true)
-            })
+            }
             .await;
 
             if let Ok(mut live) = state_clone.tasks.live.lock() {
@@ -1843,13 +1859,12 @@ impl TaskService {
             }
 
             let err_detail = match resume_outcome {
-                Ok(Ok(true)) => {
+                Ok(true) => {
                     state_clone.tasks.on_turn_sent(&task_id).await;
                     None
                 }
-                Ok(Ok(false)) => None,
-                Ok(Err(e)) => Some(e),
-                Err(_) => Some("timed out after 30s waiting to reopen session".to_owned()),
+                Ok(false) => None,
+                Err(e) => Some(e),
             };
             if let Some(resume_err) = err_detail {
                 let Some(current) = state_clone.tasks.task(&task_id).await.ok().flatten() else {

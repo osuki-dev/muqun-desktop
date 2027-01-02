@@ -561,15 +561,14 @@ async fn read_cli_usage(
     stop: &CancellationToken,
 ) -> Option<AccountLimits> {
     use tokio::io::AsyncReadExt as _;
-    let mut child = tokio::process::Command::new(binary)
-        .args(["usage", "--json"])
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.args(["usage", "--json"])
         .env("NO_OPEN_BROWSER", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
+        .kill_on_drop(true);
+    let mut child = crate::platform::helpers::spawn_tokio_child(cmd).ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let collect = async {

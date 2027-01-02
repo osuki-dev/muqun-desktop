@@ -44,12 +44,16 @@ impl AcpProvider for GrokProvider {
     // workspace MCP servers while reconciling `~/.grok/agent-host`; avoid 90s
     // background standby churn when multiple Grok sessions run concurrently.
     const PREWARM: bool = false;
-    // When `grok-pager` 2.0.31 drops its `remote_settings` watch stream, its
-    // `serve ACP stdio` loop exits, cancels the live turn (`stopReason =
-    // "cancelled"`), stops reading `stdin`, and holds 1.5s for `SessionEnd`
-    // SQLite hooks before exiting. Drain and park immediately so a resumed
-    // turn loads into a fresh child instead of writing to the dying process
-    // or tripping `OpenRequired`.
+    // When `grok-pager` 2.0.31 stops serving mid-turn (for example an upstream
+    // `remote_settings` watch abort or an external signal, both of which its
+    // `queue_drop.rs` logs as `trigger = "stdin_closed"`), its `serve ACP stdio`
+    // loop exits, cancels the live turn (`stopReason = "cancelled"`), stops
+    // reading `stdin`, and holds 1.5s for `SessionEnd` SQLite hooks before
+    // exiting. Drain and park immediately so a resumed turn loads into a fresh
+    // child instead of writing to the dying process or tripping `OpenRequired`.
+    // (Note: on Linux `agent-host` also sets thread-bound `PR_SET_PDEATHSIG`
+    // to `SIGUSR2` -> exit 143; `spawn_tokio_child` anchors ACP children to a
+    // process-lifetime spawner thread so Tokio thread retirement never fires it.)
     const RECYCLE_ON_UNEXPECTED_CANCEL: bool = true;
     // Skills are listed among the slash commands; the files on disk tell
     // which they are.
@@ -184,15 +188,14 @@ async fn signed_in(binary: &str) -> Result<bool, AgentError> {
 
 async fn login_status(binary: &str) -> Option<bool> {
     use tokio::io::AsyncReadExt as _;
-    let mut child = tokio::process::Command::new(binary)
-        .arg("whoami")
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.arg("whoami")
         .env("NO_OPEN_BROWSER", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
+        .kill_on_drop(true);
+    let mut child = crate::platform::helpers::spawn_tokio_child(cmd).ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let read = async {
@@ -295,7 +298,7 @@ async fn read_global_catalog(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command.spawn().map_err(|e| {
+    let mut child = crate::platform::helpers::spawn_tokio_child(command).map_err(|e| {
         AgentError::NotAvailable(format!("Could not start `grok agent stdio`: {e}"))
     })?;
     let mut probe_group = ProbeProcessGroup::new(child.id());

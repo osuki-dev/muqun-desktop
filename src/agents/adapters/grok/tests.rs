@@ -791,3 +791,113 @@ async fn real_turn_retires_lists_and_reloads() {
     );
     driver.shutdown().await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grok_session_with_pr_set_pdeathsig_survives_caller_thread_termination() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = scratch();
+    let binary = root.0.join("grok");
+    let script = r#"#!/usr/bin/env python3
+import ctypes, json, os, signal, sys, time
+
+# Mirror Grok Build 2.0.31 `signal_streams.rs:225`: bind Linux thread-scoped
+# PR_SET_PDEATHSIG (1) to SIGUSR2 (12), cancel active turns with stopReason="cancelled",
+# and exit 143 if the spawning parent OS thread ever dies.
+libc = ctypes.CDLL("libc.so.6")
+pdeath_fired = False
+def on_usr2(signum, frame):
+    global pdeath_fired
+    pdeath_fired = True
+signal.signal(signal.SIGUSR2, on_usr2)
+assert libc.prctl(1, int(signal.SIGUSR2), 0, 0, 0) == 0
+if os.getppid() == 1:
+    sys.exit(143)
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    m = json.loads(line)
+    rid = m.get("id")
+    method = m.get("method")
+    if method == "whoami":
+        continue
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "_meta": {"modelState": {"currentModelId": "grok-4.20", "availableModels": [{"modelId": "grok-4.20", "name": "Grok 4.20"}]}}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "conv-pdeath", "models": {"currentModelId": "grok-4.20", "availableModels": [{"modelId": "grok-4.20", "name": "Grok 4.20"}]}}})
+    elif method == "session/prompt":
+        deadline = time.monotonic() + 0.35
+        while time.monotonic() < deadline:
+            if pdeath_fired:
+                send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                sys.exit(143)
+            time.sleep(0.02)
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "conv-pdeath", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "survived"}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    let wrapper = root.0.join("grok-wrapper");
+    let wrapper_script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"whoami\" ]; then echo 'Logged in as test@x.ai'; exit 0; fi\nexec python3 '{}' \"$@\"\n",
+        binary.display()
+    );
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&wrapper, wrapper_script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let driver = GrokDriver::new(
+        wrapper.to_string_lossy().into_owned(),
+        root.0.to_string_lossy().into_owned(),
+        Arc::new(MemoryMirror::for_agent("grok")),
+        tokio::sync::broadcast::channel(256).0,
+    );
+
+    // Create the session from a dedicated short-lived OS thread that exits
+    // right away, proving the spawned Grok child's `PR_SET_PDEATHSIG` is bound
+    // to the immortal spawner thread rather than the transient caller thread.
+    let handle = tokio::runtime::Handle::current();
+    let driver_for_spawn = driver.clone();
+    let sid = std::thread::spawn(move || {
+        handle.block_on(async move {
+            driver_for_spawn
+                .create_session(None, None, None)
+                .await
+                .expect("create_session")
+                .asid
+                .0
+        })
+    })
+    .join()
+    .expect("join transient session-creator thread");
+
+    driver
+        .send_prompt(&sid, "run turn after creator thread died", &[], None)
+        .await
+        .expect("send_prompt");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let info = driver.get_session(&sid).await.unwrap();
+            assert_ne!(
+                info.status,
+                AgentSessionStatus::Failed,
+                "Grok turn must not fail with AcpUnexpectedCancel: {:?}",
+                info.error
+            );
+            if info.status == AgentSessionStatus::Idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("turn completes to Idle without PR_SET_PDEATHSIG cancellation");
+
+    driver.shutdown().await;
+}

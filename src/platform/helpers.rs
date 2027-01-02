@@ -220,6 +220,96 @@ fn processes() -> Vec<Info> {
     Vec::new()
 }
 
+fn spawn_command_with_etxtbsy_retry(
+    mut command: tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            // Multi-threaded binaries on Unix can briefly race `fork()` against
+            // closing a freshly written executable script fd (`ETXTBSY = 26`).
+            #[cfg(unix)]
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                last_err = Some(err);
+            }
+            Err(err) => {
+                let _ = attempt;
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.expect("ETXTBSY retry loop must record last error"))
+}
+
+/// Spawns a [`tokio::process::Child`] from a process-lifetime OS thread on Linux.
+///
+/// Linux `prctl(PR_SET_PDEATHSIG, sig)` (used by CLIs such as Grok Build's
+/// `agent-host`, which binds `PR_SET_PDEATHSIG` to `SIGUSR2` and exits 143)
+/// fires when the *specific OS thread* (`TID`) that called `fork()`/`clone()`
+/// terminates—not when the parent process (`TGID`) exits. Forking from one
+/// immortal `"muqun-child-spawner"` thread while entering the caller's Tokio
+/// runtime [`tokio::runtime::Handle`] keeps I/O and `SIGCHLD` registration on
+/// the caller's runtime without retaining the handle, and ensures
+/// `PR_SET_PDEATHSIG` fires if and only if the Gateway/Desktop process exits.
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_tokio_child(
+    command: tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    struct SpawnRequest {
+        handle: tokio::runtime::Handle,
+        command: tokio::process::Command,
+        reply: std::sync::mpsc::SyncSender<std::io::Result<tokio::process::Child>>,
+    }
+
+    static SPAWNER: std::sync::OnceLock<Result<std::sync::mpsc::Sender<SpawnRequest>, String>> =
+        std::sync::OnceLock::new();
+
+    let handle = tokio::runtime::Handle::try_current().map_err(|err| {
+        std::io::Error::other(format!(
+            "spawn_tokio_child requires an active Tokio runtime: {err}"
+        ))
+    })?;
+    let tx = SPAWNER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
+            std::thread::Builder::new()
+                .name("muqun-child-spawner".into())
+                .spawn(move || {
+                    while let Ok(req) = rx.recv() {
+                        let result = {
+                            let _enter = req.handle.enter();
+                            spawn_command_with_etxtbsy_retry(req.command)
+                        };
+                        let _ = req.reply.send(result);
+                    }
+                })
+                .map(|_| tx)
+                .map_err(|err| err.to_string())
+        })
+        .as_ref()
+        .map_err(|msg| std::io::Error::other(msg.clone()))?;
+
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    tx.send(SpawnRequest {
+        handle,
+        command,
+        reply: reply_tx,
+    })
+    .map_err(|_| std::io::Error::other("muqun-child-spawner thread stopped"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("muqun-child-spawner dropped reply"))?
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn spawn_tokio_child(
+    command: tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    spawn_command_with_etxtbsy_retry(command)
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
@@ -282,5 +372,64 @@ mod tests {
         unsafe { libc::killpg(other_pid, libc::SIGKILL) };
         other.wait().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_tokio_child_protects_pr_set_pdeathsig_children_when_caller_thread_exits() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let handle = tokio::runtime::Handle::current();
+        // Spawn the child from an ephemeral OS thread that exits immediately
+        // after spawning—matching a Tokio worker thread retired after
+        // `block_in_place` or a `spawn_blocking` thread expiring after keepalive.
+        let mut child = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            let mut cmd = tokio::process::Command::new("python3");
+            cmd.args([
+                "-u",
+                "-c",
+                concat!(
+                    "import ctypes, os, signal, sys\n",
+                    "libc = ctypes.CDLL('libc.so.6')\n",
+                    "signal.signal(signal.SIGUSR2, lambda *_: sys.exit(143))\n",
+                    "assert libc.prctl(1, int(signal.SIGUSR2), 0, 0, 0) == 0\n",
+                    "if os.getppid() == 1:\n",
+                    "    sys.exit(143)\n",
+                    "sys.stdout.write('armed\\n')\n",
+                    "sys.stdout.flush()\n",
+                    "for line in sys.stdin:\n",
+                    "    sys.stdout.write('echo:' + line)\n",
+                    "    sys.stdout.flush()\n",
+                ),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+            spawn_tokio_child(cmd).expect("spawn child via immortal spawner thread")
+        })
+        .join()
+        .expect("join ephemeral caller thread");
+
+        let mut stdin = child.stdin.take().expect("child stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).await.expect("read armed line");
+        assert_eq!(line.trim(), "armed");
+
+        // The caller thread has already exited (`join()` completed above). Give
+        // the kernel ample time and verify `PR_SET_PDEATHSIG` did NOT fire.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        stdin.write_all(b"ping\n").await.expect("write ping");
+        stdin.flush().await.expect("flush ping");
+        line.clear();
+        stdout.read_line(&mut line).await.expect("read echo");
+        assert_eq!(line.trim(), "echo:ping");
+
+        // Closing stdin cleanly finishes the child with exit code 0 (not 143).
+        drop(stdin);
+        let status = child.wait().await.expect("wait child");
+        assert_eq!(status.code(), Some(0));
     }
 }

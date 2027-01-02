@@ -430,35 +430,8 @@ impl AcpClient {
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = {
-            let mut last_err = None;
-            let mut spawned = None;
-            for attempt in 0..5 {
-                match command.spawn() {
-                    Ok(c) => {
-                        spawned = Some(c);
-                        break;
-                    }
-                    // Multi-threaded test binaries on Linux can briefly race
-                    // `fork()` against closing a freshly written script fd (`ETXTBSY = 26`).
-                    Err(err) if err.raw_os_error() == Some(26) && attempt < 4 => {
-                        std::thread::sleep(Duration::from_millis(10));
-                        last_err = Some(err);
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                        break;
-                    }
-                }
-            }
-            match spawned {
-                Some(c) => c,
-                None => {
-                    let err = last_err.expect("spawn error");
-                    return Err(format!("Could not start {provider} ACP: {err}"));
-                }
-            }
-        };
+        let mut child = crate::platform::helpers::spawn_tokio_child(command)
+            .map_err(|err| format!("Could not start {provider} ACP: {err}"))?;
         #[cfg(unix)]
         let process_group = child.id().and_then(|pid| i32::try_from(pid).ok());
         let recorded = crate::platform::helpers::Recorded::new(child.id());
@@ -610,9 +583,11 @@ impl AcpClient {
             let _recorded = recorded;
             #[cfg(unix)]
             if let Some(group) = process_group {
-                let (still_owned, exit_observed) = tokio::select! {
+                let (still_owned, mut exit_observed) = tokio::select! {
                     biased;
-                    _ = lifecycle.cancel.cancelled() => (true, false),
+                    _ = lifecycle.cancel.cancelled() => {
+                        (true, has_unreaped_exit(group).unwrap_or(false))
+                    }
                     result = wait_for_unreaped_exit(group) => {
                         if !lifecycle.retiring.load(Ordering::Acquire) {
                             lifecycle.stop("process_exited");
@@ -649,6 +624,18 @@ impl AcpClient {
                 }
                 let waited = child.wait().await.ok();
                 if let Some(status) = waited {
+                    // Gateway group teardown sends only SIGKILL (`signal=9`). If
+                    // `cancel` won `tokio::select!` during `wait_for_unreaped_exit`'s
+                    // 100ms sleep right as the child exited on its own code or an
+                    // external signal (for example `code=143` or `SIGTERM`), report
+                    // the child's actual exit status instead of misattributing it to
+                    // `gateway_killed(...)`.
+                    if !exit_observed {
+                        use std::os::unix::process::ExitStatusExt as _;
+                        if status.signal() != Some(libc::SIGKILL) {
+                            exit_observed = true;
+                        }
+                    }
                     let detail = if exit_observed {
                         format_exit_status(status)
                     } else {
@@ -692,6 +679,13 @@ impl AcpClient {
 
     pub(crate) fn stop_reason(&self) -> Option<&'static str> {
         *locked(&self.state.stop_reason)
+    }
+
+    /// True when `reason` was initiated by Muqun Gateway stopping or aborting
+    /// the client transport, as opposed to passively observing the child close
+    /// stdout or exit on its own.
+    pub(crate) fn is_gateway_initiated_stop(reason: &str) -> bool {
+        !matches!(reason, "stdout_closed" | "process_exited")
     }
 
     pub(crate) fn exit_detail(&self) -> Option<String> {
@@ -922,35 +916,40 @@ impl AcpClient {
     }
 }
 
+/// Non-blocking check for whether `pid` has already exited without reaping it.
+#[cfg(unix)]
+fn has_unreaped_exit(pid: i32) -> std::io::Result<bool> {
+    loop {
+        // SAFETY: siginfo_t accepts all-zero initialization; waitid writes it
+        // before inspection and WNOWAIT leaves the owned child unreaped.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        // SAFETY: waitid initialized the child-status fields above.
+        return Ok((unsafe { info.si_pid() }) != 0);
+    }
+}
+
 /// Observe exit without reaping: the zombie leader reserves the owned group
 /// id until its descendants have been killed. Waiting first would open a race
 /// in which an unrelated new process group could reuse that id.
 #[cfg(unix)]
 async fn wait_for_unreaped_exit(pid: i32) -> std::io::Result<()> {
     loop {
-        let exited = {
-            // SAFETY: siginfo_t accepts all-zero initialization; waitid writes it
-            // before inspection and WNOWAIT leaves the owned child unreaped.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
-            // SAFETY: waitid initialized the child-status fields above.
-            (unsafe { info.si_pid() }) != 0
-        };
-        if exited {
+        if has_unreaped_exit(pid)? {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1907,5 +1906,35 @@ mod tests {
             summary,
             "native_reason=stream_disconnected_by_upstream, stderr_hint=connection_reset, transport=stdout_closed, exit=code=0"
         );
+        let gateway_summary = super::super::session::format_unexpected_cancel_diagnostics(
+            None,
+            None,
+            Some("local_shutdown"),
+            Some("gateway_killed(signal=9)"),
+        );
+        assert_eq!(
+            gateway_summary,
+            "gateway_stop=local_shutdown, exit=gateway_killed(signal=9)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn self_exiting_child_code_143_is_not_misattributed_to_gateway_killed_on_shutdown_race() {
+        let cwd = std::env::temp_dir().join(format!("acp-exit143-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        // Exit immediately with 143 and call shutdown() right away so `cancel`
+        // races `wait_for_unreaped_exit`'s 100ms polling interval.
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 143"]).current_dir(&cwd);
+        let client = AcpClient::spawn_command(command, "Grok Build", |_| None).unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        client.shutdown().await;
+        assert_eq!(
+            client.exit_detail().as_deref(),
+            Some("code=143"),
+            "child exit 143 must not be wrapped in gateway_killed(...)"
+        );
+        let _ = std::fs::remove_dir_all(cwd);
     }
 }
