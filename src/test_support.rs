@@ -2323,9 +2323,19 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         shell_id: &'a str,
         directory: Option<&'a str>,
     ) -> agents::ports::agent::AgentFuture<'a, serde_json::Value> {
+        self.kill_shell_for_session(shell_id, directory, None)
+    }
+
+    fn kill_shell_for_session<'a>(
+        &'a self,
+        shell_id: &'a str,
+        directory: Option<&'a str>,
+        session_id: Option<&'a str>,
+    ) -> agents::ports::agent::AgentFuture<'a, serde_json::Value> {
         let supported = self.kind == "opencode";
         let id = shell_id.to_owned();
         let dir = directory.map(str::to_owned);
+        let ses = session_id.map(str::to_owned);
         self.record(&format!(
             "kill_shell {id} {}",
             dir.as_deref().unwrap_or("-")
@@ -2336,7 +2346,12 @@ impl agents::ports::agent::AgentPort for FakeAgent {
                     "kill_shell".into(),
                 ));
             }
-            Ok(serde_json::json!({ "id": id, "status": "stopped", "directory": dir }))
+            Ok(serde_json::json!({
+                "id": id,
+                "status": "stopped",
+                "directory": dir,
+                "session_id": ses,
+            }))
         })
     }
 }

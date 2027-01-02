@@ -5892,7 +5892,7 @@ async fn kill_agent_shell(
         resolve_shell_directory(&manager, query.directory.as_deref(), query.asid.as_deref()).await;
     let shell = manager
         .agent()
-        .kill_shell(&shell_id, directory.as_deref())
+        .kill_shell_for_session(&shell_id, directory.as_deref(), query.asid.as_deref())
         .await
         .map_err(agent_error)?;
     Ok(Json(content_envelope(
@@ -10444,6 +10444,8 @@ mod tests {
         assert_eq!(killed["data"]["killed"], true);
         assert_eq!(killed["data"]["shell"]["status"], "stopped");
         assert_eq!(killed["data"]["shell"]["directory"], "/work/custom");
+        assert_eq!(killed["data"]["shell"]["session_id"], "oc-shell-ses");
+        assert!(crate::platform::metadata::API_CAPABILITIES.contains(&"agent_scoped_shells_v3"));
 
         // 3. Legacy unparameterized request falls back to attached shell-capable OpenCode
         //    instead of failing with 501 on primary Codex.

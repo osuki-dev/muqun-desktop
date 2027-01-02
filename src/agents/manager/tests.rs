@@ -1963,3 +1963,94 @@ async fn account_limits_cache_reuses_snapshot_until_forced_or_key_changes() {
     let disconnected = manager.account_limits(false).await.unwrap();
     assert_eq!(disconnected.observed_at_ms, 4);
 }
+
+#[tokio::test]
+async fn hidden_shell_stop_synthetic_inbox_and_delivery_leave_timeline_and_resync_clean() {
+    use axum::{routing::get, Json, Router};
+
+    let (ctx, task) = upstream_context(
+        Router::new()
+            .route(
+                "/api/session/ses-stop",
+                get(|| async {
+                    Json(json!({"data": {"id": "ses-stop", "title": "Stop test"}}))
+                }),
+            )
+            .route(
+                "/api/session/ses-stop/message/msg-hidden-stop",
+                get(|| async {
+                    Json(json!({
+                        "data": {
+                            "id": "msg-hidden-stop",
+                            "type": "synthetic",
+                            "description": "Background command stopped by user",
+                            "text": "<system-reminder>\nThe user intentionally stopped background shell command `sleep 400`.\n</system-reminder>",
+                            "metadata": {
+                                "source": crate::agents::adapters::opencode::mapper::HIDDEN_SHELL_STOP_SOURCE,
+                                "shellID": "sh_1",
+                                "hidden": true
+                            }
+                        }
+                    }))
+                }),
+            ),
+    )
+    .await;
+    let asid = AgentSessionId("ses-stop".into());
+    ctx.ensure_session(&asid).await;
+    let mut rx = ctx.tx.subscribe();
+    while rx.try_recv().is_ok() {}
+
+    AgentManager::handle_raw_event(
+        session_event(
+            "session.inbox.enqueued",
+            json!({
+                "sessionID": asid.0,
+                "inboxID": "msg-hidden-stop",
+                "item": {
+                    "id": "msg-hidden-stop",
+                    "type": "synthetic",
+                    "delivery": "steer",
+                    "payload": {
+                        "text": "<system-reminder>stopped</system-reminder>",
+                        "metadata": {
+                            "source": crate::agents::adapters::opencode::mapper::HIDDEN_SHELL_STOP_SOURCE,
+                            "hidden": true
+                        }
+                    }
+                }
+            }),
+        ),
+        &ctx,
+    )
+    .await;
+    assert!(
+        ctx.mirror.inbox(&asid).await.is_empty(),
+        "hidden synthetic reminder must not appear in client-facing inbox"
+    );
+    assert!(rx.try_recv().is_err());
+
+    AgentManager::handle_raw_event(
+        session_event(
+            "session.inbox.delivered",
+            json!({
+                "sessionID": asid.0,
+                "inboxID": "msg-hidden-stop"
+            }),
+        ),
+        &ctx,
+    )
+    .await;
+    let snap = ctx.mirror.get_snapshot(&asid).await.expect("snapshot");
+    assert!(
+        snap.timeline.is_empty(),
+        "hidden synthetic reminder must not emit a timeline item"
+    );
+    while let Ok(evt) = rx.try_recv() {
+        assert!(
+            !matches!(evt, AgentDomainEvent::Resync { .. }),
+            "hidden synthetic delivery must not trigger a read-failure Resync: {evt:?}"
+        );
+    }
+    task.abort();
+}

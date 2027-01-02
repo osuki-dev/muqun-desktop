@@ -1239,6 +1239,15 @@ pub trait AgentPort: Send + Sync {
         Box::pin(async { Err(AgentError::Unsupported("kill_shell".into())) })
     }
 
+    fn kill_shell_for_session<'a>(
+        &'a self,
+        shell_id: &'a str,
+        directory: Option<&'a str>,
+        _session_id: Option<&'a str>,
+    ) -> AgentFuture<'a, serde_json::Value> {
+        self.kill_shell(shell_id, directory)
+    }
+
     /// Inbox operations
     fn edit_inbox_item<'a>(
         &'a self,

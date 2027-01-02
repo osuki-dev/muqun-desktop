@@ -41,6 +41,22 @@ pub fn is_running(shell: &Value) -> bool {
     shell.get("status").and_then(Value::as_str) == Some("running")
 }
 
+/// Extract the owning OpenCode session ID from a `Shell.Info` payload across
+/// OpenCode 2.5+ (`metadata.sessionID` / `toolCall.sessionID`) and legacy
+/// top-level `sessionID` spellings.
+pub fn shell_session_id(shell: &Value) -> Option<&str> {
+    shell
+        .pointer("/metadata/sessionID")
+        .or_else(|| shell.pointer("/metadata/sessionId"))
+        .or_else(|| shell.pointer("/toolCall/sessionID"))
+        .or_else(|| shell.get("sessionID"))
+        .or_else(|| shell.get("sessionId"))
+        .or_else(|| shell.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Never treat OpenCode's own server or persistent PTY daemon as a user shell.
 pub fn is_internal_opencode_process(cmdline: &str) -> bool {
     let lower = cmdline.to_ascii_lowercase();
@@ -417,5 +433,25 @@ mod tests {
         );
         let init = json!({"status": "running", "pid": 1, "command": "x"});
         assert_eq!(should_force_kill(&init, None, Some(&info(1, "x"))), None);
+    }
+
+    #[test]
+    fn shell_session_id_extracts_opencode_2_5_metadata_and_legacy_spellings() {
+        assert_eq!(
+            shell_session_id(&json!({"id": "sh_1", "metadata": {"sessionID": "ses_v25"}})),
+            Some("ses_v25")
+        );
+        assert_eq!(
+            shell_session_id(&json!({"id": "sh_2", "toolCall": {"sessionID": "ses_tool"}})),
+            Some("ses_tool")
+        );
+        assert_eq!(
+            shell_session_id(&json!({"id": "sh_3", "sessionID": "ses_legacy"})),
+            Some("ses_legacy")
+        );
+        assert_eq!(
+            shell_session_id(&json!({"id": "sh_4", "metadata": {"sessionID": "   "}})),
+            None
+        );
     }
 }

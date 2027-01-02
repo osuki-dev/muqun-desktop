@@ -10,6 +10,33 @@ use crate::agents::domain::{
 };
 use serde_json::Value;
 
+/// `metadata.source` tag placed on Gateway-steered synthetic reminders when a
+/// user stops an OpenCode background shell command. The model reads the notice
+/// in its context so it does not treat the stop as an error or restart the
+/// command, while transcripts and client inbox previews omit it.
+pub const HIDDEN_SHELL_STOP_SOURCE: &str = "muqun_shell_stop";
+
+pub fn is_hidden_synthetic_message(msg: &Value) -> bool {
+    msg.get("type").and_then(Value::as_str) == Some("synthetic")
+        && (msg.pointer("/metadata/source").and_then(Value::as_str)
+            == Some(HIDDEN_SHELL_STOP_SOURCE)
+            || msg.pointer("/metadata/hidden").and_then(Value::as_bool) == Some(true))
+}
+
+pub fn is_hidden_synthetic_inbox_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("synthetic")
+        && (item
+            .pointer("/payload/metadata/source")
+            .or_else(|| item.pointer("/metadata/source"))
+            .and_then(Value::as_str)
+            == Some(HIDDEN_SHELL_STOP_SOURCE)
+            || item
+                .pointer("/payload/metadata/hidden")
+                .or_else(|| item.pointer("/metadata/hidden"))
+                .and_then(Value::as_bool)
+                == Some(true))
+}
+
 /// `Model.Ref` as v2 spells it: `{id, providerID, variant?}`. `modelID` is
 /// accepted as a v1-compat spelling of `id`.
 pub fn map_model_ref(val: &Value) -> Option<ModelRef> {
@@ -481,6 +508,9 @@ fn map_message_with_budget(
         "user" | "synthetic" | "system" => {
             let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
             if msg_type == "synthetic" {
+                if is_hidden_synthetic_message(msg) {
+                    return out;
+                }
                 if let Some(tool) = map_background_result(msg, text) {
                     push!(part_item_id(msg_id, 0), 0, tool, attachments.take());
                     return out;
@@ -3055,5 +3085,68 @@ mod catalog_tests {
         assert_eq!(untimed.len(), 1);
         assert_eq!(untimed[0].created_ms, None);
         assert_eq!(untimed[0].updated_ms, 0);
+    }
+
+    #[test]
+    fn hidden_shell_stop_synthetic_messages_and_inbox_items_are_omitted_from_transcript() {
+        let asid = AgentSessionId("ses_stop".to_string());
+        let hidden_msg = json!({
+            "id": "msg_hidden_stop",
+            "type": "synthetic",
+            "description": "Background command stopped by user",
+            "text": "<system-reminder>\nThe user intentionally stopped background shell command `sleep 400`.\n</system-reminder>",
+            "metadata": {
+                "source": HIDDEN_SHELL_STOP_SOURCE,
+                "shellID": "sh_1",
+                "hidden": true
+            }
+        });
+        assert!(is_hidden_synthetic_message(&hidden_msg));
+        assert!(map_message(&hidden_msg, &asid).is_empty());
+
+        let hidden_inbox = json!({
+            "id": "msg_hidden_stop",
+            "type": "synthetic",
+            "delivery": "steer",
+            "payload": {
+                "text": "<system-reminder>stopped</system-reminder>",
+                "metadata": {
+                    "source": HIDDEN_SHELL_STOP_SOURCE,
+                    "hidden": true
+                }
+            }
+        });
+        assert!(is_hidden_synthetic_inbox_item(&hidden_inbox));
+        assert!(!is_hidden_synthetic_inbox_item(&json!({
+            "id": "msg_user",
+            "type": "user",
+            "payload": { "text": "hello" }
+        })));
+
+        // OpenCode's own `<background-result state="cancelled">` synthetic message
+        // still maps to a cancelled background tool row.
+        let cancelled_bg = json!({
+            "id": "msg_bg_cancelled",
+            "type": "synthetic",
+            "description": "sleep 400",
+            "text": "<background-result kind=\"shell\" id=\"sh_1\" state=\"cancelled\" command=\"sleep 400\">\nCancelled\n</background-result>",
+            "metadata": {
+                "source": "shell",
+                "shellID": "sh_1",
+                "jobID": "sh_1",
+                "state": "cancelled"
+            }
+        });
+        assert!(!is_hidden_synthetic_message(&cancelled_bg));
+        let mapped = map_message(&cancelled_bg, &asid);
+        assert_eq!(mapped.len(), 1);
+        let AgentPart::Tool(ref call) = mapped[0].part else {
+            panic!("expected cancelled background tool row");
+        };
+        assert!(call.background);
+        assert_eq!(
+            call.error.as_ref().map(|e| e.name.as_str()),
+            Some("CancelledError")
+        );
     }
 }

@@ -165,6 +165,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_attachment_names_v1",
     "agent_scoped_shells_v1",
     "agent_scoped_shells_v2",
+    "agent_scoped_shells_v3",
     "agent_scoped_worktrees_v1",
     "agent_scoped_worktrees_v2",
     "asset_download",

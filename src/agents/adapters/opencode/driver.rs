@@ -1243,16 +1243,23 @@ impl AgentPort for OpencodeDriver {
                     if !super::shell_kill::is_running(&shell) {
                         continue;
                     }
-                    let shell_session = shell
-                        .get("sessionID")
-                        .or_else(|| shell.get("sessionId"))
-                        .or_else(|| shell.get("session_id"))
-                        .and_then(Value::as_str);
+                    let shell_session = super::shell_kill::shell_session_id(&shell);
                     if shell_session != Some(session_id) {
                         continue;
                     }
                     if let Some(shell_id) = shell.get("id").and_then(Value::as_str) {
-                        if let Err(error) = self.client.kill_shell(shell_id, dir.as_deref()).await {
+                        if let Err(error) = self
+                            .client
+                            .kill_shell_with_options(
+                                shell_id,
+                                dir.as_deref(),
+                                super::client::ShellKillOptions {
+                                    session_id: Some(session_id),
+                                    notify_user_stop: false,
+                                },
+                            )
+                            .await
+                        {
                             tracing::debug!(
                                 session_id,
                                 shell_id,
@@ -1951,9 +1958,28 @@ impl AgentPort for OpencodeDriver {
         shell_id: &'a str,
         directory: Option<&'a str>,
     ) -> AgentFuture<'a, serde_json::Value> {
+        self.kill_shell_for_session(shell_id, directory, None)
+    }
+
+    fn kill_shell_for_session<'a>(
+        &'a self,
+        shell_id: &'a str,
+        directory: Option<&'a str>,
+        session_id: Option<&'a str>,
+    ) -> AgentFuture<'a, serde_json::Value> {
         Box::pin(async move {
             let dir = self.effective_shell_dir(shell_id, directory);
-            let res = self.client.kill_shell(shell_id, dir.as_deref()).await?;
+            let res = self
+                .client
+                .kill_shell_with_options(
+                    shell_id,
+                    dir.as_deref(),
+                    super::client::ShellKillOptions {
+                        session_id,
+                        notify_user_stop: true,
+                    },
+                )
+                .await?;
             self.shell_dirs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

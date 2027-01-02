@@ -1140,7 +1140,10 @@ impl OpencodeClient {
             .get("data")
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| !super::mapper::is_hidden_synthetic_inbox_item(item))
+            .collect())
     }
 
     pub async fn cancel_inbox_item(
@@ -1329,19 +1332,102 @@ impl OpencodeClient {
     }
 
     /// Stop a background shell and return its final state.
-    ///
-    /// All `/api/shell*` routes in OpenCode 2.5+ are location-scoped, and
-    /// `DELETE /api/shell/{id}` (`Shell.remove`) deletes the shell record while
-    /// local `opencode-pty` children may outlive the HTTP call. We inspect the
-    /// shell before `DELETE` to capture and verify its OS PID + start token +
-    /// dedicated process group, execute `DELETE` with `location[directory]`,
-    /// verify both the OpenCode record and the OS process have actually stopped
-    /// (escalating `SIGTERM` -> `SIGKILL`), and return an error if the process
-    /// still runs.
     pub async fn kill_shell(
         &self,
         shell_id: &str,
         directory: Option<&str>,
+    ) -> Result<Value, AgentError> {
+        self.kill_shell_with_options(
+            shell_id,
+            directory,
+            ShellKillOptions {
+                session_id: None,
+                notify_user_stop: true,
+            },
+        )
+        .await
+    }
+
+    async fn find_running_shell_job(&self, shell_id: &str) -> Option<Value> {
+        let res = self
+            .get(
+                "/api/experimental/job",
+                &[("kind", "shell"), ("status", "running")],
+            )
+            .await
+            .ok()?;
+        let items = res
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| res.as_array())?;
+        items
+            .iter()
+            .find(|job| {
+                job.get("shellID").and_then(Value::as_str) == Some(shell_id)
+                    || job.get("id").and_then(Value::as_str) == Some(shell_id)
+            })
+            .cloned()
+    }
+
+    async fn cancel_background_job(&self, job_id: &str) -> bool {
+        self.post(
+            &format!("/api/experimental/job/{job_id}/cancel"),
+            &json!({}),
+        )
+        .await
+        .is_ok()
+    }
+
+    async fn send_hidden_shell_stop_notice(
+        &self,
+        session_id: &str,
+        shell_id: &str,
+        command: Option<&str>,
+    ) -> Result<(), AgentError> {
+        self.post(
+            &format!("/api/session/{session_id}/synthetic"),
+            &json!({
+                "text": format_user_stopped_shell_notice(shell_id, command),
+                "description": "Background command stopped by user",
+                "metadata": {
+                    "source": super::mapper::HIDDEN_SHELL_STOP_SOURCE,
+                    "shellID": shell_id,
+                    "hidden": true,
+                },
+                "delivery": "steer",
+                "resume": false,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Stop a background shell with caller context.
+    ///
+    /// In OpenCode 2.5+, agent-started background commands are backed by an
+    /// active `Job` (`GET /api/experimental/job?kind=shell&status=running`).
+    /// Calling `DELETE /api/shell/{id}` (`Shell.remove`) directly while that
+    /// job runs deletes the shell record out from under the job watcher, which
+    /// reports `state="error"` with `Shell.NotFoundError` to the model and
+    /// prompts the model to retry or spawn detached processes.
+    ///
+    /// We therefore:
+    /// 1. Pre-stage a hidden `steer` synthetic reminder (`resume: false`) on
+    ///    the owning session when `opts.notify_user_stop` is set so the model
+    ///    learns the user intentionally stopped the command and must not
+    ///    restart it.
+    /// 2. Cancel the background job via `POST /api/experimental/job/{id}/cancel`
+    ///    when one exists (so OpenCode stops the shell with `state="cancelled"`
+    ///    instead of `Shell.NotFoundError`), falling back to location-scoped
+    ///    `DELETE /api/shell/{id}` otherwise.
+    /// 3. Verify OS process termination (`SIGTERM` -> `SIGKILL` against the
+    ///    verified child / dedicated process group) and ensure no stale
+    ///    `running` record remains.
+    pub async fn kill_shell_with_options(
+        &self,
+        shell_id: &str,
+        directory: Option<&str>,
+        opts: ShellKillOptions<'_>,
     ) -> Result<Value, AgentError> {
         let service_pid = self.endpoint.pid;
         let before = match self.get_shell(shell_id, directory).await {
@@ -1349,6 +1435,7 @@ impl OpencodeClient {
             Err(err) if is_not_found_error(&err) => None,
             Err(err) => return Err(err),
         };
+        let running_job = self.find_running_shell_job(shell_id).await;
         let pre_target = before.as_ref().and_then(|shell| {
             let pid = shell_kill::shell_pid(shell)?;
             let proc_info = shell_kill::read_proc_info(pid);
@@ -1365,11 +1452,58 @@ impl OpencodeClient {
             Some((pid, start_token, verified, pgid))
         });
 
-        self.delete_with_query(
-            &format!("/api/shell/{shell_id}"),
-            &location_query(directory),
-        )
-        .await?;
+        let was_active =
+            running_job.is_some() || before.as_ref().is_some_and(shell_kill::is_running);
+        let owning_session_id = running_job
+            .as_ref()
+            .and_then(|job| job.get("sessionID").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| before.as_ref().and_then(shell_kill::shell_session_id))
+            .or_else(|| opts.session_id.map(str::trim).filter(|s| !s.is_empty()));
+        let command = before
+            .as_ref()
+            .and_then(|s| s.get("command").and_then(Value::as_str))
+            .or_else(|| {
+                running_job
+                    .as_ref()
+                    .and_then(|job| job.get("command").and_then(Value::as_str))
+            });
+
+        if opts.notify_user_stop && was_active {
+            if let Some(sid) = owning_session_id {
+                if let Err(err) = self
+                    .send_hidden_shell_stop_notice(sid, shell_id, command)
+                    .await
+                {
+                    tracing::debug!(
+                        session_id = sid,
+                        shell_id,
+                        %err,
+                        "opencode user-stop synthetic notice skipped"
+                    );
+                }
+            }
+        }
+
+        let cancelled_via_job = if let Some(ref job) = running_job {
+            let job_id = job
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(shell_id);
+            self.cancel_background_job(job_id).await
+        } else {
+            false
+        };
+
+        if !cancelled_via_job {
+            self.delete_with_query(
+                &format!("/api/shell/{shell_id}"),
+                &location_query(directory),
+            )
+            .await?;
+        }
 
         let read_after = || async {
             match self.get_shell(shell_id, directory).await {
@@ -1389,6 +1523,15 @@ impl OpencodeClient {
             .map(|(pid, _, _, _)| pid)
             .or_else(|| candidate_shell.as_ref().and_then(shell_kill::shell_pid))
         else {
+            if cancelled_via_job && after.as_ref().is_some_and(shell_kill::is_running) {
+                let _ = self
+                    .delete_with_query(
+                        &format!("/api/shell/{shell_id}"),
+                        &location_query(directory),
+                    )
+                    .await;
+                after = read_after().await?;
+            }
             if let Some(s) = after {
                 if shell_kill::is_running(&s) {
                     return Err(AgentError::RequestFailed(format!(
@@ -1420,9 +1563,9 @@ impl OpencodeClient {
             }
         }
 
-        // Fast path: give OpenCode's own `terminatePipe` a brief moment to
-        // reap the child before sending duplicate signals.
-        for attempt in 0..3 {
+        // Fast path: give OpenCode's own `Shell.stop` / `terminatePipe` a brief
+        // moment to reap the child before sending duplicate signals.
+        for attempt in 0..4 {
             let proc_alive = shell_kill::same_process_alive(pid, expected_start);
             let record_running = after.as_ref().is_some_and(shell_kill::is_running);
             if !proc_alive && !record_running {
@@ -1431,7 +1574,7 @@ impl OpencodeClient {
             if !proc_alive && !verified {
                 break;
             }
-            if attempt < 2 {
+            if attempt < 3 {
                 tokio::time::sleep(Duration::from_millis(75)).await;
                 after = read_after().await?;
             }
@@ -1439,6 +1582,15 @@ impl OpencodeClient {
 
         let proc_alive = shell_kill::same_process_alive(pid, expected_start);
         if !proc_alive {
+            if cancelled_via_job && after.as_ref().is_some_and(shell_kill::is_running) {
+                let _ = self
+                    .delete_with_query(
+                        &format!("/api/shell/{shell_id}"),
+                        &location_query(directory),
+                    )
+                    .await;
+                after = read_after().await?;
+            }
             if let Some(s) = after {
                 if !shell_kill::is_running(&s) {
                     return Ok(s);
@@ -1502,15 +1654,32 @@ impl OpencodeClient {
                     );
                 }
                 if !still_alive && cfg!(any(target_os = "linux", target_os = "macos")) {
+                    if cancelled_via_job && record_running {
+                        let _ = self
+                            .delete_with_query(
+                                &format!("/api/shell/{shell_id}"),
+                                &location_query(directory),
+                            )
+                            .await;
+                    }
                     return Ok(json!({ "id": shell_id, "status": "stopped" }));
                 }
             }
         }
 
-        if !shell_kill::same_process_alive(pid, expected_start)
-            && !after.as_ref().is_some_and(shell_kill::is_running)
-        {
-            return Ok(after.unwrap_or_else(|| json!({ "id": shell_id, "status": "stopped" })));
+        if !shell_kill::same_process_alive(pid, expected_start) {
+            if cancelled_via_job && after.as_ref().is_some_and(shell_kill::is_running) {
+                let _ = self
+                    .delete_with_query(
+                        &format!("/api/shell/{shell_id}"),
+                        &location_query(directory),
+                    )
+                    .await;
+                after = read_after().await?;
+            }
+            if !after.as_ref().is_some_and(shell_kill::is_running) {
+                return Ok(after.unwrap_or_else(|| json!({ "id": shell_id, "status": "stopped" })));
+            }
         }
 
         Err(AgentError::RequestFailed(format!(
@@ -1561,6 +1730,27 @@ pub(crate) fn location_query(directory: Option<&str>) -> Vec<(String, String)> {
         }
         _ => Vec::new(),
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShellKillOptions<'a> {
+    pub session_id: Option<&'a str>,
+    pub notify_user_stop: bool,
+}
+
+fn format_user_stopped_shell_notice(shell_id: &str, command: Option<&str>) -> String {
+    let cmd_clause = match command.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cmd) => format!(" `{cmd}` (shell ID: {shell_id})"),
+        None => format!(" (shell ID: {shell_id})"),
+    };
+    format!(
+        "<system-reminder>\n\
+         The user intentionally stopped background shell command{cmd_clause}. \
+         Do not treat its cancellation or termination as an error, and do not restart or re-run it \
+         (neither as a background command nor detached via nohup, setsid, or disown) \
+         unless the user explicitly asks you to run it again.\n\
+         </system-reminder>"
+    )
 }
 
 fn is_not_found_error(err: &AgentError) -> bool {
@@ -2934,5 +3124,257 @@ mod tests {
             humanize_opencode_http_error(exists, Some("worktree")).expect("already exists");
         assert_eq!((s3, c3.as_str()), (409, "worktree_already_exists"));
         assert!(!m3.contains('{'));
+    }
+
+    #[tokio::test]
+    async fn kill_shell_cancels_opencode_background_job_and_prestages_hidden_user_stop_notice() {
+        use axum::{
+            extract::Path,
+            http::StatusCode,
+            routing::{get, on, post, MethodFilter},
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let synthetic_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancelled_sh_bg = Arc::new(AtomicBool::new(false));
+        let cancelled_sh_teardown = Arc::new(AtomicBool::new(false));
+
+        let ev_get_shell = events.clone();
+        let ev_del_shell = events.clone();
+        let c_bg_shell = cancelled_sh_bg.clone();
+        let c_td_shell = cancelled_sh_teardown.clone();
+
+        let c_bg_jobs = cancelled_sh_bg.clone();
+        let c_td_jobs = cancelled_sh_teardown.clone();
+
+        let ev_cancel = events.clone();
+        let c_bg_cancel = cancelled_sh_bg.clone();
+        let c_td_cancel = cancelled_sh_teardown.clone();
+
+        let ev_syn = events.clone();
+        let syn_bodies = synthetic_bodies.clone();
+        let syn_inbox = synthetic_bodies.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/shell/{id}",
+                get(move |Path(id): Path<String>| {
+                    let ev = ev_get_shell.clone();
+                    let c_bg = c_bg_shell.clone();
+                    let c_td = c_td_shell.clone();
+                    async move {
+                        ev.lock().unwrap().push(format!("GET_SHELL {id}"));
+                        let is_killed = match id.as_str() {
+                            "sh_bg" => c_bg.load(Ordering::SeqCst),
+                            "sh_teardown" => c_td.load(Ordering::SeqCst),
+                            _ => false,
+                        };
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "id": id,
+                                    "status": if is_killed { "killed" } else { "running" },
+                                    "command": "sleep 400",
+                                    "metadata": {
+                                        "sessionID": "ses_primes",
+                                        "background": true
+                                    }
+                                }
+                            })),
+                        )
+                    }
+                })
+                .merge(on(MethodFilter::DELETE, move |Path(id): Path<String>| {
+                    let ev = ev_del_shell.clone();
+                    async move {
+                        ev.lock().unwrap().push(format!("DELETE_SHELL {id}"));
+                        StatusCode::NO_CONTENT
+                    }
+                })),
+            )
+            .route(
+                "/api/experimental/job",
+                get(move || {
+                    let c_bg = c_bg_jobs.clone();
+                    let c_td = c_td_jobs.clone();
+                    async move {
+                        let mut jobs = Vec::new();
+                        if !c_bg.load(Ordering::SeqCst) {
+                            jobs.push(json!({
+                                "id": "sh_bg",
+                                "kind": "shell",
+                                "sessionID": "ses_primes",
+                                "status": "running",
+                                "shellID": "sh_bg",
+                                "command": "sleep 400",
+                                "time": { "started": 1_700_000_000_000u64 }
+                            }));
+                        }
+                        if !c_td.load(Ordering::SeqCst) {
+                            jobs.push(json!({
+                                "id": "sh_teardown",
+                                "kind": "shell",
+                                "sessionID": "ses_primes",
+                                "status": "running",
+                                "shellID": "sh_teardown",
+                                "command": "sleep 400",
+                                "time": { "started": 1_700_000_000_000u64 }
+                            }));
+                        }
+                        Json(json!({ "data": jobs }))
+                    }
+                }),
+            )
+            .route(
+                "/api/experimental/job/{id}/cancel",
+                post(move |Path(id): Path<String>| {
+                    let ev = ev_cancel.clone();
+                    let c_bg = c_bg_cancel.clone();
+                    let c_td = c_td_cancel.clone();
+                    async move {
+                        ev.lock().unwrap().push(format!("CANCEL_JOB {id}"));
+                        match id.as_str() {
+                            "sh_bg" => c_bg.store(true, Ordering::SeqCst),
+                            "sh_teardown" => c_td.store(true, Ordering::SeqCst),
+                            _ => {}
+                        }
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/session/{session_id}/synthetic",
+                post(
+                    move |Path(session_id): Path<String>, Json(body): Json<Value>| {
+                        let ev = ev_syn.clone();
+                        let bodies = syn_bodies.clone();
+                        async move {
+                            ev.lock().unwrap().push(format!("SYNTHETIC {session_id}"));
+                            bodies.lock().unwrap().push(body.clone());
+                            Json(json!({
+                                "data": {
+                                    "id": "msg_syn_1",
+                                    "sessionID": session_id,
+                                    "type": "synthetic",
+                                    "delivery": "steer",
+                                    "payload": body
+                                }
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/session/{session_id}/inbox",
+                get(move |Path(_session_id): Path<String>| {
+                    let bodies = syn_inbox.clone();
+                    async move {
+                        let mut items = vec![json!({
+                            "id": "msg_user_1",
+                            "type": "user",
+                            "delivery": "queue",
+                            "payload": { "text": "real user prompt" }
+                        })];
+                        for (idx, b) in bodies.lock().unwrap().iter().enumerate() {
+                            items.push(json!({
+                                "id": format!("msg_syn_{idx}"),
+                                "type": "synthetic",
+                                "delivery": "steer",
+                                "payload": b
+                            }));
+                        }
+                        Json(json!({ "data": items }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = OpencodeClient::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.5.1".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // 1. User-initiated stop: pre-stages hidden synthetic steer notice BEFORE
+        //    cancelling the background job, and avoids DELETE /api/shell/{id}
+        //    so OpenCode never raises `Shell.NotFoundError`.
+        let stopped = client
+            .kill_shell_with_options(
+                "sh_bg",
+                Some("/work/project"),
+                ShellKillOptions {
+                    session_id: None,
+                    notify_user_stop: true,
+                },
+            )
+            .await
+            .expect("user stop via background job cancel");
+        assert_eq!(stopped["status"], "killed");
+
+        let recorded = events.lock().unwrap().clone();
+        let syn_pos = recorded
+            .iter()
+            .position(|e| e == "SYNTHETIC ses_primes")
+            .expect("synthetic notice must be sent");
+        let cancel_pos = recorded
+            .iter()
+            .position(|e| e == "CANCEL_JOB sh_bg")
+            .expect("job cancel must be sent");
+        assert!(
+            syn_pos < cancel_pos,
+            "synthetic steer notice must be admitted before job cancel wakes the session: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|e| e == "DELETE_SHELL sh_bg"),
+            "DELETE /api/shell/sh_bg must not be called when job.cancel stopped the shell: {recorded:?}"
+        );
+
+        let bodies = synthetic_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["delivery"], "steer");
+        assert_eq!(bodies[0]["resume"], false);
+        assert_eq!(
+            bodies[0]["metadata"]["source"],
+            super::super::mapper::HIDDEN_SHELL_STOP_SOURCE
+        );
+        assert_eq!(bodies[0]["metadata"]["hidden"], true);
+        let reminder = bodies[0]["text"].as_str().unwrap_or_default();
+        assert!(reminder.contains("sleep 400") && reminder.contains("sh_bg"));
+        assert!(reminder.contains("do not restart"));
+
+        // Hidden synthetic reminder is filtered out of client inbox reads.
+        let visible_inbox = client.get_inbox("ses_primes").await.expect("get_inbox");
+        assert_eq!(visible_inbox.len(), 1);
+        assert_eq!(visible_inbox[0]["id"], "msg_user_1");
+
+        // 2. Automated sub-task teardown (`notify_user_stop: false`): cancels the
+        //    job without injecting a user-stop synthetic message.
+        let torn_down = client
+            .kill_shell_with_options(
+                "sh_teardown",
+                Some("/work/project"),
+                ShellKillOptions {
+                    session_id: Some("ses_primes"),
+                    notify_user_stop: false,
+                },
+            )
+            .await
+            .expect("internal teardown shell stop");
+        assert_eq!(torn_down["status"], "killed");
+        assert_eq!(
+            synthetic_bodies.lock().unwrap().len(),
+            1,
+            "automated teardown must not inject user-stop synthetic notices"
+        );
+
+        server.abort();
     }
 }
