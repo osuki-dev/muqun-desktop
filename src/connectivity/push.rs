@@ -1503,6 +1503,12 @@ mod tests {
             AxumState(expo): AxumState<FakeExpo>,
             Json(messages): Json<Vec<Value>>,
         ) -> (StatusCode, Json<Value>) {
+            assert!(
+                messages
+                    .iter()
+                    .all(|m| m.get("priority").and_then(Value::as_str) == Some("high")),
+                "every Expo push message must carry priority: high for sleeping Android delivery"
+            );
             let recipients: Vec<String> = messages
                 .iter()
                 .filter_map(|m| m.get("to").and_then(Value::as_str).map(str::to_owned))

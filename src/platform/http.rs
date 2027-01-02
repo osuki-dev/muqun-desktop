@@ -401,6 +401,7 @@ pub(crate) fn expo_message(
         "body": body,
         "data": data,
         "sound": "default",
+        "priority": "high",
         "channelId": "gateway"
     });
     if let Some(category) = data.get("categoryId") {
@@ -708,6 +709,7 @@ mod tests {
             let message = super::expo_message("ExpoPushToken[x]", "t", "b", &data);
             assert_eq!(message["categoryId"], category);
             assert_eq!(message["data"], Value::Object(data));
+            assert_eq!(message["priority"], "high");
             assert_eq!(message["channelId"], "gateway");
         }
     }
