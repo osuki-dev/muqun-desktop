@@ -37,7 +37,36 @@ pub(crate) struct PushTokenRecord {
     /// `rich_pushes: true` (the App's Reply previews setting).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rich_pushes: Option<bool>,
+    /// Optional Expo project/experience identifier (e.g. `@owner/slug` or EAS
+    /// project identifier), either supplied on registration or learned from
+    /// Expo's `PUSH_TOO_MANY_EXPERIENCE_IDS` response `details` map so tokens
+    /// from separate Expo apps are dispatched in isolated per-project requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) experience_id: Option<String>,
     pub(crate) updated_unix_ms: u128,
+}
+
+pub(crate) fn normalize_experience_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains("PushToken[")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn same_registration(current: &PushTokenRecord, candidate: &PushTokenRecord) -> bool {
+    current.token == candidate.token
+        && current.device_id == candidate.device_id
+        && current.registration_id == candidate.registration_id
+        && current.platform == candidate.platform
+        && current.device_name == candidate.device_name
+        && current.locale == candidate.locale
+        && current.rich_pushes == candidate.rich_pushes
+        && current.updated_unix_ms == candidate.updated_unix_ms
 }
 
 fn has_paired_owner(record: &PushTokenRecord, devices: &[DeviceRecord]) -> bool {
@@ -84,10 +113,180 @@ fn admit_batch(
     Ok(candidates
         .iter()
         .filter(|record| {
-            has_paired_owner(record, &devices) && tokens.iter().any(|current| current == *record)
+            has_paired_owner(record, &devices)
+                && tokens
+                    .iter()
+                    .any(|current| same_registration(current, record))
         })
         .cloned()
         .collect())
+}
+
+fn group_candidates_by_experience(
+    candidates: &[PushTokenRecord],
+) -> Vec<(Option<String>, Vec<PushTokenRecord>)> {
+    let mut groups: Vec<(Option<String>, Vec<PushTokenRecord>)> = Vec::new();
+    for record in candidates {
+        let key = normalize_experience_id(record.experience_id.as_deref());
+        if let Some((_, bucket)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            bucket.push(record.clone());
+        } else {
+            groups.push((key, vec![record.clone()]));
+        }
+    }
+    groups
+}
+
+fn remember_experience_ids_with(
+    state: &AppState,
+    by_experience: &std::collections::BTreeMap<String, Vec<String>>,
+    persist: fn(&[PushTokenRecord]) -> anyhow::Result<()>,
+) {
+    let mut token_to_exp = std::collections::HashMap::new();
+    for (exp_id, list) in by_experience {
+        if let Some(clean_exp) = normalize_experience_id(Some(exp_id)) {
+            for token in list {
+                token_to_exp.insert(token.as_str(), clean_exp.clone());
+            }
+        }
+    }
+    if token_to_exp.is_empty() {
+        return;
+    }
+    let snapshot = {
+        let Ok(mut tokens) = state.push_tokens.lock() else {
+            return;
+        };
+        let mut changed = false;
+        for record in tokens.iter_mut() {
+            if let Some(exp_id) = token_to_exp.get(record.token.as_str()) {
+                if record.experience_id.as_deref() != Some(exp_id.as_str()) {
+                    record.experience_id = Some(exp_id.clone());
+                    changed = true;
+                }
+            }
+        }
+        changed.then(|| tokens.clone())
+    };
+    if let Some(snapshot) = snapshot {
+        if let Err(err) = persist(&snapshot) {
+            tracing::warn!("failed to persist learned Expo project mapping: {err:#}");
+        }
+    }
+}
+
+fn prune_unregistered_tokens_with(
+    state: &AppState,
+    dead: &[PushTokenRecord],
+    persist: fn(&[PushTokenRecord]) -> anyhow::Result<()>,
+) {
+    if dead.is_empty() {
+        return;
+    }
+    let pruned = {
+        let Ok(_devices) = state.devices.lock() else {
+            return;
+        };
+        let Ok(mut tokens) = state.push_tokens.lock() else {
+            return;
+        };
+        let before = tokens.len();
+        tokens.retain(|current| !dead.iter().any(|item| same_registration(current, item)));
+        let removed = before.saturating_sub(tokens.len());
+        (removed > 0).then(|| (removed, tokens.clone()))
+    };
+    if let Some((removed, snapshot)) = pruned {
+        tracing::info!(
+            error_code = "DeviceNotRegistered",
+            removed,
+            "pruned unregistered Expo push registration"
+        );
+        if let Err(err) = persist(&snapshot) {
+            tracing::warn!("failed to persist pruned push tokens: {err:#}");
+        }
+    }
+}
+
+fn scrub_and_inspect_tickets(
+    sent: &[PushTokenRecord],
+    result: &Value,
+    dead_out: &mut Vec<PushTokenRecord>,
+) -> Vec<Value> {
+    let Some(items) = result.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut sanitized = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let mut clean = item.clone();
+        if let Some(obj) = clean.as_object_mut() {
+            if let Some(msg) = obj.get("message").and_then(Value::as_str) {
+                let redacted = crate::platform::http::redact_push_tokens(msg);
+                obj.insert("message".into(), Value::String(redacted));
+            }
+        }
+        if item.get("status").and_then(Value::as_str) == Some("error") {
+            let code = item
+                .pointer("/details/error")
+                .and_then(Value::as_str)
+                .and_then(crate::platform::http::sanitize_expo_error_code)
+                .unwrap_or_else(|| "UNKNOWN".into());
+            let platform = sent
+                .get(idx)
+                .map(|r| r.platform.as_str())
+                .unwrap_or("unknown");
+            tracing::warn!(
+                error_code = %code,
+                platform,
+                "Expo push ticket returned error"
+            );
+            if code == "DeviceNotRegistered" {
+                if let Some(record) = sent.get(idx) {
+                    dead_out.push(record.clone());
+                }
+            }
+        }
+        sanitized.push(clean);
+    }
+    sanitized
+}
+
+/// Partition an `admitted` batch using Expo's `PUSH_TOO_MANY_EXPERIENCE_IDS`
+/// `details` map while preserving each record's original index in `admitted`.
+fn partition_batch_by_experience_details(
+    admitted: &[PushTokenRecord],
+    by_experience: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<Vec<(usize, PushTokenRecord)>> {
+    let mut assigned = vec![false; admitted.len()];
+    let mut buckets = Vec::new();
+    for (exp_id, tokens_in_exp) in by_experience {
+        let clean_exp = normalize_experience_id(Some(exp_id));
+        let mut bucket = Vec::new();
+        for (idx, record) in admitted.iter().enumerate() {
+            if !assigned[idx] && tokens_in_exp.iter().any(|t| t == &record.token) {
+                assigned[idx] = true;
+                let mut updated = record.clone();
+                if clean_exp.is_some() {
+                    updated.experience_id = clean_exp.clone();
+                }
+                bucket.push((idx, updated));
+            }
+        }
+        if !bucket.is_empty() {
+            buckets.push(bucket);
+        }
+    }
+    let remainder: Vec<(usize, PushTokenRecord)> = admitted
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !assigned[*idx])
+        .map(|(idx, r)| (idx, r.clone()))
+        .collect();
+    // Only send an unassigned remainder if `details` actually split off at
+    // least one token; never re-send the identical full batch.
+    if !remainder.is_empty() && remainder.len() < admitted.len() {
+        buckets.push(remainder);
+    }
+    buckets
 }
 
 pub(crate) async fn send_registered_push_notifications(
@@ -97,15 +296,138 @@ pub(crate) async fn send_registered_push_notifications(
     body: String,
     data: serde_json::Map<String, Value>,
 ) -> anyhow::Result<Value> {
-    send_batches(state, candidates, |admitted| {
-        let title = title.clone();
-        let body = body.clone();
-        let data = data.clone();
-        async move { crate::send_expo_push_notifications(&admitted, title, body, data).await }
-    })
+    send_batches_by_project(
+        state,
+        candidates,
+        crate::write_push_tokens,
+        move |admitted| {
+            let title = title.clone();
+            let body = body.clone();
+            let data = data.clone();
+            async move { crate::send_expo_push_notifications(&admitted, title, body, data).await }
+        },
+    )
     .await
 }
 
+async fn send_batches_by_project<F, Fut>(
+    state: &AppState,
+    candidates: &[PushTokenRecord],
+    persist_tokens: fn(&[PushTokenRecord]) -> anyhow::Result<()>,
+    mut send: F,
+) -> anyhow::Result<Value>
+where
+    F: FnMut(Vec<PushTokenRecord>) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, crate::platform::http::ExpoPushError>>,
+{
+    use crate::platform::http::ExpoPushError;
+
+    let mut all_tickets = Vec::new();
+    let mut dead_tokens = Vec::new();
+    let mut batch_errors: Vec<ExpoPushError> = Vec::new();
+    let mut delivered_batches = 0usize;
+
+    for (_experience, group) in group_candidates_by_experience(candidates) {
+        // Expo accepts at most 100 messages per request.
+        for chunk in group.chunks(100) {
+            let admitted = admit_batch(state, chunk)?;
+            if admitted.is_empty() {
+                continue;
+            }
+            match send(admitted.clone()).await {
+                Ok(result) => {
+                    delivered_batches += 1;
+                    let tickets = scrub_and_inspect_tickets(&admitted, &result, &mut dead_tokens);
+                    all_tickets.extend(tickets);
+                }
+                Err(ExpoPushError::TooManyExperienceIds {
+                    status,
+                    by_experience,
+                }) => {
+                    tracing::warn!(
+                        error_code = "PUSH_TOO_MANY_EXPERIENCE_IDS",
+                        projects = by_experience.len(),
+                        "Expo push batch spanned multiple projects; splitting by project and retrying once"
+                    );
+                    remember_experience_ids_with(state, &by_experience, persist_tokens);
+                    let split_buckets =
+                        partition_batch_by_experience_details(&admitted, &by_experience);
+                    if split_buckets.len() <= 1
+                        && split_buckets
+                            .first()
+                            .is_none_or(|b| b.len() == admitted.len())
+                    {
+                        batch_errors.push(ExpoPushError::TooManyExperienceIds {
+                            status,
+                            by_experience,
+                        });
+                        continue;
+                    }
+                    let mut aligned_slots: Vec<Option<Value>> = vec![None; admitted.len()];
+                    let mut any_split_delivered = false;
+                    for bucket in split_buckets {
+                        let sub_candidates: Vec<PushTokenRecord> =
+                            bucket.iter().map(|(_, r)| r.clone()).collect();
+                        let re_admitted = admit_batch(state, &sub_candidates)?;
+                        if re_admitted.is_empty() {
+                            continue;
+                        }
+                        let active_indices: Vec<usize> = bucket
+                            .iter()
+                            .filter(|(_, r)| re_admitted.iter().any(|a| same_registration(a, r)))
+                            .map(|(idx, _)| *idx)
+                            .collect();
+                        match send(re_admitted.clone()).await {
+                            Ok(sub_result) => {
+                                delivered_batches += 1;
+                                any_split_delivered = true;
+                                let sub_tickets = scrub_and_inspect_tickets(
+                                    &re_admitted,
+                                    &sub_result,
+                                    &mut dead_tokens,
+                                );
+                                for (pos, ticket) in sub_tickets.into_iter().enumerate() {
+                                    if let Some(&orig_idx) = active_indices.get(pos) {
+                                        if let Some(slot) = aligned_slots.get_mut(orig_idx) {
+                                            *slot = Some(ticket);
+                                        }
+                                    } else {
+                                        all_tickets.push(ticket);
+                                    }
+                                }
+                            }
+                            Err(sub_err) => {
+                                batch_errors.push(sub_err);
+                            }
+                        }
+                    }
+                    if any_split_delivered {
+                        all_tickets.extend(aligned_slots.into_iter().flatten());
+                    }
+                }
+                Err(err) => {
+                    batch_errors.push(err);
+                }
+            }
+        }
+    }
+
+    prune_unregistered_tokens_with(state, &dead_tokens, persist_tokens);
+
+    if delivered_batches == 0 {
+        if let Some(first_err) = batch_errors.into_iter().next() {
+            return Err(anyhow::Error::new(first_err));
+        }
+    } else {
+        for err in batch_errors {
+            tracing::warn!("Expo push project group failed: {err}");
+        }
+    }
+
+    Ok(json!({ "data": all_tickets }))
+}
+
+#[cfg(test)]
 async fn send_batches<F, Fut>(
     state: &AppState,
     candidates: &[PushTokenRecord],
@@ -115,19 +437,19 @@ where
     F: FnMut(Vec<PushTokenRecord>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Value>>,
 {
-    let mut tickets = Vec::new();
-    // Expo accepts at most 100 messages per request.
-    for batch in candidates.chunks(100) {
-        let admitted = admit_batch(state, batch)?;
-        if admitted.is_empty() {
-            continue;
-        }
-        let result = send(admitted).await?;
-        if let Some(data) = result.get("data").and_then(Value::as_array) {
-            tickets.extend(data.iter().cloned());
-        }
-    }
-    Ok(json!({ "data": tickets }))
+    send_batches_by_project(
+        state,
+        candidates,
+        |_| Ok(()),
+        move |admitted| {
+            let fut = send(admitted);
+            async move {
+                fut.await
+                    .map_err(|err| crate::platform::http::ExpoPushError::Transport(err.to_string()))
+            }
+        },
+    )
+    .await
 }
 
 impl PushTokenRecord {
@@ -864,6 +1186,7 @@ mod tests {
             device_name: None,
             locale: Some("zh-TW".into()),
             rich_pushes: None,
+            experience_id: None,
             updated_unix_ms: 1,
         }
     }
@@ -1165,5 +1488,248 @@ mod tests {
         assert!(summary.contains("3da6715f…"), "{summary}");
         assert!(summary.contains("…/bin/muqun-gateway"), "{summary}");
         assert!(summary.contains("（版本 ID：01a2b5ec…）"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn mixed_expo_projects_split_on_400_remember_experience_ids_and_prune_dead_tokens() {
+        use axum::{extract::State as AxumState, http::StatusCode, routing::post, Json, Router};
+
+        #[derive(Clone, Default)]
+        struct FakeExpo {
+            requests: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        }
+
+        async fn fake_expo_send(
+            AxumState(expo): AxumState<FakeExpo>,
+            Json(messages): Json<Vec<Value>>,
+        ) -> (StatusCode, Json<Value>) {
+            assert!(
+                messages
+                    .iter()
+                    .all(|m| m.get("priority").and_then(Value::as_str) == Some("high")),
+                "every Expo push message must carry priority: high for sleeping Android delivery"
+            );
+            let recipients: Vec<String> = messages
+                .iter()
+                .filter_map(|m| m.get("to").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            expo.requests.lock().unwrap().push(recipients.clone());
+
+            let has_old = recipients.iter().any(|t| t.contains("old-"));
+            let has_lite = recipients.iter().any(|t| t.contains("lite-"));
+            if has_old && has_lite {
+                let old_tokens: Vec<String> = recipients
+                    .iter()
+                    .filter(|t| t.contains("old-"))
+                    .cloned()
+                    .collect();
+                let lite_tokens: Vec<String> = recipients
+                    .iter()
+                    .filter(|t| t.contains("lite-"))
+                    .cloned()
+                    .collect();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "data": Value::Null,
+                        "errors": [{
+                            "code": "PUSH_TOO_MANY_EXPERIENCE_IDS",
+                            "message": "All push notification messages in the same request must be for the same project; check the details field to investigate conflicting tokens.",
+                            "details": {
+                                "@sample/app-classic": old_tokens,
+                                "@sample/app-lite": lite_tokens,
+                            },
+                            "isTransient": false
+                        }]
+                    })),
+                );
+            }
+
+            let tickets: Vec<Value> = recipients
+                .iter()
+                .map(|tok| {
+                    if tok.contains("dead") {
+                        json!({
+                            "status": "error",
+                            "message": format!("\"{tok}\" is not a registered push notification recipient"),
+                            "details": { "error": "DeviceNotRegistered" }
+                        })
+                    } else {
+                        json!({
+                            "status": "ok",
+                            "id": format!("ticket-for-{}", tok.len())
+                        })
+                    }
+                })
+                .collect();
+            (StatusCode::OK, Json(json!({ "data": tickets })))
+        }
+
+        let expo = FakeExpo::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/--/api/v2/push/send", post(fake_expo_send))
+            .with_state(expo.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let endpoint = format!("http://{addr}/--/api/v2/push/send");
+
+        let state = test_state(
+            "admin",
+            vec![
+                test_device("dev-1", "tok-1"),
+                test_device("dev-2", "tok-2"),
+                test_device("dev-3", "tok-3"),
+            ],
+        );
+        // Legacy registrations have `experience_id: None` across two distinct Expo apps,
+        // interleaved `[old-live, lite-live, old-dead]` to verify ticket positional alignment.
+        let candidates = vec![
+            registration("ExponentPushToken[old-live]", Some("dev-1")),
+            registration("ExponentPushToken[lite-live]", Some("dev-2")),
+            registration("ExponentPushToken[old-dead]", Some("dev-3")),
+        ];
+        *state.push_tokens.lock().unwrap() = candidates.clone();
+
+        let first = send_batches_by_project(
+            &state,
+            &candidates,
+            |_| Ok(()),
+            |admitted| {
+                let endpoint = endpoint.clone();
+                async move {
+                    crate::platform::http::send_expo_push_notifications_to(
+                        &endpoint,
+                        &admitted,
+                        "Build finished".into(),
+                        "All checks green".into(),
+                        Default::default(),
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+        .expect("mixed-project batch splits and delivers both projects");
+
+        let tickets = first["data"].as_array().expect("merged tickets array");
+        assert_eq!(tickets.len(), 3, "all three split tickets merged in order");
+        assert_eq!(tickets[0]["status"], "ok");
+        assert_eq!(tickets[1]["status"], "ok");
+        assert_eq!(tickets[2]["status"], "error");
+        assert_eq!(
+            tickets[2]["details"]["error"], "DeviceNotRegistered",
+            "ticket alignment preserved across split batches"
+        );
+        assert!(
+            !tickets[2]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("old-dead"),
+            "returned ticket message scrubs raw push token"
+        );
+
+        // 1 initial mixed attempt (400) + 2 per-project split requests (200 each) = 3 calls.
+        assert_eq!(expo.requests.lock().unwrap().len(), 3);
+
+        // Verify `old-dead` was pruned while `old-live` and `lite-live` retained their learned
+        // `experience_id` values!
+        let remaining = registered_recipients(&state).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(
+            remaining[0].experience_id.as_deref(),
+            Some("@sample/app-classic")
+        );
+        assert_eq!(
+            remaining[1].experience_id.as_deref(),
+            Some("@sample/app-lite")
+        );
+
+        // Second send pre-groups by learned `experience_id` immediately without hitting 400!
+        expo.requests.lock().unwrap().clear();
+        let second = send_batches_by_project(
+            &state,
+            &remaining,
+            |_| Ok(()),
+            |admitted| {
+                let endpoint = endpoint.clone();
+                async move {
+                    crate::platform::http::send_expo_push_notifications_to(
+                        &endpoint,
+                        &admitted,
+                        "Follow-up".into(),
+                        "Direct per-project batches".into(),
+                        Default::default(),
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+        .expect("second delivery pre-groups by remembered experience_id");
+        assert_eq!(second["data"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            expo.requests.lock().unwrap().len(),
+            2,
+            "pre-grouped delivery sends 1 request per project with zero 400 retries"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failing_expo_project_group_does_not_drop_healthy_project_group_and_redacts_tokens() {
+        let state = test_state(
+            "admin",
+            vec![test_device("dev-a", "tok-a"), test_device("dev-b", "tok-b")],
+        );
+        let mut group_a = registration("ExponentPushToken[secret-alpha-111]", Some("dev-a"));
+        group_a.experience_id = Some("@sample/broken-app".into());
+        let mut group_b = registration("ExponentPushToken[secret-beta-222]", Some("dev-b"));
+        group_b.experience_id = Some("@sample/healthy-app".into());
+        let candidates = vec![group_a, group_b];
+        *state.push_tokens.lock().unwrap() = candidates.clone();
+
+        let result = send_batches_by_project(&state, &candidates, |_| Ok(()), |admitted| {
+            async move {
+                if admitted[0].experience_id.as_deref() == Some("@sample/broken-app") {
+                    Err(crate::platform::http::parse_expo_error_response(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        br#"{"errors":[{"code":"PUSH_INVALID_CREDENTIALS","message":"Invalid credentials for ExponentPushToken[secret-alpha-111]"}]}"#,
+                    ))
+                } else {
+                    Ok(json!({ "data": [{ "status": "ok", "id": "ok-beta" }] }))
+                }
+            }
+        })
+        .await
+        .expect("healthy project group must still succeed when sibling project fails");
+
+        assert_eq!(result["data"].as_array().unwrap().len(), 1);
+        assert_eq!(result["data"][0]["id"], "ok-beta");
+
+        // When ALL groups fail, the returned error carries Expo's error code and zero tokens.
+        let only_broken = vec![candidates[0].clone()];
+        let err = send_batches_by_project(&state, &only_broken, |_| Ok(()), |_| async move {
+            Err(crate::platform::http::parse_expo_error_response(
+                axum::http::StatusCode::BAD_REQUEST,
+                br#"{"errors":[{"code":"PUSH_TOO_MANY_EXPERIENCE_IDS","message":"Conflict on ExponentPushToken[secret-alpha-111] and ExpoPushToken[secret-beta-222]"}]}"#,
+            ))
+        })
+        .await
+        .expect_err("all groups failing returns error");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("PUSH_TOO_MANY_EXPERIENCE_IDS"),
+            "error must include Expo error code: {rendered}"
+        );
+        assert!(
+            !rendered.contains("secret-alpha-111")
+                && !rendered.contains("secret-beta-222")
+                && !rendered.contains("PushToken["),
+            "error must never contain any push token: {rendered}"
+        );
     }
 }

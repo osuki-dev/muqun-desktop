@@ -164,6 +164,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_scoped_worktrees_v1",
     "asset_download",
     "device_revocation",
+    "expo_multi_project_push_v1",
     "file_uploads",
     "session_asset_pages",
     "bounded_file_ranges",
