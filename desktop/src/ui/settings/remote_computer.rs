@@ -1050,49 +1050,22 @@ pub(super) fn groups(s: &UiState, k: &Kit, id: &str) -> Vec<El> {
 
     let mut device_rows = Vec::new();
     if let Some(invite) = &state.invite {
-        let code_copy = invite.code.clone();
         let peer_url = s.peer_url(id);
-        let mut invite_actions = hrow().gap(8.0).center_y().flex_wrap().child(
-            button(tr_s("Copy code"))
-                .on_press(move |s: &mut UiState, tx: &mut Tx| {
-                    tx.copy(code_copy.clone());
-                    s.toast(tr(lang, "Copied to clipboard"), Some(code_copy.clone()));
-                })
-                .build(k)
-                .key(format!("remote-copy-code-{id}")),
-        );
-        if let Some(url) = peer_url.clone() {
-            let url_copy = url.clone();
-            invite_actions = invite_actions.child(
-                button(tr_s("Copy address"))
-                    .on_press(move |s: &mut UiState, tx: &mut Tx| {
-                        tx.copy(url_copy.clone());
-                        s.toast(tr(lang, "Copied to clipboard"), Some(url_copy.clone()));
-                    })
-                    .build(k)
-                    .key(format!("remote-copy-url-{id}")),
-            );
-        }
-        let expiry_note = if invite.expires_in_ms <= 90_000 {
-            tr(lang, "Expires in ~1 minute.")
-        } else {
-            let mins = ((invite.expires_in_ms / 1000) + 30) / 60;
-            tr_ref(lang, "Expires in ~{min} minutes.").replace("{min}", &mins.to_string())
-        };
-        let invite_summary = format!(
-            "{} {expiry_note}",
-            tr_ref(lang, "Share this code with another Gateway to link it.")
-        );
-        let invite_detail = match peer_url {
-            Some(url) => format!("{}: {} · {}", tr_s("Gateway address"), url, invite_summary),
-            None => invite_summary,
-        };
-        device_rows.push(row(
+        let stage_prefix = format!("remote-invite-{id}");
+        let computer_title = s.computer_name(id);
+        device_rows.push(super::local_devices::render_code_stage(
+            s,
             k,
-            &format!("remote-invite-{id}"),
-            &format!("{}: {}", tr_s("Pairing code"), invite.code),
-            &invite_detail,
-            invite_actions,
+            super::local_devices::CodeStageSpec {
+                key_prefix: &stage_prefix,
+                title: &computer_title,
+                subtitle: tr_ref(lang, "Share this code with another Gateway to link it."),
+                code: &invite.code,
+                remaining: Some((invite.expires_in_ms, false)),
+                address: peer_url.as_deref(),
+                copy_code_key: format!("remote-copy-code-{id}"),
+                copy_address_key: peer_url.as_ref().map(|_| format!("remote-copy-url-{id}")),
+            },
         ));
     }
 

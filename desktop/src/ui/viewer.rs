@@ -733,10 +733,11 @@ pub fn text_body(text: Arc<str>, truncated: bool) -> Body {
 /// File content uses the same host-owned window as any extension.
 pub fn content(s: &UiState, k: &Kit, scale: f32, layer: &mut Vec<El>) -> El {
     let Some(v) = s.viewer.as_ref() else {
-        return el().center().child(text(tr_ref(
-            s.cfg.general.language,
-            "Open a file to preview it",
-        )));
+        return el().center().child(
+            text(tr_ref(s.cfg.general.language, "Open a file to preview it"))
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+        );
     };
     viewer_content(s, v, k, scale, layer)
 }
