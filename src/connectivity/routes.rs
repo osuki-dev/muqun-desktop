@@ -71,6 +71,16 @@ pub(crate) struct RegisterPushTokenBody {
     /// Whether this device wants reply summaries in completion notifications.
     #[serde(default)]
     pub(crate) rich_pushes: Option<bool>,
+    /// Optional Expo project/experience identifier (`@owner/slug` or project ID)
+    /// so notifications to multiple Expo apps on one Gateway are pre-grouped
+    /// without waiting for a first-batch `PUSH_TOO_MANY_EXPERIENCE_IDS` split.
+    #[serde(
+        default,
+        alias = "project_id",
+        alias = "projectId",
+        alias = "experienceId"
+    )]
+    pub(crate) experience_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -869,6 +879,7 @@ pub(crate) async fn register_push_token(
         device_name: body.device_name.filter(|value| !value.trim().is_empty()),
         locale: Some(locale.as_str().to_owned()),
         rich_pushes: body.rich_pushes,
+        experience_id: super::push::normalize_experience_id(body.experience_id.as_deref()),
         updated_unix_ms: now_unix_ms(),
     };
     // Re-authenticate real membership while keeping devices locked until the
@@ -923,7 +934,7 @@ fn push_ownership_conflict() -> (StatusCode, Json<Value>) {
 fn register_owned_push_token(
     devices: &[DeviceRecord],
     tokens: &mut Vec<PushTokenRecord>,
-    record: PushTokenRecord,
+    mut record: PushTokenRecord,
     persist: impl FnOnce(&[PushTokenRecord]) -> anyhow::Result<()>,
 ) -> ApiResult<usize> {
     let mut proposed = tokens.clone();
@@ -935,6 +946,9 @@ fn register_owned_push_token(
                 .is_some_and(|id| devices.iter().any(|device| device.id == id))
         {
             return Err(push_ownership_conflict());
+        }
+        if record.experience_id.is_none() {
+            record.experience_id = existing.experience_id.clone();
         }
         *existing = record;
     } else {
@@ -1140,6 +1154,7 @@ mod tests {
             device_name: None,
             locale: None,
             rich_pushes: None,
+            experience_id: None,
             updated_unix_ms: 1,
         }
     }
@@ -1161,6 +1176,7 @@ mod tests {
                 device_name: None,
                 locale: Some("zh-TW".into()),
                 rich_pushes: None,
+                experience_id: None,
             })
         };
         let _ = register_push_token(State(state.clone()), bearer_headers("token-one"), body())
@@ -1169,6 +1185,39 @@ mod tests {
         let original = state.push_tokens.lock().unwrap()[0].clone();
         assert_eq!(original.device_id.as_deref(), Some("one"));
         assert_eq!(original.locale.as_deref(), Some("zh-TW"));
+        assert_eq!(original.experience_id, None);
+
+        // Registering with an explicit experience_id stores it, and a later legacy
+        // re-registration omitting experience_id preserves the learned project.
+        let with_project: RegisterPushTokenBody = serde_json::from_value(json!({
+            "token": "ExpoPushToken[security-test]",
+            "platform": "ios",
+            "locale": "zh-TW",
+            "projectId": " @sample/app-lite "
+        }))
+        .expect("projectId alias deserializes");
+        let _ = register_push_token(
+            State(state.clone()),
+            bearer_headers("token-one"),
+            Json(with_project),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.push_tokens.lock().unwrap()[0]
+                .experience_id
+                .as_deref(),
+            Some("@sample/app-lite")
+        );
+        let _ = register_push_token(State(state.clone()), bearer_headers("token-one"), body())
+            .await
+            .unwrap();
+        let original = state.push_tokens.lock().unwrap()[0].clone();
+        assert_eq!(
+            original.experience_id.as_deref(),
+            Some("@sample/app-lite"),
+            "omitting experience_id on re-registration keeps learned project"
+        );
         assert_eq!(
             register_push_token(State(state.clone()), bearer_headers("token-two"), body())
                 .await

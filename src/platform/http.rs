@@ -409,12 +409,193 @@ pub(crate) fn expo_message(
     message
 }
 
+/// Structured failure from Expo's Push API (`POST /--/api/v2/push/send`).
+///
+/// `Display` intentionally emits only HTTP status and sanitized machine error
+/// codes so push tokens and raw provider prose (which often quotes tokens) can
+/// never leak into Gateway logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExpoPushError {
+    TooManyExperienceIds {
+        status: StatusCode,
+        by_experience: std::collections::BTreeMap<String, Vec<String>>,
+    },
+    Api {
+        status: StatusCode,
+        codes: Vec<String>,
+    },
+    Transport(String),
+}
+
+impl std::fmt::Display for ExpoPushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyExperienceIds {
+                status,
+                by_experience,
+            } => write!(
+                f,
+                "Expo push rejected mixed projects (HTTP {}, code=PUSH_TOO_MANY_EXPERIENCE_IDS, projects={})",
+                status.as_u16(),
+                by_experience.len()
+            ),
+            Self::Api { status, codes } => {
+                if codes.is_empty() {
+                    write!(f, "Expo push failed (HTTP {}, code=UNKNOWN)", status.as_u16())
+                } else {
+                    write!(
+                        f,
+                        "Expo push failed (HTTP {}, code={})",
+                        status.as_u16(),
+                        codes.join(",")
+                    )
+                }
+            }
+            Self::Transport(msg) => {
+                write!(f, "Expo push transport failed: {}", redact_push_tokens(msg))
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExpoPushError {}
+
+/// Scrub any `ExponentPushToken[...]` or `ExpoPushToken[...]` substring from a
+/// diagnostic or ticket string.
+pub(crate) fn redact_push_tokens(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let next = ["ExponentPushToken[", "ExpoPushToken["]
+            .into_iter()
+            .filter_map(|prefix| rest.find(prefix).map(|idx| (idx, prefix.len())))
+            .min_by_key(|(idx, _)| *idx);
+        let Some((idx, prefix_len)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx]);
+        out.push_str("[redacted-push-token]");
+        let after_prefix = &rest[idx + prefix_len..];
+        if let Some(close) = after_prefix.find(']') {
+            rest = &after_prefix[close + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn sanitize_expo_error_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        .take(64)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+pub(crate) fn parse_expo_error_response(status: StatusCode, body: &[u8]) -> ExpoPushError {
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return ExpoPushError::Api {
+            status,
+            codes: Vec::new(),
+        };
+    };
+    parse_expo_error_value(status, &parsed)
+}
+
+fn parse_expo_error_value(status: StatusCode, parsed: &Value) -> ExpoPushError {
+    let mut codes = Vec::new();
+    let entries: Vec<&Value> = match parsed.get("errors") {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(obj @ Value::Object(_)) => vec![obj],
+        _ => Vec::new(),
+    };
+    for entry in entries {
+        let code = entry
+            .get("code")
+            .and_then(Value::as_str)
+            .and_then(sanitize_expo_error_code);
+        if code.as_deref() == Some("PUSH_TOO_MANY_EXPERIENCE_IDS") {
+            if let Some(details) = entry.get("details").and_then(Value::as_object) {
+                let mut by_experience = std::collections::BTreeMap::new();
+                for (project, list) in details {
+                    let project = project.trim();
+                    if project.is_empty()
+                        || project.len() > 256
+                        || project.chars().any(char::is_control)
+                        || project.contains("PushToken[")
+                    {
+                        continue;
+                    }
+                    if let Some(arr) = list.as_array() {
+                        let tokens: Vec<String> = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        if !tokens.is_empty() {
+                            by_experience.insert(project.to_owned(), tokens);
+                        }
+                    }
+                }
+                if !by_experience.is_empty() {
+                    return ExpoPushError::TooManyExperienceIds {
+                        status,
+                        by_experience,
+                    };
+                }
+            }
+        }
+        if let Some(code) = code {
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+    }
+    ExpoPushError::Api { status, codes }
+}
+
+fn expo_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 pub(crate) async fn send_expo_push_notifications(
     tokens: &[PushTokenRecord],
     title: String,
     body: String,
     data: serde_json::Map<String, Value>,
-) -> anyhow::Result<Value> {
+) -> Result<Value, ExpoPushError> {
+    send_expo_push_notifications_to(
+        "https://exp.host/--/api/v2/push/send",
+        tokens,
+        title,
+        body,
+        data,
+    )
+    .await
+}
+
+pub(crate) async fn send_expo_push_notifications_to(
+    endpoint: &str,
+    tokens: &[PushTokenRecord],
+    title: String,
+    body: String,
+    data: serde_json::Map<String, Value>,
+) -> Result<Value, ExpoPushError> {
     if tokens.is_empty() {
         return Ok(json!({ "data": [] }));
     }
@@ -422,13 +603,26 @@ pub(crate) async fn send_expo_push_notifications(
         .iter()
         .map(|record| expo_message(&record.token, &title, &body, &data))
         .collect::<Vec<_>>();
-    let response = reqwest::Client::new()
-        .post("https://exp.host/--/api/v2/push/send")
+    let response = expo_http_client()
+        .post(endpoint)
         .json(&messages)
         .send()
-        .await?
-        .error_for_status()?;
-    Ok(response.json().await?)
+        .await
+        .map_err(|err| ExpoPushError::Transport(redact_push_tokens(&err.to_string())))?;
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|err| ExpoPushError::Transport(redact_push_tokens(&err.to_string())))?;
+    if !status.is_success() {
+        return Err(parse_expo_error_response(status, &bytes));
+    }
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .map_err(|err| ExpoPushError::Transport(redact_push_tokens(&err.to_string())))?;
+    if parsed.get("data").and_then(Value::as_array).is_none() && parsed.get("errors").is_some() {
+        return Err(parse_expo_error_value(status, &parsed));
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn find_session<'a>(
