@@ -16,7 +16,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use super::agents::{by_standing, Standing};
 use super::copy::{localize, tr, tr_ref};
-use super::{now_ms, Mode, SettingsTab, UiState};
+use super::{Mode, SettingsTab, UiState};
 use crate::branding::{app_mark_png, APP_NAME};
 use crate::config::{ConfigEdit, Language};
 use crate::model::commands::Command;
@@ -550,57 +550,7 @@ fn build_workflow_step(k: &Kit, language: Language) -> El {
 
 fn build_connect_step(s: &UiState, k: &Kit, language: Language) -> El {
     let qr_body = if let Some(panel) = &s.local_invite {
-        match &panel.snapshot {
-            Some(invite) => {
-                if let Some(code) = invite.pending.as_ref().filter(|c| c.expires_ms > now_ms()) {
-                    col()
-                        .w_full()
-                        .items_center()
-                        .gap(6.0)
-                        .py(8.0)
-                        .child(
-                            text(code.name.clone())
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text(tr(language, "Enter this code on the requesting device."))
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                        )
-                        .child(
-                            text(code.code.clone())
-                                .font(rune::TextStyle::new(26.0, 650.0).lh(34.0))
-                                .color(k.c.text_accent),
-                        )
-                } else {
-                    col()
-                        .w_full()
-                        .items_center()
-                        .gap(8.0)
-                        .py(6.0)
-                        .child(invite.qr_view())
-                        .child(
-                            text(invite.address.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .wrap(),
-                        )
-                }
-            }
-            None => col().w_full().py(14.0).items_center().child(
-                text(tr(
-                    language,
-                    if panel.loading {
-                        "Loading…"
-                    } else {
-                        "Could not load pairing information"
-                    },
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-            ),
-        }
+        super::settings::local_devices::render_invite_panel(s, k, panel, "welcome-invite")
     } else {
         col().w_full().items_start().gap(8.0).child(
             Button::new(tr_ref(language, "Show pairing QR code"))

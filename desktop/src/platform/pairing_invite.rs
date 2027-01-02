@@ -28,6 +28,17 @@ impl Invite {
             .size(side, side)
             .pixels(&self.qr)
     }
+
+    #[cfg(test)]
+    pub fn for_test(address: impl Into<String>, pending: Option<Code>) -> Self {
+        let qr = Arc::new(rune::Pixels::new());
+        qr.set(32, 32, vec![255; 32 * 32 * 4]);
+        Self {
+            address: address.into(),
+            pending,
+            qr,
+        }
+    }
 }
 
 pub async fn load() -> anyhow::Result<Invite> {
