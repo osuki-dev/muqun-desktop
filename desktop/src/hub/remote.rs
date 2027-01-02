@@ -2991,11 +2991,15 @@ impl SessionHub for RemoteHub {
 
     fn list_shells<'a>(
         &'a self,
-        _agent: &'a str,
+        agent: &'a str,
         directory: Option<&'a str>,
     ) -> HubFuture<'a, Vec<ShellRow>> {
         Box::pin(async move {
             let mut pairs = Vec::new();
+            let agent = agent.trim();
+            if !agent.is_empty() {
+                pairs.push(("agent_id", agent));
+            }
             if let Some(directory) = directory {
                 pairs.push(("directory", directory));
             }
@@ -3010,10 +3014,15 @@ impl SessionHub for RemoteHub {
         })
     }
 
-    fn kill_shell<'a>(&'a self, _agent: &'a str, id: &'a str) -> HubFuture<'a, ()> {
+    fn kill_shell<'a>(&'a self, agent: &'a str, id: &'a str) -> HubFuture<'a, ()> {
         Box::pin(async move {
+            let mut pairs = Vec::new();
+            let agent = agent.trim();
+            if !agent.is_empty() {
+                pairs.push(("agent_id", agent));
+            }
             Self::unit(
-                self.call(Method::DELETE, &["api", "agent-shells", id], &[], None)
+                self.call(Method::DELETE, &["api", "agent-shells", id], &pairs, None)
                     .await,
             )
         })
@@ -3030,17 +3039,17 @@ impl SessionHub for RemoteHub {
 
     fn list_worktrees<'a>(
         &'a self,
-        _agent: &'a str,
+        agent: &'a str,
         directory: &'a str,
     ) -> HubFuture<'a, Vec<WorktreeRow>> {
         Box::pin(async move {
+            let mut pairs = vec![("directory", directory)];
+            let agent = agent.trim();
+            if !agent.is_empty() {
+                pairs.push(("agent_id", agent));
+            }
             let json = self
-                .call(
-                    Method::GET,
-                    &["api", "agent-worktrees"],
-                    &[("directory", directory)],
-                    None,
-                )
+                .call(Method::GET, &["api", "agent-worktrees"], &pairs, None)
                 .await?;
             let items = json
                 .pointer("/data/items")
@@ -3052,17 +3061,22 @@ impl SessionHub for RemoteHub {
 
     fn remove_worktree<'a>(
         &'a self,
-        _agent: &'a str,
+        agent: &'a str,
         project: &'a str,
         worktree: &'a str,
         force: bool,
     ) -> HubFuture<'a, ()> {
         Box::pin(async move {
+            let mut pairs = Vec::new();
+            let agent = agent.trim();
+            if !agent.is_empty() {
+                pairs.push(("agent_id", agent));
+            }
             Self::unit(
                 self.call(
                     Method::DELETE,
                     &["api", "agent-worktrees"],
-                    &[],
+                    &pairs,
                     Some(json!({
                         "directory": project,
                         "worktree": worktree,
@@ -3074,13 +3088,18 @@ impl SessionHub for RemoteHub {
         })
     }
 
-    fn refresh_worktrees<'a>(&'a self, _agent: &'a str, directory: &'a str) -> HubFuture<'a, ()> {
+    fn refresh_worktrees<'a>(&'a self, agent: &'a str, directory: &'a str) -> HubFuture<'a, ()> {
         Box::pin(async move {
+            let mut pairs = Vec::new();
+            let agent = agent.trim();
+            if !agent.is_empty() {
+                pairs.push(("agent_id", agent));
+            }
             Self::unit(
                 self.call(
                     Method::POST,
                     &["api", "agent-worktrees", "refresh"],
-                    &[],
+                    &pairs,
                     Some(json!({ "directory": directory })),
                 )
                 .await,

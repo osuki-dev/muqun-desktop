@@ -1530,6 +1530,10 @@ impl AgentPort for OpencodeDriver {
         })
     }
 
+    fn supports_worktrees(&self) -> bool {
+        true
+    }
+
     fn list_worktrees<'a>(
         &'a self,
         directory: Option<&'a str>,
@@ -1583,6 +1587,10 @@ impl AgentPort for OpencodeDriver {
             self.client.activate_skill(session_id, name, resume).await?;
             Ok(())
         })
+    }
+
+    fn supports_background_shells(&self) -> bool {
+        true
     }
 
     fn list_shells<'a>(

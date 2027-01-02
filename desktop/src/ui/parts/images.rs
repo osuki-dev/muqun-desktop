@@ -1072,11 +1072,27 @@ fn item_file_refs(item: &TimelineItem, directory: Option<&str>) -> Vec<FileRef> 
         if asset.unavailable_reason.is_some()
             || asset.mime.starts_with("image/")
             || asset.src.trim().is_empty()
-            || is_api_media_url(&asset.src)
         {
             continue;
         }
-        let file = file_ref_from_path(&asset.src, directory, asset.size);
+        let file = if is_api_media_url(&asset.src) {
+            let Some(name) = asset
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            FileRef {
+                src: asset.src.clone(),
+                name: name.to_owned(),
+                parent: String::new(),
+                size: asset.size,
+            }
+        } else {
+            file_ref_from_path(&asset.src, directory, asset.size)
+        };
         if !out.iter().any(|seen| seen.src == file.src) {
             out.push(file);
         }
@@ -1132,6 +1148,7 @@ mod tests {
                     src: "/home/dev/Work/myapp/docs/order-flow-diagram.md".into(),
                     asset_id: "a1".into(),
                     url: "/api/assets/a1/content".into(),
+                    name: None,
                     mime: "text/markdown; charset=utf-8".into(),
                     width: None,
                     height: None,
@@ -1146,6 +1163,7 @@ mod tests {
                     src: "/home/dev/Work/myapp/out/chart.png".into(),
                     asset_id: "a2".into(),
                     url: "/api/assets/a2/content".into(),
+                    name: None,
                     mime: "image/png".into(),
                     width: Some(100),
                     height: Some(100),
@@ -1199,6 +1217,7 @@ mod tests {
                 src: "/api/agent-images/ai_deadbeef/original".into(),
                 asset_id: "ai_deadbeef".into(),
                 url: "/api/agent-images/ai_deadbeef/original".into(),
+                name: None,
                 mime: "application/pdf".into(),
                 width: None,
                 height: None,
@@ -1270,6 +1289,7 @@ mod tests {
                 src: "/api/agent-images/ai_uncached_test_only/original".into(),
                 asset_id: "ai_uncached_test_only".into(),
                 url: "/api/agent-images/ai_uncached_test_only/original".into(),
+                name: None,
                 mime: "image/png".into(),
                 width: Some(1240),
                 height: Some(980),

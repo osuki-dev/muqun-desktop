@@ -1144,6 +1144,10 @@ pub trait AgentPort: Send + Sync {
     }
 
     /// Worktree operations
+    fn supports_worktrees(&self) -> bool {
+        false
+    }
+
     fn list_worktrees<'a>(
         &'a self,
         _directory: Option<&'a str>,
@@ -1190,6 +1194,10 @@ pub trait AgentPort: Send + Sync {
     }
 
     /// Shell operations
+    fn supports_background_shells(&self) -> bool {
+        false
+    }
+
     fn list_shells<'a>(
         &'a self,
         _directory: Option<&'a str>,

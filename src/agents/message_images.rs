@@ -177,12 +177,14 @@ impl MessageImages {
             } else {
                 (None, None)
             };
+            let display_name = crate::platform::uploads::display_name_for_path(&path);
             let size = std::fs::metadata(&path).ok().map(|metadata| metadata.len());
             self.remember_served(&id, ServedImage { path, root: fence });
             assets.push(MessageImageAsset {
                 src,
                 url: format!("/api/assets/{id}/content"),
                 asset_id: id.clone(),
+                name: display_name,
                 mime: kind.mime.to_owned(),
                 width,
                 height,
@@ -489,10 +491,12 @@ fn attach_local_tool_files(root: Option<&Path>, items: &mut [TimelineItem]) {
             } else {
                 (None, None)
             };
+            let display_name = crate::platform::uploads::display_name_for_path(&path);
             discovered.push(MessageImageAsset {
                 src: path.to_string_lossy().into_owned(),
                 asset_id: String::new(),
                 url: path.to_string_lossy().into_owned(),
+                name: display_name,
                 mime: kind.mime.to_owned(),
                 width,
                 height,
@@ -559,12 +563,14 @@ fn attach_local_attachments(root: Option<&Path>, items: &mut [TimelineItem]) {
                 continue;
             }
             let (width, height) = image_dimensions(&head).unzip();
+            let display_name = crate::platform::uploads::display_name_for_path(&path);
             // Same map the App consumes: src stays the wire source, url is what
             // the client loads (here a host path; over HTTP it is /api/assets/…).
             assets.push(MessageImageAsset {
                 src: src.clone(),
                 asset_id: String::new(),
                 url: path.to_string_lossy().into_owned(),
+                name: display_name,
                 mime: kind.mime.to_owned(),
                 width,
                 height,

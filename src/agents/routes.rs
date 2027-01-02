@@ -145,15 +145,25 @@ impl AgentSessionsQuery {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct AgentCatalogQuery {
     pub directory: Option<String>,
+    pub agent_id: Option<String>,
+    pub asid: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+pub struct AgentTargetQuery {
+    pub agent_id: Option<String>,
+    pub asid: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct ShellOutputQuery {
     pub cursor: Option<u64>,
     pub limit: Option<usize>,
+    pub agent_id: Option<String>,
+    pub asid: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -371,14 +381,16 @@ pub struct StageRevertBody {
 
 /// `?directory=` on the worktree routes: the **project** directory whose
 /// inventory is being read or changed, not a worktree's own.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct AgentWorktreesQuery {
     pub directory: Option<String>,
+    pub agent_id: Option<String>,
+    pub asid: Option<String>,
 }
 
 /// `POST /api/agent-worktrees`. `directory` is the project; the rest is
 /// `Worktree.CreateInput`, every field of which 2.0.1 makes optional.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct CreateWorktreeBody {
     /// The project directory to create the worktree under.
     pub directory: Option<String>,
@@ -388,6 +400,10 @@ pub struct CreateWorktreeBody {
     pub branch: Option<String>,
     pub from: Option<String>,
     pub strategy: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub asid: Option<String>,
 }
 
 /// `DELETE /api/agent-worktrees`. Two directories, and they are not the same
@@ -400,12 +416,20 @@ pub struct RemoveWorktreeBody {
     /// defaults it to false rather than making every caller spell it.
     #[serde(default)]
     pub force: bool,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub asid: Option<String>,
 }
 
 /// `POST /api/agent-worktrees/refresh`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct RefreshWorktreesBody {
     pub directory: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub asid: Option<String>,
 }
 
 /// `POST /api/agent-sessions/{asid}/move`.
@@ -4360,24 +4384,6 @@ async fn stream_agent_session_legacy(
 // route that existed before behaves exactly as it did.
 // ---------------------------------------------------------------------------
 
-/// The manager, or the 503 every agent route answers with when OpenCode is not
-/// reachable.
-macro_rules! manager_or_unavailable {
-    ($state:expr, $headers:expr) => {{
-        require_device($state, $headers)?;
-        match $state.agent_runtime.manager().await {
-            Some(manager) => manager,
-            None => {
-                return Err(api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "agent_unavailable",
-                    "No agent is available",
-                ));
-            }
-        }
-    }};
-}
-
 macro_rules! session_manager_or_err {
     ($state:expr, $headers:expr, $asid:expr) => {{
         require_device($state, $headers)?;
@@ -5049,7 +5055,13 @@ async fn list_agent_worktrees(
     Query(mut query): Query<AgentWorktreesQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let manager = manager_or_unavailable!(&state, &headers);
+    let manager = resolve_worktree_manager(
+        &state,
+        &headers,
+        query.agent_id.as_deref(),
+        query.asid.as_deref(),
+    )
+    .await?;
     query.directory = expand_directory_param(query.directory.as_deref());
     require_directory(query.directory.as_deref())?;
     let items = manager
@@ -5062,10 +5074,17 @@ async fn list_agent_worktrees(
 
 async fn create_agent_worktree(
     State(state): State<AppState>,
+    Query(query): Query<AgentTargetQuery>,
     headers: HeaderMap,
     Json(mut body): Json<CreateWorktreeBody>,
 ) -> ApiResult<Json<Value>> {
-    let manager = manager_or_unavailable!(&state, &headers);
+    let manager = resolve_worktree_manager(
+        &state,
+        &headers,
+        query.agent_id.as_deref().or(body.agent_id.as_deref()),
+        query.asid.as_deref().or(body.asid.as_deref()),
+    )
+    .await?;
     body.directory = expand_directory_param(body.directory.as_deref());
     require_directory(body.directory.as_deref())?;
     // `Worktree.CreateInput` declares additionalProperties:false, so only the
@@ -5091,10 +5110,17 @@ async fn create_agent_worktree(
 
 async fn remove_agent_worktree(
     State(state): State<AppState>,
+    Query(query): Query<AgentTargetQuery>,
     headers: HeaderMap,
     Json(mut body): Json<RemoveWorktreeBody>,
 ) -> ApiResult<Json<Value>> {
-    let manager = manager_or_unavailable!(&state, &headers);
+    let manager = resolve_worktree_manager(
+        &state,
+        &headers,
+        query.agent_id.as_deref().or(body.agent_id.as_deref()),
+        query.asid.as_deref().or(body.asid.as_deref()),
+    )
+    .await?;
     body.directory = expand_directory_param(body.directory.as_deref());
     require_directory(body.directory.as_deref())?;
     let worktree = expand_directory_param(Some(&body.worktree)).unwrap_or_default();
@@ -5116,12 +5142,19 @@ async fn remove_agent_worktree(
 
 async fn refresh_agent_worktrees(
     State(state): State<AppState>,
+    Query(query): Query<AgentTargetQuery>,
     headers: HeaderMap,
     body: Option<Json<RefreshWorktreesBody>>,
 ) -> ApiResult<Json<Value>> {
-    let manager = manager_or_unavailable!(&state, &headers);
-    let directory = body.and_then(|Json(b)| b.directory);
-    let directory = expand_directory_param(directory.as_deref());
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let manager = resolve_worktree_manager(
+        &state,
+        &headers,
+        query.agent_id.as_deref().or(body.agent_id.as_deref()),
+        query.asid.as_deref().or(body.asid.as_deref()),
+    )
+    .await?;
+    let directory = expand_directory_param(body.directory.as_deref());
     require_directory(directory.as_deref())?;
     manager
         .agent()
@@ -5647,12 +5680,88 @@ async fn get_agent_status(
     Ok(Json(content_envelope(json!(status))))
 }
 
+async fn resolve_feature_manager(
+    state: &AppState,
+    headers: &HeaderMap,
+    agent_id: Option<&str>,
+    asid: Option<&str>,
+    supports: impl Fn(&dyn super::ports::agent::AgentPort) -> bool,
+) -> ApiResult<std::sync::Arc<crate::agents::manager::AgentManager>> {
+    require_device(state, headers)?;
+    let asid = asid.map(str::trim).filter(|s| !s.is_empty());
+    let agent_id = agent_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(asid) = asid {
+        validate_text(asid)?;
+        let manager = session_manager_or_err(state, asid).await?;
+        if let Some(agent) = agent_id {
+            if agent != manager.agent().kind() {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "agent_session_mismatch",
+                    "asid belongs to another agent",
+                ));
+            }
+        }
+        return Ok(manager);
+    }
+    if let Some(agent_id) = agent_id {
+        validate_text(agent_id)?;
+        return agent_manager_or_err(state, agent_id).await;
+    }
+    let primary = state.agent_runtime.manager().await.ok_or_else(|| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "agent_unavailable",
+            "No agent is available",
+        )
+    })?;
+    if supports(primary.agent().as_ref()) {
+        return Ok(primary);
+    }
+    for manager in state.agent_runtime.all_managers().await {
+        if supports(manager.agent().as_ref()) {
+            return Ok(manager);
+        }
+    }
+    Ok(primary)
+}
+
+async fn resolve_shell_manager(
+    state: &AppState,
+    headers: &HeaderMap,
+    agent_id: Option<&str>,
+    asid: Option<&str>,
+) -> ApiResult<std::sync::Arc<crate::agents::manager::AgentManager>> {
+    resolve_feature_manager(state, headers, agent_id, asid, |agent| {
+        agent.supports_background_shells()
+    })
+    .await
+}
+
+async fn resolve_worktree_manager(
+    state: &AppState,
+    headers: &HeaderMap,
+    agent_id: Option<&str>,
+    asid: Option<&str>,
+) -> ApiResult<std::sync::Arc<crate::agents::manager::AgentManager>> {
+    resolve_feature_manager(state, headers, agent_id, asid, |agent| {
+        agent.supports_worktrees()
+    })
+    .await
+}
+
 async fn list_agent_shells(
     State(state): State<AppState>,
     Query(query): Query<AgentCatalogQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let manager = manager_or_unavailable!(&state, &headers);
+    let manager = resolve_shell_manager(
+        &state,
+        &headers,
+        query.agent_id.as_deref(),
+        query.asid.as_deref(),
+    )
+    .await?;
     let shells = manager
         .agent()
         .list_shells(expand_directory_param(query.directory.as_deref()).as_deref())
@@ -5664,9 +5773,16 @@ async fn list_agent_shells(
 async fn get_agent_shell(
     State(state): State<AppState>,
     Path(shell_id): Path<String>,
+    Query(query): Query<AgentTargetQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let manager = manager_or_unavailable!(&state, &headers);
+    let manager = resolve_shell_manager(
+        &state,
+        &headers,
+        query.agent_id.as_deref(),
+        query.asid.as_deref(),
+    )
+    .await?;
     let shell = manager
         .agent()
         .get_shell(&shell_id)
@@ -5681,7 +5797,13 @@ async fn get_agent_shell_output(
     Query(query): Query<ShellOutputQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let manager = manager_or_unavailable!(&state, &headers);
+    let manager = resolve_shell_manager(
+        &state,
+        &headers,
+        query.agent_id.as_deref(),
+        query.asid.as_deref(),
+    )
+    .await?;
     let output = manager
         .agent()
         .get_shell_output(&shell_id, query.cursor, query.limit)
@@ -5693,9 +5815,16 @@ async fn get_agent_shell_output(
 async fn kill_agent_shell(
     State(state): State<AppState>,
     Path(shell_id): Path<String>,
+    Query(query): Query<AgentTargetQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let manager = manager_or_unavailable!(&state, &headers);
+    let manager = resolve_shell_manager(
+        &state,
+        &headers,
+        query.agent_id.as_deref(),
+        query.asid.as_deref(),
+    )
+    .await?;
     let shell = manager
         .agent()
         .kill_shell(&shell_id)
@@ -10149,5 +10278,254 @@ mod tests {
             "expected pi-paged items after active exhausted"
         );
         assert_eq!(all_ids.len(), 191, "100 active + 1 divider + 90 prior");
+    }
+
+    #[tokio::test]
+    async fn scoped_shell_routes_target_requested_agent_or_session_when_primary_differs() {
+        let opencode =
+            crate::test_support::FakeAgent::new("opencode").with_sessions(&[("oc-shell-ses", 1)]);
+        let codex =
+            crate::test_support::FakeAgent::new("codex").with_sessions(&[("cx-shell-ses", 1)]);
+        let state = state_with(vec![opencode, codex]).await;
+        assert_eq!(
+            state.agent_runtime.manager().await.unwrap().agent().kind(),
+            "codex",
+            "codex outranks opencode in AGENT_PREFERENCE, matching production primary"
+        );
+
+        // 1. Explicit `agent_id=opencode` routes all four shell operations to OpenCode.
+        let Json(listed) = list_agent_shells(
+            State(state.clone()),
+            Query(AgentCatalogQuery {
+                directory: Some("/tmp".into()),
+                agent_id: Some("opencode".into()),
+                asid: None,
+            }),
+            device_headers(),
+        )
+        .await
+        .expect("list_agent_shells with agent_id=opencode");
+        assert_eq!(listed["data"][0]["id"], "sh_1");
+
+        // 2. Explicit `asid=oc-shell-ses` resolves the owning OpenCode manager automatically.
+        let Json(by_asid) = list_agent_shells(
+            State(state.clone()),
+            Query(AgentCatalogQuery {
+                directory: None,
+                agent_id: None,
+                asid: Some("oc-shell-ses".into()),
+            }),
+            device_headers(),
+        )
+        .await
+        .expect("list_agent_shells with asid=oc-shell-ses");
+        assert_eq!(by_asid["data"][0]["id"], "sh_1");
+
+        let Json(shell_info) = get_agent_shell(
+            State(state.clone()),
+            Path("sh_1".into()),
+            Query(AgentTargetQuery {
+                agent_id: None,
+                asid: Some("oc-shell-ses".into()),
+            }),
+            device_headers(),
+        )
+        .await
+        .expect("get_agent_shell with asid");
+        assert_eq!(shell_info["data"]["id"], "sh_1");
+
+        let Json(output) = get_agent_shell_output(
+            State(state.clone()),
+            Path("sh_1".into()),
+            Query(ShellOutputQuery {
+                cursor: Some(0),
+                limit: Some(50),
+                agent_id: Some("opencode".into()),
+                asid: None,
+            }),
+            device_headers(),
+        )
+        .await
+        .expect("get_agent_shell_output with agent_id");
+        assert_eq!(output["data"]["output"], "ok\n");
+
+        let Json(killed) = kill_agent_shell(
+            State(state.clone()),
+            Path("sh_1".into()),
+            Query(AgentTargetQuery {
+                agent_id: Some("opencode".into()),
+                asid: None,
+            }),
+            device_headers(),
+        )
+        .await
+        .expect("kill_agent_shell with agent_id");
+        assert_eq!(killed["data"]["killed"], true);
+        assert_eq!(killed["data"]["shell"]["status"], "stopped");
+
+        // 3. Legacy unparameterized request falls back to attached shell-capable OpenCode
+        //    instead of failing with 501 on primary Codex.
+        let Json(legacy) = list_agent_shells(
+            State(state.clone()),
+            Query(AgentCatalogQuery::default()),
+            device_headers(),
+        )
+        .await
+        .expect("legacy unparameterized list_agent_shells falls back to shell-capable agent");
+        assert_eq!(legacy["data"][0]["id"], "sh_1");
+
+        // 4. Explicitly asking for an agent without backgroundShells (`agent_id=codex`)
+        //    honestly returns 501 feature_unsupported.
+        let (status, err_body) = list_agent_shells(
+            State(state),
+            Query(AgentCatalogQuery {
+                directory: None,
+                agent_id: Some("codex".into()),
+                asid: None,
+            }),
+            device_headers(),
+        )
+        .await
+        .expect_err("codex does not support list_shells");
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(err_body.0["error"]["code"], "feature_unsupported");
+    }
+
+    #[tokio::test]
+    async fn scoped_worktree_routes_target_requested_agent_or_session_when_primary_differs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_str =
+            expand_directory_param(Some(&dir.path().to_string_lossy())).expect("expanded tempdir");
+        let opencode =
+            crate::test_support::FakeAgent::new("opencode").with_sessions(&[("oc-wt-ses", 1)]);
+        let codex = crate::test_support::FakeAgent::new("codex").with_sessions(&[("cx-wt-ses", 1)]);
+        let state = state_with(vec![opencode, codex]).await;
+        assert_eq!(
+            state.agent_runtime.manager().await.unwrap().agent().kind(),
+            "codex",
+            "codex outranks opencode in AGENT_PREFERENCE, matching production primary"
+        );
+
+        // 1. Explicit query `agent_id=opencode` routes `GET /api/agent-worktrees` to OpenCode.
+        let Json(listed) = list_agent_worktrees(
+            State(state.clone()),
+            Query(AgentWorktreesQuery {
+                directory: Some(dir_str.clone()),
+                agent_id: Some("opencode".into()),
+                asid: None,
+            }),
+            device_headers(),
+        )
+        .await
+        .expect("list_agent_worktrees with agent_id=opencode");
+        assert_eq!(listed["data"]["items"][0]["directory"], dir_str);
+
+        // 2. Explicit query `asid=oc-wt-ses` resolves the owning OpenCode manager automatically.
+        let Json(by_asid) = list_agent_worktrees(
+            State(state.clone()),
+            Query(AgentWorktreesQuery {
+                directory: Some(dir_str.clone()),
+                agent_id: None,
+                asid: Some("oc-wt-ses".into()),
+            }),
+            device_headers(),
+        )
+        .await
+        .expect("list_agent_worktrees with asid=oc-wt-ses");
+        assert_eq!(by_asid["data"]["items"][0]["directory"], dir_str);
+
+        // 3. Create, remove, and refresh accept either query parameters or body fields.
+        let Json(created) = create_agent_worktree(
+            State(state.clone()),
+            Query(AgentTargetQuery {
+                agent_id: None,
+                asid: Some("oc-wt-ses".into()),
+            }),
+            device_headers(),
+            Json(CreateWorktreeBody {
+                directory: Some(dir_str.clone()),
+                name: Some("feature-a".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("create_agent_worktree with query asid");
+        assert_eq!(
+            created["data"]["worktree"]["directory"],
+            format!("{dir_str}/feature-a")
+        );
+
+        let Json(removed) = remove_agent_worktree(
+            State(state.clone()),
+            Query(AgentTargetQuery::default()),
+            device_headers(),
+            Json(RemoveWorktreeBody {
+                directory: Some(dir_str.clone()),
+                worktree: format!("{dir_str}/feature-a"),
+                force: false,
+                agent_id: Some("opencode".into()),
+                asid: None,
+            }),
+        )
+        .await
+        .expect("remove_agent_worktree with body agent_id");
+        assert_eq!(removed["data"]["deleted"], true);
+
+        let Json(refreshed) = refresh_agent_worktrees(
+            State(state.clone()),
+            Query(AgentTargetQuery::default()),
+            device_headers(),
+            Some(Json(RefreshWorktreesBody {
+                directory: Some(dir_str.clone()),
+                agent_id: None,
+                asid: Some("oc-wt-ses".into()),
+            })),
+        )
+        .await
+        .expect("refresh_agent_worktrees with body asid");
+        assert_eq!(refreshed["data"]["refreshed"], true);
+
+        // 4. Legacy unparameterized request falls back to worktree-capable OpenCode.
+        let Json(legacy) = list_agent_worktrees(
+            State(state.clone()),
+            Query(AgentWorktreesQuery {
+                directory: Some(dir_str.clone()),
+                ..Default::default()
+            }),
+            device_headers(),
+        )
+        .await
+        .expect("legacy unparameterized list_agent_worktrees falls back to worktree-capable agent");
+        assert_eq!(legacy["data"]["items"][0]["directory"], dir_str);
+
+        // 5. Mismatched `agent_id` + `asid` returns 400 `agent_session_mismatch`.
+        let (mismatch_status, mismatch_body) = list_agent_worktrees(
+            State(state.clone()),
+            Query(AgentWorktreesQuery {
+                directory: Some(dir_str.clone()),
+                agent_id: Some("codex".into()),
+                asid: Some("oc-wt-ses".into()),
+            }),
+            device_headers(),
+        )
+        .await
+        .expect_err("mismatched agent_id and asid must fail");
+        assert_eq!(mismatch_status, StatusCode::BAD_REQUEST);
+        assert_eq!(mismatch_body.0["error"]["code"], "agent_session_mismatch");
+
+        // 6. Explicitly requesting an agent without worktree support returns 501.
+        let (status, err_body) = list_agent_worktrees(
+            State(state),
+            Query(AgentWorktreesQuery {
+                directory: Some(dir_str),
+                agent_id: Some("codex".into()),
+                asid: None,
+            }),
+            device_headers(),
+        )
+        .await
+        .expect_err("codex does not support list_worktrees");
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(err_body.0["error"]["code"], "feature_unsupported");
     }
 }
