@@ -514,8 +514,7 @@ async fn start_child_with_tracking(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command
-        .spawn()
+    let mut child = crate::platform::helpers::spawn_tokio_child(command)
         .map_err(|_| AgentError::NotAvailable("could not start private Codex app-server".into()))?;
     let mut tree = make_tree(child.id().expect("newly spawned child has a PID"));
     if !tree.tracking_reliable() {

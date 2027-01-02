@@ -532,6 +532,7 @@ mod tests {
                         text: "**Build succeeded**: all 42 checks passed.".into(),
                     },
                     seq: 1,
+                    created_ms: None,
                     updated_ms: 1,
                     ordinal: 0,
                     attachments: None,

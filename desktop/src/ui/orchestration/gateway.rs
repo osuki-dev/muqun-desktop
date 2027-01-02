@@ -2128,11 +2128,18 @@ fn on_session_switch_frame(s: &mut UiState, computer: &str, frame: &serde_json::
         return;
     }
     s.orchestration.intake.switches.insert(key.clone());
-    if let Some(on) = frame.get("enabled").and_then(|v| v.as_bool()) {
-        // The gateway's latest value, newer than any change of ours it has
-        // not taken.
-        mark_unsent(s, &key, asid, false);
-        store_session_switch(s, asid, on);
+    match frame.get("enabled") {
+        Some(serde_json::Value::Bool(on)) => {
+            // The gateway's latest value, newer than any change of ours it has
+            // not taken.
+            mark_unsent(s, &key, asid, false);
+            store_session_switch(s, asid, *on);
+        }
+        Some(serde_json::Value::Null) => {
+            mark_unsent(s, &key, asid, false);
+            super::prefs::clear_session_switch(s, asid);
+        }
+        _ => {}
     }
 }
 

@@ -1015,6 +1015,7 @@ mod tests {
             role: TimelineRole::Assistant,
             part: AgentPart::Tool(call),
             seq: 1,
+            created_ms: None,
             updated_ms: 0,
             ordinal: 0,
             attachments: None,

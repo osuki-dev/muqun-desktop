@@ -67,6 +67,7 @@ fn item(id: &str, role: TimelineRole, part: AgentPart) -> TimelineItem {
         role,
         part,
         seq: 0,
+        created_ms: None,
         updated_ms: 0,
         ordinal: 0,
         attachments: None,

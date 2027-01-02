@@ -150,22 +150,44 @@ async fn lead_busy(state: &AppState, run: &Run) -> bool {
         })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct SwitchBody {
-    enabled: bool,
+pub(crate) struct SwitchBody {
+    enabled: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for SwitchBody {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            enabled: Value,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let enabled = match raw.enabled {
+            Value::Bool(v) => Some(v),
+            Value::Null => None,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "enabled must be true, false, or null",
+                ))
+            }
+        };
+        Ok(Self { enabled })
+    }
 }
 
 /// The agent that owns session `asid`, as the start route finds the Lead of
 /// a session (`manager_for_session`): a session id is only unique within its
 /// agent, and the route does not name one.
-async fn session_owner(state: &AppState, asid: &str) -> Option<String> {
+pub(super) async fn session_owner(state: &AppState, asid: &str) -> Option<String> {
     let manager = state.agent_runtime.manager_for_session(asid).await?;
     Some(manager.agent().kind().to_owned())
 }
 
 /// No connected agent owns the session, so its switch cannot be told.
-fn session_not_found() -> (StatusCode, Json<Value>) {
+pub(super) fn session_not_found() -> (StatusCode, Json<Value>) {
     api_error(
         StatusCode::NOT_FOUND,
         "session_not_found",
@@ -218,9 +240,14 @@ pub(super) async fn write_session_switch(
     let agent = session_owner(&state, &asid)
         .await
         .ok_or_else(session_not_found)?;
-    let changed = settings::set_session_switch(&state.db, &agent, &asid, enabled, &caller)
-        .await
-        .map_err(internal)?;
+    let changed = match enabled {
+        Some(flag) => settings::set_session_switch(&state.db, &agent, &asid, flag, &caller)
+            .await
+            .map_err(internal)?,
+        None => settings::clear_session_switch(&state.db, &agent, &asid)
+            .await
+            .map_err(internal)?,
+    };
     if changed {
         let _ = state.orchestration_events.send(
             crate::orchestration::events::OrchestrationEvent::SessionSwitch {
@@ -229,7 +256,11 @@ pub(super) async fn write_session_switch(
             },
         );
     }
-    if changed || !enabled {
+    let effective_enabled = match enabled {
+        Some(flag) => flag,
+        None => settings::read(&state.db).await.map_err(internal)?.enabled,
+    };
+    if changed || !effective_enabled {
         let runs = store::list(&state.db).await.map_err(internal)?;
         for run in runs {
             if crate::orchestration::attention::finished(&run) {
@@ -238,7 +269,13 @@ pub(super) async fn write_session_switch(
             let bound = run.state.coder_asid.as_deref() == Some(asid.as_str())
                 || run.request.asid.as_deref() == Some(asid.as_str());
             if bound {
-                kernel::submit_later(&state, &run.id, Input::SessionSwitch { enabled });
+                kernel::submit_later(
+                    &state,
+                    &run.id,
+                    Input::SessionSwitch {
+                        enabled: effective_enabled,
+                    },
+                );
             }
         }
     }

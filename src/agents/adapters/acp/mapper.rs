@@ -743,6 +743,11 @@ pub(crate) struct Projection {
     todo_tool_ids: HashSet<String>,
     permission_contexts: HashMap<String, Value>,
     permission_turn_active: bool,
+    /// True while replaying native history (`session/load` or offline store
+    /// projection) so historical rows without an explicit agent timestamp keep
+    /// `created_ms: None` instead of substituting `now_ms()`.
+    replaying: bool,
+    pending_timestamp_ms: Option<u64>,
 }
 
 impl Default for Projection {
@@ -753,6 +758,39 @@ impl Default for Projection {
 impl Projection {
     pub fn new(require_message_id: bool) -> Self {
         Self::with_retention(require_message_id, MAX_RETAINED_ROWS, MAX_RETAINED_BYTES)
+    }
+
+    pub fn new_replay(require_message_id: bool) -> Self {
+        let mut p = Self::new(require_message_id);
+        p.replaying = true;
+        p
+    }
+
+    pub fn set_replaying(&mut self, replaying: bool) {
+        self.replaying = replaying;
+    }
+
+    /// Backfill `created_ms` (and `updated_ms`) from native transcript rows
+    /// that share the same projected row `id` when `session/load` omitted
+    /// timestamps.
+    pub fn backfill_timestamps(&mut self, native_items: &[TimelineItem]) {
+        let mut by_id: HashMap<&str, (u64, u64)> = HashMap::new();
+        for item in native_items {
+            if let Some(created) = item.created_ms.filter(|&t| t > 0) {
+                by_id.insert(item.id.as_str(), (created, item.updated_ms.max(created)));
+            }
+        }
+        if by_id.is_empty() {
+            return;
+        }
+        for row in self.rows.values_mut() {
+            if row.created_ms.is_none() {
+                if let Some(&(created, updated)) = by_id.get(row.id.as_str()) {
+                    row.created_ms = Some(created);
+                    row.updated_ms = updated;
+                }
+            }
+        }
     }
 
     pub(crate) fn with_retention(
@@ -782,6 +820,8 @@ impl Projection {
             todo_tool_ids: HashSet::new(),
             permission_contexts: HashMap::new(),
             permission_turn_active: false,
+            replaying: false,
+            pending_timestamp_ms: None,
         }
     }
 
@@ -1035,8 +1075,15 @@ impl Projection {
         };
         // Keep attachments already bound to this row when a later chunk only
         // refreshes the text (Cursor may rewrite photos as `[Image #N]`).
-        let attachments =
-            attachments.or_else(|| self.rows.get(&id).and_then(|row| row.attachments.clone()));
+        let existing = self.rows.get(&id);
+        let attachments = attachments.or_else(|| existing.and_then(|row| row.attachments.clone()));
+        let now = now_ms();
+        let explicit_ts = self.pending_timestamp_ms.filter(|&t| t > 0);
+        let created_ms = existing
+            .and_then(|row| row.created_ms)
+            .or(explicit_ts)
+            .or_else(|| (!self.replaying).then_some(now));
+        let updated_ms = explicit_ts.unwrap_or(now);
         self.retained_bytes += row_bytes(&part);
         let row = TimelineItem {
             id: id.clone(),
@@ -1044,7 +1091,8 @@ impl Projection {
             role,
             part,
             seq: ordinal,
-            updated_ms: now_ms(),
+            created_ms,
+            updated_ms,
             ordinal,
             attachments,
             image_assets: None,
@@ -1074,6 +1122,13 @@ impl Projection {
     }
 
     pub fn update(&mut self, update: &Value) -> Result<Option<TimelineItem>, AgentError> {
+        self.pending_timestamp_ms = extract_update_timestamp_ms(update);
+        let result = self.update_inner(update);
+        self.pending_timestamp_ms = None;
+        result
+    }
+
+    fn update_inner(&mut self, update: &Value) -> Result<Option<TimelineItem>, AgentError> {
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
         match kind {
             "notice" => {
@@ -1447,6 +1502,40 @@ impl Projection {
         rows.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         rows
     }
+}
+
+fn parse_timestamp_value_ms(val: &Value) -> Option<u64> {
+    if let Some(ms) = val.as_u64() {
+        return (ms > 0).then_some(ms);
+    }
+    if let Some(raw) = val.as_str() {
+        let trimmed = raw.trim();
+        if let Ok(ms) = trimmed.parse::<u64>() {
+            return (ms > 0).then_some(ms);
+        }
+        if let Some(ms) = crate::agents::adapters::t3::client::ms_from_iso(trimmed) {
+            return (ms > 0).then_some(ms);
+        }
+    }
+    None
+}
+
+fn extract_update_timestamp_ms(update: &Value) -> Option<u64> {
+    update
+        .get("timestamp")
+        .and_then(parse_timestamp_value_ms)
+        .or_else(|| update.get("createdAt").and_then(parse_timestamp_value_ms))
+        .or_else(|| update.get("created_ms").and_then(parse_timestamp_value_ms))
+        .or_else(|| {
+            update
+                .pointer("/_meta/timestamp")
+                .and_then(parse_timestamp_value_ms)
+        })
+        .or_else(|| {
+            update
+                .pointer("/_meta/createdAt")
+                .and_then(parse_timestamp_value_ms)
+        })
 }
 
 #[cfg(test)]
@@ -2229,5 +2318,58 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(!projection.rows.contains_key("acp-tool:tc-1"));
+    }
+
+    #[test]
+    fn replay_projection_preserves_native_timestamps_and_omits_created_ms_when_absent() {
+        let mut replay = Projection::new_replay(true);
+        let untimed = replay
+            .update(&json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "m-old",
+                "content": { "type": "text", "text": "Three days ago" }
+            }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            untimed.created_ms, None,
+            "replayed historical items without agent timestamps must never fabricate created_ms"
+        );
+
+        let timed = replay
+            .update(&json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m-timed",
+                "timestamp": "2026-12-30T10:15:30.500Z",
+                "content": { "type": "text", "text": "Hello " }
+            }))
+            .unwrap()
+            .unwrap();
+        let expected_ms =
+            crate::agents::adapters::t3::client::ms_from_iso("2026-12-30T10:15:30.500Z").unwrap();
+        assert_eq!(timed.created_ms, Some(expected_ms));
+        assert_eq!(timed.updated_ms, expected_ms);
+
+        // Switching to live mode records `created_ms` on first observation and
+        // preserves it across subsequent streaming chunks.
+        replay.set_replaying(false);
+        let live_first = replay
+            .update(&json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m-live",
+                "content": { "type": "text", "text": "Part 1" }
+            }))
+            .unwrap()
+            .unwrap();
+        let first_created = live_first.created_ms.expect("live row gets created_ms");
+        let live_second = replay
+            .update(&json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m-live",
+                "content": { "type": "text", "text": " + Part 2" }
+            }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(live_second.created_ms, Some(first_created));
     }
 }

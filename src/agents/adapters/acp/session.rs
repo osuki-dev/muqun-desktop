@@ -134,6 +134,11 @@ pub(crate) fn extract_unexpected_cancel_rpc_reason(value: &Value) -> Option<Stri
     pick_from(value).or_else(|| value.get("_meta").and_then(pick_from))
 }
 
+pub(crate) fn is_signal_like_exit_detail(detail: &str) -> bool {
+    let trimmed = detail.trim();
+    trimmed.starts_with("signal=") || matches!(trimmed, "code=129" | "code=130" | "code=143")
+}
+
 pub(crate) fn format_unexpected_cancel_diagnostics(
     rpc_reason: Option<&str>,
     stderr_hint: Option<&str>,
@@ -148,7 +153,11 @@ pub(crate) fn format_unexpected_cancel_diagnostics(
         parts.push(format!("stderr_hint={hint}"));
     }
     if let Some(stop) = stop_reason.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(format!("transport={stop}"));
+        if AcpClient::is_gateway_initiated_stop(stop) {
+            parts.push(format!("gateway_stop={stop}"));
+        } else {
+            parts.push(format!("transport={stop}"));
+        }
     }
     if let Some(exit) = exit_detail.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("exit={exit}"));
@@ -1971,7 +1980,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         // A read needs none of the Gateway's tools.
         let params = json!({ "cwd": directory, "sessionId": id, "mcpServers": [] });
-        let mut projection = Projection::new(P::REQUIRE_MESSAGE_ID);
+        let mut projection = Projection::new_replay(P::REQUIRE_MESSAGE_ID);
         let result = async {
             let request = client
                 .start_request("session/load", params)
@@ -4172,7 +4181,11 @@ impl<P: AcpProvider> AcpDriver<P> {
             .map_err(AgentError::RequestFailed)?;
         let response = request.wait_with_timeout(RPC_TIMEOUT);
         tokio::pin!(response);
-        let mut projection = Projection::new(P::REQUIRE_MESSAGE_ID);
+        let mut projection = if acp_id.is_some() {
+            Projection::new_replay(P::REQUIRE_MESSAGE_ID)
+        } else {
+            Projection::new(P::REQUIRE_MESSAGE_ID)
+        };
         let mut deferred = Vec::new();
         let mut deferred_bytes: usize = 0;
         // Drain as the full load replays, instead of leaving the bounded transport
@@ -4315,6 +4328,19 @@ impl<P: AcpProvider> AcpDriver<P> {
                 return Err(error);
             }
         }
+        if !new_session
+            && P::LIVE_TIMELINE
+            && state
+                .projection
+                .rows
+                .values()
+                .any(|row| row.created_ms.is_none())
+        {
+            if let Ok(native_items) = P::live_timeline(directory, &native_id, &self.stop).await {
+                state.projection.backfill_timestamps(&native_items);
+            }
+        }
+        state.projection.set_replaying(false);
         if state.projection.elided() > 0 {
             tracing::info!(
                 session = %id,
@@ -6469,6 +6495,8 @@ impl<P: AcpProvider> AcpDriver<P> {
             usage_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut dormant_kind = DormantKind::Unexpected;
             let mut ended = "idle ACP session released its process";
+            let mut recycled_after_unexpected_cancel = false;
+            let mut gateway_stopped_before_recycle = false;
             loop {
                 tokio::select! {
                     biased;
@@ -6595,17 +6623,55 @@ impl<P: AcpProvider> AcpDriver<P> {
                                                 "429 rate limit exceeded",
                                             );
                                         }
-                                        tracing::warn!(
-                                            provider = P::KIND,
-                                            session = %asid,
-                                            pid = ?session.client.process_id(),
-                                            client_stop_reason = ?stop_reason,
-                                            exit_detail = ?exit_detail,
-                                            stderr_hint = ?stderr_hint,
-                                            rpc_reason = ?rpc_reason,
-                                            interrupt_source = "native_unrequested",
-                                            "ACP session returned stopReason=cancelled without a Gateway interrupt request"
-                                        );
+                                        let gateway_initiated = stop_reason
+                                            .is_some_and(AcpClient::is_gateway_initiated_stop);
+                                        let signal_terminated = exit_detail
+                                            .as_deref()
+                                            .is_some_and(is_signal_like_exit_detail);
+                                        let interrupt_source = if gateway_initiated {
+                                            "gateway_transport_stop"
+                                        } else if signal_terminated {
+                                            "external_signal"
+                                        } else {
+                                            "native_unrequested"
+                                        };
+                                        if gateway_initiated {
+                                            tracing::warn!(
+                                                provider = P::KIND,
+                                                session = %asid,
+                                                pid = ?session.client.process_id(),
+                                                client_stop_reason = ?stop_reason,
+                                                exit_detail = ?exit_detail,
+                                                stderr_hint = ?stderr_hint,
+                                                rpc_reason = ?rpc_reason,
+                                                interrupt_source,
+                                                "ACP session returned stopReason=cancelled after Gateway stopped client transport"
+                                            );
+                                        } else if signal_terminated {
+                                            tracing::warn!(
+                                                provider = P::KIND,
+                                                session = %asid,
+                                                pid = ?session.client.process_id(),
+                                                client_stop_reason = ?stop_reason,
+                                                exit_detail = ?exit_detail,
+                                                stderr_hint = ?stderr_hint,
+                                                rpc_reason = ?rpc_reason,
+                                                interrupt_source,
+                                                "ACP session returned stopReason=cancelled on process signal termination"
+                                            );
+                                        } else {
+                                            tracing::warn!(
+                                                provider = P::KIND,
+                                                session = %asid,
+                                                pid = ?session.client.process_id(),
+                                                client_stop_reason = ?stop_reason,
+                                                exit_detail = ?exit_detail,
+                                                stderr_hint = ?stderr_hint,
+                                                rpc_reason = ?rpc_reason,
+                                                interrupt_source,
+                                                "ACP session returned stopReason=cancelled without a Gateway interrupt request"
+                                            );
+                                        }
                                         let detail_summary = format_unexpected_cancel_diagnostics(
                                             rpc_reason.as_deref(),
                                             stderr_hint,
@@ -6617,14 +6683,22 @@ impl<P: AcpProvider> AcpDriver<P> {
                                             Some("rate_limited_429" | "quota_exhausted")
                                         )
                                         .then_some(429);
+                                        let message = if gateway_initiated {
+                                            format!(
+                                                "{} ended its turn with stopReason=cancelled after Muqun stopped the ACP transport ({detail_summary})",
+                                                P::LABEL
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} ended its turn with stopReason=cancelled without a stop request from Muqun ({detail_summary})",
+                                                P::LABEL
+                                            )
+                                        };
                                         (
                                             AgentSessionStatus::Failed,
                                             Some(AgentErrorInfo {
                                                 name: "AcpUnexpectedCancel".into(),
-                                                message: format!(
-                                                    "{} ended its turn with stopReason=cancelled without a stop request from Muqun ({detail_summary})",
-                                                    P::LABEL
-                                                ),
+                                                message,
                                                 status: quota_status,
                                                 retry_after_ms: None,
                                             }),
@@ -6716,10 +6790,15 @@ impl<P: AcpProvider> AcpDriver<P> {
                             session.busy.store(false, Ordering::Release);
                             if unexpected_cancel && P::RECYCLE_ON_UNEXPECTED_CANCEL {
                                 drop(gate);
+                                gateway_stopped_before_recycle = session
+                                    .client
+                                    .stop_reason()
+                                    .is_some_and(AcpClient::is_gateway_initiated_stop);
                                 let _ = session
                                     .client
                                     .wait_for_exit(Duration::from_millis(2200))
                                     .await;
+                                recycled_after_unexpected_cancel = true;
                                 (dormant_kind, ended) = (
                                     DormantKind::Parked,
                                     "ACP session process recycled after unrequested native cancel",
@@ -6812,7 +6891,22 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             match dormant_kind {
                 DormantKind::Parked => {
-                    if let Some(exit_detail) = session.client.exit_detail() {
+                    let exit_detail = session.client.exit_detail();
+                    let ended = if recycled_after_unexpected_cancel {
+                        if gateway_stopped_before_recycle {
+                            "ACP session process recycled after Gateway transport stop"
+                        } else if exit_detail
+                            .as_deref()
+                            .is_some_and(is_signal_like_exit_detail)
+                        {
+                            "ACP session process recycled after signal-terminated cancel"
+                        } else {
+                            ended
+                        }
+                    } else {
+                        ended
+                    };
+                    if let Some(exit_detail) = exit_detail {
                         tracing::info!(
                             provider = P::KIND,
                             session = %id,

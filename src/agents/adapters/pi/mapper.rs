@@ -379,6 +379,7 @@ fn item(
         role,
         part,
         seq: 0,
+        created_ms: (updated_ms > 0).then_some(updated_ms),
         updated_ms,
         ordinal,
         attachments: None,

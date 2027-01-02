@@ -359,6 +359,13 @@ impl EventContext {
         revision: DeliveredInputRevision,
         message: Result<Value, AgentError>,
     ) {
+        if let Ok(ref msg) = message {
+            if mapper::is_hidden_synthetic_message(msg) {
+                self.commit_delivered_input(asid, inbox_id, revision, Vec::new())
+                    .await;
+                return;
+            }
+        }
         let items = message
             .ok()
             .map(|message| mapper::map_message(&message, &asid))
@@ -1735,6 +1742,13 @@ impl AgentManager {
                 } else {
                     None
                 };
+                if event_type == "session.inbox.enqueued"
+                    && item
+                        .as_ref()
+                        .is_some_and(mapper::is_hidden_synthetic_inbox_item)
+                {
+                    return;
+                }
                 let (seq, items) = ctx.mirror.upsert_inbox_item(&asid, inbox_id, item).await;
                 ctx.emit(AgentDomainEvent::InboxChanged { asid, items, seq });
             }
@@ -1921,6 +1935,10 @@ impl AgentManager {
             .and_then(Value::as_str)
             .unwrap_or("running")
             .to_string();
+        let created_ms = info
+            .pointer("/time/started")
+            .and_then(Value::as_u64)
+            .filter(|&t| t > 0);
         let updated_ms = info
             .pointer("/time/completed")
             .or_else(|| info.pointer("/time/started"))
@@ -1941,6 +1959,7 @@ impl AgentManager {
                 truncated: false,
             },
             seq: 0,
+            created_ms,
             updated_ms,
             ordinal: 0,
             attachments: None,

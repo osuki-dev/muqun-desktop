@@ -10890,6 +10890,7 @@ mod tests {
                 surfaced: vec![],
             }),
             seq: 1,
+            created_ms: None,
             updated_ms: 1,
             ordinal: 0,
             attachments: None,

@@ -532,6 +532,9 @@ pub fn timeline(thread_id: &str, projection: &Value, seq: u64) -> Vec<TimelineIt
             part,
             seq,
             ordinal: 0,
+            created_ms: string(item, "createdAt")
+                .and_then(ms_from_iso)
+                .filter(|&t| t > 0),
             updated_ms: string(item, "updatedAt").and_then(ms_from_iso).unwrap_or(0),
             attachments: None,
             image_assets: None,

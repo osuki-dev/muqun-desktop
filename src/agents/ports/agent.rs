@@ -78,6 +78,13 @@ pub enum AgentError {
     /// An interrupt found no turn running in the session: nothing to stop.
     /// Not a refusal -- the session is idle.
     NothingToInterrupt(String),
+    /// Structured client-facing HTTP status, error code, and human-readable
+    /// sentence mapped from an upstream agent's structured error response.
+    Classified {
+        status: u16,
+        code: String,
+        message: String,
+    },
 }
 
 impl fmt::Display for AgentError {
@@ -103,6 +110,7 @@ impl fmt::Display for AgentError {
                 f,
                 "Native interaction is unavailable; use the current terminal binding when provided"
             ),
+            Self::Classified { message, .. } => f.write_str(message),
         }
     }
 }
@@ -1205,21 +1213,39 @@ pub trait AgentPort: Send + Sync {
         Box::pin(async { Err(AgentError::Unsupported("list_shells".into())) })
     }
 
-    fn get_shell<'a>(&'a self, _shell_id: &'a str) -> AgentFuture<'a, serde_json::Value> {
+    fn get_shell<'a>(
+        &'a self,
+        _shell_id: &'a str,
+        _directory: Option<&'a str>,
+    ) -> AgentFuture<'a, serde_json::Value> {
         Box::pin(async { Err(AgentError::Unsupported("get_shell".into())) })
     }
 
     fn get_shell_output<'a>(
         &'a self,
         _shell_id: &'a str,
+        _directory: Option<&'a str>,
         _cursor: Option<u64>,
         _limit: Option<usize>,
     ) -> AgentFuture<'a, serde_json::Value> {
         Box::pin(async { Err(AgentError::Unsupported("get_shell_output".into())) })
     }
 
-    fn kill_shell<'a>(&'a self, _shell_id: &'a str) -> AgentFuture<'a, serde_json::Value> {
+    fn kill_shell<'a>(
+        &'a self,
+        _shell_id: &'a str,
+        _directory: Option<&'a str>,
+    ) -> AgentFuture<'a, serde_json::Value> {
         Box::pin(async { Err(AgentError::Unsupported("kill_shell".into())) })
+    }
+
+    fn kill_shell_for_session<'a>(
+        &'a self,
+        shell_id: &'a str,
+        directory: Option<&'a str>,
+        _session_id: Option<&'a str>,
+    ) -> AgentFuture<'a, serde_json::Value> {
+        self.kill_shell(shell_id, directory)
     }
 
     /// Inbox operations

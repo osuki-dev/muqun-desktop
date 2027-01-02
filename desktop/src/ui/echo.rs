@@ -666,6 +666,7 @@ mod tests {
             role: TimelineRole::User,
             part: AgentPart::Text { text: text.into() },
             seq: 0,
+            created_ms: None,
             updated_ms: 0,
             ordinal: 0,
             attachments: None,

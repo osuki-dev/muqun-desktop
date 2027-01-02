@@ -133,8 +133,26 @@ impl OpencodeClient {
     }
 
     pub async fn delete(&self, path: &str) -> Result<Value, AgentError> {
+        self.delete_with_query(path, &[]).await
+    }
+
+    pub async fn delete_with_query(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+    ) -> Result<Value, AgentError> {
         let url = format!("{}{path}", self.endpoint.url);
-        let req = self.authed_req(self.http.delete(&url));
+        let req = self.authed_req(self.http.delete(&url).query(query));
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| AgentError::Network(e.to_string()))?;
+        self.handle_resp(resp, "DELETE", path).await
+    }
+
+    pub async fn delete_json(&self, path: &str, body: &Value) -> Result<Value, AgentError> {
+        let url = format!("{}{path}", self.endpoint.url);
+        let req = self.authed_req(self.http.delete(&url).json(body));
         let resp = req
             .send()
             .await
@@ -251,6 +269,27 @@ impl OpencodeClient {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// `GET /api/project?archived=true` (OpenCode 2.5+), falling back to
+    /// `GET /api/project` on older servers that do not declare `archived`.
+    pub async fn list_projects_including_archived(&self) -> Result<Vec<Value>, AgentError> {
+        match self.get("/api/project", &[("archived", "true")]).await {
+            Ok(res) => {
+                if let Some(arr) = res.as_array() {
+                    return Ok(arr.clone());
+                }
+                Ok(res
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default())
+            }
+            Err(AgentError::RequestFailed(msg)) if msg.starts_with("HTTP 400") => {
+                self.list_projects().await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// `GET /api/session`. Unlike the catalog endpoints this one takes a flat
@@ -696,14 +735,76 @@ impl OpencodeClient {
     // Worktrees
     // -----------------------------------------------------------------
 
-    /// `GET /api/worktree`: the project's worktree inventory, discovered
-    /// through the location's strategies.
-    ///
-    /// Answers a bare `Worktree.Directory[]`, not the `{data: …}` envelope the
-    /// catalog endpoints use -- checked against 2.0.1, which returns
-    /// `[{"directory": "/repo"}, {"directory": "…/probe", "strategy": "git"}]`.
-    /// The project's own root is in the list and is the one without a
-    /// `strategy`: it is not a worktree OpenCode made and cannot be removed.
+    /// OpenCode 2.5+ `GET /api/worktree?projectID=...`.
+    pub async fn list_worktrees_by_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<Value>, AgentError> {
+        let res = self
+            .get("/api/worktree", &[("projectID", project_id)])
+            .await?;
+        if let Some(arr) = res.as_array() {
+            return Ok(arr.clone());
+        }
+        Ok(res
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// OpenCode 2.5+ `POST /api/worktree` (`Worktree.CreateInput`:
+    /// `{projectID, name?, branch?, from?, directory?}`).
+    pub async fn create_worktree_by_project(
+        &self,
+        project_id: &str,
+        input: &Value,
+    ) -> Result<Value, AgentError> {
+        let mut payload = json!({ "projectID": project_id });
+        if let Some(obj) = input.as_object() {
+            for key in ["name", "branch", "from"] {
+                if let Some(val) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    payload[key] = json!(val);
+                }
+            }
+        }
+        self.post("/api/worktree", &payload).await
+    }
+
+    /// OpenCode 2.5+ `DELETE /api/worktree` (`Worktree.RemoveInput`:
+    /// `{projectID, directory, force}`).
+    pub async fn remove_worktree_by_project(
+        &self,
+        project_id: &str,
+        worktree_directory: &str,
+        force: bool,
+    ) -> Result<Value, AgentError> {
+        self.delete_json(
+            "/api/worktree",
+            &json!({
+                "projectID": project_id,
+                "directory": worktree_directory,
+                "force": force,
+            }),
+        )
+        .await
+    }
+
+    /// OpenCode 2.5+ `POST /api/worktree/refresh` (`{projectID}`).
+    pub async fn refresh_worktrees_by_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Value, AgentError> {
+        self.post("/api/worktree/refresh", &json!({ "projectID": project_id }))
+            .await
+    }
+
+    /// Legacy OpenCode 2.0.x `GET /api/worktree` scoped by `location[directory]`.
     pub async fn list_worktrees(&self, directory: Option<&str>) -> Result<Vec<Value>, AgentError> {
         let res = self
             .get("/api/worktree", &location_query(directory))
@@ -1039,7 +1140,10 @@ impl OpencodeClient {
             .get("data")
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| !super::mapper::is_hidden_synthetic_inbox_item(item))
+            .collect())
     }
 
     pub async fn cancel_inbox_item(
@@ -1193,18 +1297,28 @@ impl OpencodeClient {
             .unwrap_or_default())
     }
 
-    pub async fn get_shell(&self, shell_id: &str) -> Result<Value, AgentError> {
-        let res = self.get_plain(&format!("/api/shell/{shell_id}")).await?;
+    pub async fn get_shell(
+        &self,
+        shell_id: &str,
+        directory: Option<&str>,
+    ) -> Result<Value, AgentError> {
+        let res = self
+            .get(
+                &format!("/api/shell/{shell_id}"),
+                &location_query(directory),
+            )
+            .await?;
         Ok(res.get("data").cloned().unwrap_or(res))
     }
 
     pub async fn get_shell_output(
         &self,
         shell_id: &str,
+        directory: Option<&str>,
         cursor: Option<u64>,
         limit: Option<usize>,
     ) -> Result<Value, AgentError> {
-        let mut query: Vec<(String, String)> = Vec::new();
+        let mut query = location_query(directory);
         if let Some(c) = cursor {
             query.push(("cursor".to_string(), c.to_string()));
         }
@@ -1218,49 +1332,356 @@ impl OpencodeClient {
     }
 
     /// Stop a background shell and return its final state.
+    pub async fn kill_shell(
+        &self,
+        shell_id: &str,
+        directory: Option<&str>,
+    ) -> Result<Value, AgentError> {
+        self.kill_shell_with_options(
+            shell_id,
+            directory,
+            ShellKillOptions {
+                session_id: None,
+                notify_user_stop: true,
+            },
+        )
+        .await
+    }
+
+    async fn find_running_shell_job(&self, shell_id: &str) -> Option<Value> {
+        let res = self
+            .get(
+                "/api/experimental/job",
+                &[("kind", "shell"), ("status", "running")],
+            )
+            .await
+            .ok()?;
+        let items = res
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| res.as_array())?;
+        items
+            .iter()
+            .find(|job| {
+                job.get("shellID").and_then(Value::as_str) == Some(shell_id)
+                    || job.get("id").and_then(Value::as_str) == Some(shell_id)
+            })
+            .cloned()
+    }
+
+    async fn cancel_background_job(&self, job_id: &str) -> bool {
+        self.post(
+            &format!("/api/experimental/job/{job_id}/cancel"),
+            &json!({}),
+        )
+        .await
+        .is_ok()
+    }
+
+    async fn send_hidden_shell_stop_notice(
+        &self,
+        session_id: &str,
+        shell_id: &str,
+        command: Option<&str>,
+    ) -> Result<(), AgentError> {
+        self.post(
+            &format!("/api/session/{session_id}/synthetic"),
+            &json!({
+                "text": format_user_stopped_shell_notice(shell_id, command),
+                "description": "Background command stopped by user",
+                "metadata": {
+                    "source": super::mapper::HIDDEN_SHELL_STOP_SOURCE,
+                    "shellID": shell_id,
+                    "hidden": true,
+                },
+                "delivery": "steer",
+                "resume": false,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Stop a background shell with caller context.
     ///
-    /// OpenCode's `DELETE` answers 204 yet leaves a reparented child running,
-    /// so when the shell is still `running` afterwards the Gateway signals
-    /// the verified pid itself: SIGTERM, then SIGKILL after 2 s. A shell
-    /// OpenCode has already dropped comes back as `{"id", "status": "gone"}`.
-    /// If it still runs, the error names the pid.
-    pub async fn kill_shell(&self, shell_id: &str) -> Result<Value, AgentError> {
-        self.delete(&format!("/api/shell/{shell_id}")).await?;
-        let mut shell = match self.get_shell(shell_id).await {
-            Ok(s) => s,
-            Err(_) => return Ok(json!({ "id": shell_id, "status": "gone" })),
-        };
+    /// In OpenCode 2.5+, agent-started background commands are backed by an
+    /// active `Job` (`GET /api/experimental/job?kind=shell&status=running`).
+    /// Calling `DELETE /api/shell/{id}` (`Shell.remove`) directly while that
+    /// job runs deletes the shell record out from under the job watcher, which
+    /// reports `state="error"` with `Shell.NotFoundError` to the model and
+    /// prompts the model to retry or spawn detached processes.
+    ///
+    /// We therefore:
+    /// 1. Pre-stage a hidden `steer` synthetic reminder (`resume: false`) on
+    ///    the owning session when `opts.notify_user_stop` is set so the model
+    ///    learns the user intentionally stopped the command and must not
+    ///    restart it.
+    /// 2. Cancel the background job via `POST /api/experimental/job/{id}/cancel`
+    ///    when one exists (so OpenCode stops the shell with `state="cancelled"`
+    ///    instead of `Shell.NotFoundError`), falling back to location-scoped
+    ///    `DELETE /api/shell/{id}` otherwise.
+    /// 3. Verify OS process termination (`SIGTERM` -> `SIGKILL` against the
+    ///    verified child / dedicated process group) and ensure no stale
+    ///    `running` record remains.
+    pub async fn kill_shell_with_options(
+        &self,
+        shell_id: &str,
+        directory: Option<&str>,
+        opts: ShellKillOptions<'_>,
+    ) -> Result<Value, AgentError> {
         let service_pid = self.endpoint.pid;
-        let decide = |shell: &Value| {
-            let info = shell_kill::shell_pid(shell).and_then(shell_kill::read_proc_info);
-            shell_kill::should_force_kill(shell, service_pid, info.as_ref())
+        let before = match self.get_shell(shell_id, directory).await {
+            Ok(s) => Some(s),
+            Err(err) if is_not_found_error(&err) => None,
+            Err(err) => return Err(err),
         };
-        let Some(pid) = shell_kill::shell_pid(&shell) else {
-            return Ok(shell);
-        };
-        if decide(&shell).is_none() {
-            return if shell_kill::is_running(&shell) {
-                Err(AgentError::RequestFailed(format!(
-                    "shell {shell_id} is still running; pid {pid} is not a child of OpenCode, so the Gateway left it alone"
-                )))
+        let running_job = self.find_running_shell_job(shell_id).await;
+        let pre_target = before.as_ref().and_then(|shell| {
+            let pid = shell_kill::shell_pid(shell)?;
+            let proc_info = shell_kill::read_proc_info(pid);
+            let verified =
+                shell_kill::should_force_kill(shell, service_pid, proc_info.as_ref()).is_some();
+            let pgid = if verified {
+                proc_info.as_ref().and_then(|info| {
+                    shell_kill::dedicated_process_group(pid, service_pid, info.ppid)
+                })
             } else {
-                Ok(shell)
+                None
             };
+            let start_token = proc_info.as_ref().and_then(|info| info.start_token);
+            Some((pid, start_token, verified, pgid))
+        });
+
+        let was_active =
+            running_job.is_some() || before.as_ref().is_some_and(shell_kill::is_running);
+        let owning_session_id = running_job
+            .as_ref()
+            .and_then(|job| job.get("sessionID").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| before.as_ref().and_then(shell_kill::shell_session_id))
+            .or_else(|| opts.session_id.map(str::trim).filter(|s| !s.is_empty()));
+        let command = before
+            .as_ref()
+            .and_then(|s| s.get("command").and_then(Value::as_str))
+            .or_else(|| {
+                running_job
+                    .as_ref()
+                    .and_then(|job| job.get("command").and_then(Value::as_str))
+            });
+
+        if opts.notify_user_stop && was_active {
+            if let Some(sid) = owning_session_id {
+                if let Err(err) = self
+                    .send_hidden_shell_stop_notice(sid, shell_id, command)
+                    .await
+                {
+                    tracing::debug!(
+                        session_id = sid,
+                        shell_id,
+                        %err,
+                        "opencode user-stop synthetic notice skipped"
+                    );
+                }
+            }
         }
+
+        let cancelled_via_job = if let Some(ref job) = running_job {
+            let job_id = job
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(shell_id);
+            self.cancel_background_job(job_id).await
+        } else {
+            false
+        };
+
+        if !cancelled_via_job {
+            self.delete_with_query(
+                &format!("/api/shell/{shell_id}"),
+                &location_query(directory),
+            )
+            .await?;
+        }
+
+        let read_after = || async {
+            match self.get_shell(shell_id, directory).await {
+                Ok(s) => Ok(Some(s)),
+                Err(err) if is_not_found_error(&err) => Ok(None),
+                Err(err) => Err(err),
+            }
+        };
+
+        let mut after = read_after().await?;
+        let candidate_shell = after
+            .as_ref()
+            .filter(|s| shell_kill::shell_pid(s).is_some())
+            .or(before.as_ref())
+            .cloned();
+        let Some(pid) = pre_target
+            .map(|(pid, _, _, _)| pid)
+            .or_else(|| candidate_shell.as_ref().and_then(shell_kill::shell_pid))
+        else {
+            if cancelled_via_job && after.as_ref().is_some_and(shell_kill::is_running) {
+                let _ = self
+                    .delete_with_query(
+                        &format!("/api/shell/{shell_id}"),
+                        &location_query(directory),
+                    )
+                    .await;
+                after = read_after().await?;
+            }
+            if let Some(s) = after {
+                if shell_kill::is_running(&s) {
+                    return Err(AgentError::RequestFailed(format!(
+                        "shell {shell_id} is still reported as running without a pid"
+                    )));
+                }
+                return Ok(s);
+            }
+            return Ok(json!({ "id": shell_id, "status": "gone" }));
+        };
+
+        let mut expected_start = pre_target.and_then(|(_, tok, _, _)| tok);
+        let mut verified = pre_target.is_some_and(|(_, _, v, _)| v);
+        let mut dedicated_pgid = pre_target.and_then(|(_, _, _, pg)| pg);
+
+        if !verified {
+            let probe = running_probe(shell_id, pid, candidate_shell.as_ref());
+            let info = shell_kill::read_proc_info(pid);
+            if shell_kill::should_force_kill(&probe, service_pid, info.as_ref()).is_some() {
+                verified = true;
+                if expected_start.is_none() {
+                    expected_start = info.as_ref().and_then(|i| i.start_token);
+                }
+                if dedicated_pgid.is_none() {
+                    dedicated_pgid = info.as_ref().and_then(|i| {
+                        shell_kill::dedicated_process_group(pid, service_pid, i.ppid)
+                    });
+                }
+            }
+        }
+
+        // Fast path: give OpenCode's own `Shell.stop` / `terminatePipe` a brief
+        // moment to reap the child before sending duplicate signals.
+        for attempt in 0..4 {
+            let proc_alive = shell_kill::same_process_alive(pid, expected_start);
+            let record_running = after.as_ref().is_some_and(shell_kill::is_running);
+            if !proc_alive && !record_running {
+                return Ok(after.unwrap_or_else(|| json!({ "id": shell_id, "status": "gone" })));
+            }
+            if !proc_alive && !verified {
+                break;
+            }
+            if attempt < 3 {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                after = read_after().await?;
+            }
+        }
+
+        let proc_alive = shell_kill::same_process_alive(pid, expected_start);
+        if !proc_alive {
+            if cancelled_via_job && after.as_ref().is_some_and(shell_kill::is_running) {
+                let _ = self
+                    .delete_with_query(
+                        &format!("/api/shell/{shell_id}"),
+                        &location_query(directory),
+                    )
+                    .await;
+                after = read_after().await?;
+            }
+            if let Some(s) = after {
+                if !shell_kill::is_running(&s) {
+                    return Ok(s);
+                }
+                // Record lags behind an already-exited OS process on non-procfs platforms
+                // (or right as OpenCode observes the exit). On Linux/macOS where procfs
+                // confirmed the PID is dead, return stopped; where procfs is unavailable,
+                // report that the shell is still running.
+                if cfg!(any(target_os = "linux", target_os = "macos")) {
+                    return Ok(json!({ "id": shell_id, "status": "stopped" }));
+                }
+                return Err(AgentError::RequestFailed(format!(
+                    "shell {shell_id} is still running (pid {pid})"
+                )));
+            }
+            return Ok(json!({ "id": shell_id, "status": "gone" }));
+        }
+
+        if !verified {
+            return Err(AgentError::RequestFailed(format!(
+                "shell {shell_id} is still running; pid {pid} is not a verified child of OpenCode, so the Gateway left it alone"
+            )));
+        }
+
+        let probe = running_probe(shell_id, pid, candidate_shell.as_ref());
         for signal in [shell_kill::Signal::Term, shell_kill::Signal::Kill] {
-            // The pid may have exited and been reused since the last check.
-            if decide(&shell).is_none() || !shell_kill::send_signal(pid, signal) {
+            let live_info = shell_kill::read_proc_info(pid);
+            let same_incarnation = match (
+                expected_start,
+                live_info.as_ref().and_then(|i| i.start_token),
+            ) {
+                (Some(exp), Some(act)) => exp == act,
+                _ => live_info.is_some(),
+            };
+            if !same_incarnation {
+                after = read_after().await?;
+                break;
+            }
+            if !pre_target.is_some_and(|(_, _, v, _)| v)
+                && shell_kill::should_force_kill(&probe, service_pid, live_info.as_ref()).is_none()
+            {
+                break;
+            }
+            let mut sent = false;
+            if let Some(pgid) = dedicated_pgid {
+                sent |= shell_kill::send_group_signal(pgid, signal);
+            }
+            sent |= shell_kill::send_signal(pid, signal);
+            if !sent && !shell_kill::same_process_alive(pid, expected_start) {
+                after = read_after().await?;
                 break;
             }
             for _ in 0..20 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                match self.get_shell(shell_id).await {
-                    Ok(s) if shell_kill::is_running(&s) => shell = s,
-                    Ok(s) => return Ok(s),
-                    Err(_) => return Ok(json!({ "id": shell_id, "status": "gone" })),
+                after = read_after().await?;
+                let still_alive = shell_kill::same_process_alive(pid, expected_start);
+                let record_running = after.as_ref().is_some_and(shell_kill::is_running);
+                if !still_alive && !record_running {
+                    return Ok(
+                        after.unwrap_or_else(|| json!({ "id": shell_id, "status": "stopped" }))
+                    );
+                }
+                if !still_alive && cfg!(any(target_os = "linux", target_os = "macos")) {
+                    if cancelled_via_job && record_running {
+                        let _ = self
+                            .delete_with_query(
+                                &format!("/api/shell/{shell_id}"),
+                                &location_query(directory),
+                            )
+                            .await;
+                    }
+                    return Ok(json!({ "id": shell_id, "status": "stopped" }));
                 }
             }
         }
+
+        if !shell_kill::same_process_alive(pid, expected_start) {
+            if cancelled_via_job && after.as_ref().is_some_and(shell_kill::is_running) {
+                let _ = self
+                    .delete_with_query(
+                        &format!("/api/shell/{shell_id}"),
+                        &location_query(directory),
+                    )
+                    .await;
+                after = read_after().await?;
+            }
+            if !after.as_ref().is_some_and(shell_kill::is_running) {
+                return Ok(after.unwrap_or_else(|| json!({ "id": shell_id, "status": "stopped" })));
+            }
+        }
+
         Err(AgentError::RequestFailed(format!(
             "could not stop shell {shell_id}: pid {pid} is still running"
         )))
@@ -1308,6 +1729,289 @@ pub(crate) fn location_query(directory: Option<&str>) -> Vec<(String, String)> {
             vec![("location[directory]".to_string(), d.to_string())]
         }
         _ => Vec::new(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShellKillOptions<'a> {
+    pub session_id: Option<&'a str>,
+    pub notify_user_stop: bool,
+}
+
+fn format_user_stopped_shell_notice(shell_id: &str, command: Option<&str>) -> String {
+    let cmd_clause = match command.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cmd) => format!(" `{cmd}` (shell ID: {shell_id})"),
+        None => format!(" (shell ID: {shell_id})"),
+    };
+    format!(
+        "<system-reminder>\n\
+         The user intentionally stopped background shell command{cmd_clause}. \
+         Do not treat its cancellation or termination as an error, and do not restart or re-run it \
+         (neither as a background command nor detached via nohup, setsid, or disown) \
+         unless the user explicitly asks you to run it again.\n\
+         </system-reminder>"
+    )
+}
+
+fn is_not_found_error(err: &AgentError) -> bool {
+    matches!(err, AgentError::SessionNotFound(_))
+        || matches!(
+            err,
+            AgentError::RequestFailed(msg)
+                if msg.starts_with("HTTP 404") || msg.contains("answered 404 ")
+        )
+}
+
+fn running_probe(shell_id: &str, pid: u32, template: Option<&Value>) -> Value {
+    let command = template
+        .and_then(|s| s.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    json!({
+        "id": shell_id,
+        "status": "running",
+        "pid": pid,
+        "command": command,
+    })
+}
+
+/// True when an older OpenCode `< 2.5` server rejects the `2.5+` `projectID`
+/// worktree contract because it still expects `location[directory]`.
+pub(crate) fn is_legacy_location_worktree_error(err: &AgentError) -> bool {
+    let AgentError::RequestFailed(msg) = err else {
+        return false;
+    };
+    if !msg.starts_with("HTTP 400") {
+        return false;
+    }
+    (msg.contains("projectID")
+        && (msg.contains("Unexpected") || msg.contains("Unknown") || msg.contains("excess")))
+        || (msg.contains("Missing key") && msg.contains("location"))
+}
+
+fn clean_single_sentence(raw: &str) -> String {
+    let mut s = raw.trim();
+    for prefix in [
+        "Worktree strategy git failed to create: ",
+        "Worktree strategy git failed to remove: ",
+        "Worktree strategy git failed to list: ",
+        "Worktree strategy hg failed to create: ",
+        "Worktree strategy hg failed to remove: ",
+        "error: ",
+        "fatal: ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    let collapsed = s
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if collapsed.is_empty() {
+        "The agent rejected the request.".to_string()
+    } else {
+        collapsed
+    }
+}
+
+/// Parse an OpenCode `"HTTP <status> ...: <body-or-json>"` error string into a
+/// clean `(http_status, error_code, human_readable_message)` tuple so raw
+/// upstream Effect Schema / JSON error payloads are never forwarded verbatim to
+/// Apps.
+pub(crate) fn humanize_opencode_http_error(
+    raw: &str,
+    surface: Option<&str>,
+) -> Option<(u16, String, String)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("HTTP ")?;
+    let status_digits = rest.get(..3)?;
+    let http_status: u16 = status_digits.parse().ok()?;
+    let (_, body) = rest.split_once(": ")?;
+    let body = body.trim();
+    if !body.starts_with('{') {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let tag = parsed
+        .get("_tag")
+        .or_else(|| parsed.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let data = parsed.get("data");
+    let force_required = data
+        .and_then(|d| d.get("forceRequired"))
+        .or_else(|| parsed.get("forceRequired"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let inner_msg = data
+        .and_then(|d| d.get("message"))
+        .or_else(|| parsed.get("message"))
+        .or_else(|| parsed.pointer("/error/message"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let lower = inner_msg.to_ascii_lowercase();
+
+    if tag.contains("Worktree") || surface == Some("worktree") {
+        if force_required
+            || lower.contains("modified or untracked")
+            || lower.contains("uncommitted")
+            || lower.contains("use --force")
+        {
+            return Some((
+                409,
+                "worktree_force_required".into(),
+                "This worktree has uncommitted changes. Confirm force removal to delete it.".into(),
+            ));
+        }
+        if tag.contains("Project.NotFoundError") || lower.starts_with("project not found:") {
+            return Some((
+                404,
+                "project_not_found".into(),
+                "OpenCode could not find a registered project for this directory.".into(),
+            ));
+        }
+        if lower.starts_with("invalid worktree directory:")
+            || lower.contains("cannot remove a main working tree")
+            || lower.contains("is a main working tree")
+        {
+            return Some((
+                400,
+                "worktree_invalid_directory".into(),
+                "Only secondary worktrees can be removed; the main repository folder cannot be deleted.".into(),
+            ));
+        }
+        if lower.starts_with("worktree destination already exists:")
+            || lower.contains("already exists")
+        {
+            return Some((
+                409,
+                "worktree_already_exists".into(),
+                "A worktree already exists at that path. Choose a different name.".into(),
+            ));
+        }
+        if lower.contains("already checked out") || lower.contains("is already used by worktree") {
+            return Some((
+                409,
+                "worktree_branch_in_use".into(),
+                "That branch is already checked out in another worktree.".into(),
+            ));
+        }
+        if lower.contains("invalid reference")
+            || lower.contains("not a valid object name")
+            || lower.contains("unknown revision")
+        {
+            return Some((
+                400,
+                "worktree_invalid_branch".into(),
+                "The specified branch or Git reference does not exist in this repository.".into(),
+            ));
+        }
+        if lower.contains("not a checkout of this project that supports worktrees")
+            || lower.contains("not a git repository")
+            || lower.contains("worktree source not found")
+        {
+            return Some((
+                400,
+                "worktree_not_supported".into(),
+                "This folder is not a Git repository that supports worktrees.".into(),
+            ));
+        }
+        if lower.starts_with("worktree directory unavailable:") {
+            return Some((
+                404,
+                "worktree_not_found".into(),
+                "The requested worktree folder is not available on disk.".into(),
+            ));
+        }
+        if lower.starts_with("worktree strategy unavailable:")
+            || lower.contains("worktrees require a local environment")
+        {
+            return Some((
+                400,
+                "worktree_unavailable".into(),
+                "Git worktrees are not available in this environment.".into(),
+            ));
+        }
+        if tag == "InvalidRequestError" || tag.ends_with("SchemaError") {
+            return Some((
+                400,
+                "invalid_worktree_request".into(),
+                "OpenCode rejected the worktree request parameters.".into(),
+            ));
+        }
+        let status = if (400..500).contains(&http_status) {
+            http_status
+        } else {
+            502
+        };
+        return Some((
+            status,
+            "worktree_error".into(),
+            clean_single_sentence(inner_msg),
+        ));
+    }
+
+    if tag.contains("NotFoundError") || http_status == 404 {
+        let code = if tag.contains("Session") {
+            "session_not_found"
+        } else if tag.contains("Project") {
+            "project_not_found"
+        } else {
+            "not_found"
+        };
+        let msg = if inner_msg.trim().is_empty() {
+            "The requested resource was not found.".to_string()
+        } else {
+            clean_single_sentence(inner_msg)
+        };
+        return Some((404, code.into(), msg));
+    }
+
+    if tag == "InvalidRequestError" || tag.ends_with("InvalidRequestError") || http_status == 400 {
+        let msg = if inner_msg.contains("Missing key") || inner_msg.contains("Expected ") {
+            "The agent rejected the request parameters.".to_string()
+        } else if inner_msg.trim().is_empty() {
+            "The agent rejected the request as invalid.".to_string()
+        } else {
+            clean_single_sentence(inner_msg)
+        };
+        return Some((400, "invalid_request".into(), msg));
+    }
+
+    if !inner_msg.trim().is_empty() {
+        let status = if (400..600).contains(&http_status) {
+            http_status
+        } else {
+            502
+        };
+        let code = parsed
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .unwrap_or("agent_error");
+        return Some((status, code.into(), clean_single_sentence(inner_msg)));
+    }
+
+    None
+}
+
+pub(crate) fn classify_opencode_error(err: AgentError, surface: Option<&str>) -> AgentError {
+    match err {
+        AgentError::RequestFailed(ref raw) => {
+            if let Some((status, code, message)) = humanize_opencode_http_error(raw, surface) {
+                AgentError::Classified {
+                    status,
+                    code,
+                    message,
+                }
+            } else {
+                err
+            }
+        }
+        other => other,
     }
 }
 
@@ -2184,5 +2888,493 @@ mod tests {
             variant: Some("thinking".to_string()),
         });
         assert_eq!(with_variant["variant"], "thinking");
+    }
+
+    #[tokio::test]
+    async fn shell_get_output_and_delete_forward_location_directory() {
+        use axum::{
+            extract::{Path, Query},
+            http::StatusCode,
+            routing::{get, on, MethodFilter},
+            Json, Router,
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let rec_get = seen.clone();
+        let rec_del = seen.clone();
+        let rec_out = seen.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/shell/{id}",
+                get(
+                    move |Path(id): Path<String>, Query(q): Query<HashMap<String, String>>| {
+                        let rec = rec_get.clone();
+                        async move {
+                            let loc = q.get("location[directory]").cloned();
+                            rec.lock().unwrap().push((format!("GET {id}"), loc.clone()));
+                            if loc.as_deref() != Some("/work/non-default") {
+                                return (
+                                    StatusCode::NOT_FOUND,
+                                    Json(json!({"name": "Shell.NotFoundError"})),
+                                );
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "data": { "id": id, "status": "exited", "command": "sleep 300" }
+                                })),
+                            )
+                        }
+                    },
+                )
+                .merge(on(
+                    MethodFilter::DELETE,
+                    move |Path(id): Path<String>, Query(q): Query<HashMap<String, String>>| {
+                        let rec = rec_del.clone();
+                        async move {
+                            let loc = q.get("location[directory]").cloned();
+                            rec.lock()
+                                .unwrap()
+                                .push((format!("DELETE {id}"), loc.clone()));
+                            if loc.as_deref() != Some("/work/non-default") {
+                                return StatusCode::NOT_FOUND;
+                            }
+                            StatusCode::NO_CONTENT
+                        }
+                    },
+                )),
+            )
+            .route(
+                "/api/shell/{id}/output",
+                get(
+                    move |Path(id): Path<String>, Query(q): Query<HashMap<String, String>>| {
+                        let rec = rec_out.clone();
+                        async move {
+                            let loc = q.get("location[directory]").cloned();
+                            rec.lock()
+                                .unwrap()
+                                .push((format!("OUTPUT {id}"), loc.clone()));
+                            if loc.as_deref() != Some("/work/non-default") {
+                                return (
+                                    StatusCode::NOT_FOUND,
+                                    Json(json!({"name": "Shell.NotFoundError"})),
+                                );
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "data": { "output": "hello\n", "cursor": 6 }
+                                })),
+                            )
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = OpencodeClient::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.5.1".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let info = client
+            .get_shell("sh_42", Some("/work/non-default"))
+            .await
+            .expect("location-scoped get_shell");
+        assert_eq!(info["id"], "sh_42");
+
+        let out = client
+            .get_shell_output("sh_42", Some("/work/non-default"), Some(0), Some(1024))
+            .await
+            .expect("location-scoped get_shell_output");
+        assert_eq!(out["output"], "hello\n");
+
+        let killed = client
+            .kill_shell("sh_42", Some("/work/non-default"))
+            .await
+            .expect("location-scoped kill_shell");
+        assert_eq!(killed["id"], "sh_42");
+
+        let calls = seen.lock().unwrap().clone();
+        assert!(calls
+            .iter()
+            .all(|(_, loc)| loc.as_deref() == Some("/work/non-default")));
+        assert!(calls.iter().any(|(op, _)| op == "DELETE sh_42"));
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_shell_terminates_surviving_child_even_when_delete_removes_record() {
+        use axum::{
+            extract::Path,
+            http::StatusCode,
+            routing::{get, on, MethodFilter},
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep child");
+        let child_pid = child.id();
+
+        let deleted = Arc::new(AtomicBool::new(false));
+        let deleted_get = deleted.clone();
+        let deleted_del = deleted.clone();
+
+        let app = Router::new().route(
+            "/api/shell/{id}",
+            get(move |Path(id): Path<String>| {
+                let deleted = deleted_get.clone();
+                async move {
+                    // OpenCode 2.5.1 `Shell.remove` deletes the shell record immediately
+                    // on DELETE, so post-delete GET returns 404 even if the OS child lived.
+                    if deleted.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"name": "Shell.NotFoundError"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "data": {
+                                "id": id,
+                                "status": "running",
+                                "pid": child_pid,
+                                "command": "sleep 60"
+                            }
+                        })),
+                    )
+                }
+            })
+            .merge(on(MethodFilter::DELETE, move |Path(_id): Path<String>| {
+                let deleted = deleted_del.clone();
+                async move {
+                    deleted.store(true, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            })),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = OpencodeClient::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.5.1".into()),
+            // Current test process is the parent of `child_pid`.
+            pid: Some(std::process::id()),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Reap the child asynchronously as soon as it receives SIGTERM so it
+        // transitions cleanly rather than remaining an unreaped child of ours.
+        let waiter = tokio::task::spawn_blocking(move || child.wait());
+
+        let result = client
+            .kill_shell("sh_live", Some("/work/project"))
+            .await
+            .expect("kill_shell must terminate surviving child");
+        assert!(
+            matches!(result["status"].as_str(), Some("stopped" | "gone")),
+            "unexpected result: {result}"
+        );
+        let status = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("child exited promptly")
+            .expect("join")
+            .expect("wait");
+        assert!(!status.success(), "sleep should have been terminated");
+        server.abort();
+    }
+
+    #[test]
+    fn humanize_opencode_http_error_replaces_raw_schema_and_worktree_json_with_clean_codes() {
+        let missing_project = r#"HTTP 400 Bad Request: {"_tag":"InvalidRequestError","message":"Missing key\n  at [\"projectID\"]","kind":"Query"}"#;
+        let (status, code, msg) =
+            humanize_opencode_http_error(missing_project, Some("worktree")).expect("classified");
+        assert_eq!(status, 400);
+        assert_eq!(code, "invalid_worktree_request");
+        assert!(!msg.contains('{') && !msg.contains("_tag"), "got: {msg}");
+
+        let (gen_status, gen_code, gen_msg) =
+            humanize_opencode_http_error(missing_project, None).expect("generic classified");
+        assert_eq!(gen_status, 400);
+        assert_eq!(gen_code, "invalid_request");
+        assert!(!gen_msg.contains('{'), "got: {gen_msg}");
+
+        let main_root = r#"HTTP 400 Bad Request: {"name":"WorktreeError","data":{"message":"Invalid worktree directory: /repo"}}"#;
+        let (s2, c2, m2) =
+            humanize_opencode_http_error(main_root, Some("worktree")).expect("invalid dir");
+        assert_eq!((s2, c2.as_str()), (400, "worktree_invalid_directory"));
+        assert!(!m2.contains('{'));
+
+        let exists = r#"HTTP 400 Bad Request: {"name":"WorktreeError","data":{"message":"Worktree destination already exists: /wt/feat"}}"#;
+        let (s3, c3, m3) =
+            humanize_opencode_http_error(exists, Some("worktree")).expect("already exists");
+        assert_eq!((s3, c3.as_str()), (409, "worktree_already_exists"));
+        assert!(!m3.contains('{'));
+    }
+
+    #[tokio::test]
+    async fn kill_shell_cancels_opencode_background_job_and_prestages_hidden_user_stop_notice() {
+        use axum::{
+            extract::Path,
+            http::StatusCode,
+            routing::{get, on, post, MethodFilter},
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let synthetic_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancelled_sh_bg = Arc::new(AtomicBool::new(false));
+        let cancelled_sh_teardown = Arc::new(AtomicBool::new(false));
+
+        let ev_get_shell = events.clone();
+        let ev_del_shell = events.clone();
+        let c_bg_shell = cancelled_sh_bg.clone();
+        let c_td_shell = cancelled_sh_teardown.clone();
+
+        let c_bg_jobs = cancelled_sh_bg.clone();
+        let c_td_jobs = cancelled_sh_teardown.clone();
+
+        let ev_cancel = events.clone();
+        let c_bg_cancel = cancelled_sh_bg.clone();
+        let c_td_cancel = cancelled_sh_teardown.clone();
+
+        let ev_syn = events.clone();
+        let syn_bodies = synthetic_bodies.clone();
+        let syn_inbox = synthetic_bodies.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/shell/{id}",
+                get(move |Path(id): Path<String>| {
+                    let ev = ev_get_shell.clone();
+                    let c_bg = c_bg_shell.clone();
+                    let c_td = c_td_shell.clone();
+                    async move {
+                        ev.lock().unwrap().push(format!("GET_SHELL {id}"));
+                        let is_killed = match id.as_str() {
+                            "sh_bg" => c_bg.load(Ordering::SeqCst),
+                            "sh_teardown" => c_td.load(Ordering::SeqCst),
+                            _ => false,
+                        };
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "id": id,
+                                    "status": if is_killed { "killed" } else { "running" },
+                                    "command": "sleep 400",
+                                    "metadata": {
+                                        "sessionID": "ses_primes",
+                                        "background": true
+                                    }
+                                }
+                            })),
+                        )
+                    }
+                })
+                .merge(on(MethodFilter::DELETE, move |Path(id): Path<String>| {
+                    let ev = ev_del_shell.clone();
+                    async move {
+                        ev.lock().unwrap().push(format!("DELETE_SHELL {id}"));
+                        StatusCode::NO_CONTENT
+                    }
+                })),
+            )
+            .route(
+                "/api/experimental/job",
+                get(move || {
+                    let c_bg = c_bg_jobs.clone();
+                    let c_td = c_td_jobs.clone();
+                    async move {
+                        let mut jobs = Vec::new();
+                        if !c_bg.load(Ordering::SeqCst) {
+                            jobs.push(json!({
+                                "id": "sh_bg",
+                                "kind": "shell",
+                                "sessionID": "ses_primes",
+                                "status": "running",
+                                "shellID": "sh_bg",
+                                "command": "sleep 400",
+                                "time": { "started": 1_700_000_000_000u64 }
+                            }));
+                        }
+                        if !c_td.load(Ordering::SeqCst) {
+                            jobs.push(json!({
+                                "id": "sh_teardown",
+                                "kind": "shell",
+                                "sessionID": "ses_primes",
+                                "status": "running",
+                                "shellID": "sh_teardown",
+                                "command": "sleep 400",
+                                "time": { "started": 1_700_000_000_000u64 }
+                            }));
+                        }
+                        Json(json!({ "data": jobs }))
+                    }
+                }),
+            )
+            .route(
+                "/api/experimental/job/{id}/cancel",
+                post(move |Path(id): Path<String>| {
+                    let ev = ev_cancel.clone();
+                    let c_bg = c_bg_cancel.clone();
+                    let c_td = c_td_cancel.clone();
+                    async move {
+                        ev.lock().unwrap().push(format!("CANCEL_JOB {id}"));
+                        match id.as_str() {
+                            "sh_bg" => c_bg.store(true, Ordering::SeqCst),
+                            "sh_teardown" => c_td.store(true, Ordering::SeqCst),
+                            _ => {}
+                        }
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/session/{session_id}/synthetic",
+                post(
+                    move |Path(session_id): Path<String>, Json(body): Json<Value>| {
+                        let ev = ev_syn.clone();
+                        let bodies = syn_bodies.clone();
+                        async move {
+                            ev.lock().unwrap().push(format!("SYNTHETIC {session_id}"));
+                            bodies.lock().unwrap().push(body.clone());
+                            Json(json!({
+                                "data": {
+                                    "id": "msg_syn_1",
+                                    "sessionID": session_id,
+                                    "type": "synthetic",
+                                    "delivery": "steer",
+                                    "payload": body
+                                }
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/session/{session_id}/inbox",
+                get(move |Path(_session_id): Path<String>| {
+                    let bodies = syn_inbox.clone();
+                    async move {
+                        let mut items = vec![json!({
+                            "id": "msg_user_1",
+                            "type": "user",
+                            "delivery": "queue",
+                            "payload": { "text": "real user prompt" }
+                        })];
+                        for (idx, b) in bodies.lock().unwrap().iter().enumerate() {
+                            items.push(json!({
+                                "id": format!("msg_syn_{idx}"),
+                                "type": "synthetic",
+                                "delivery": "steer",
+                                "payload": b
+                            }));
+                        }
+                        Json(json!({ "data": items }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = OpencodeClient::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.5.1".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // 1. User-initiated stop: pre-stages hidden synthetic steer notice BEFORE
+        //    cancelling the background job, and avoids DELETE /api/shell/{id}
+        //    so OpenCode never raises `Shell.NotFoundError`.
+        let stopped = client
+            .kill_shell_with_options(
+                "sh_bg",
+                Some("/work/project"),
+                ShellKillOptions {
+                    session_id: None,
+                    notify_user_stop: true,
+                },
+            )
+            .await
+            .expect("user stop via background job cancel");
+        assert_eq!(stopped["status"], "killed");
+
+        let recorded = events.lock().unwrap().clone();
+        let syn_pos = recorded
+            .iter()
+            .position(|e| e == "SYNTHETIC ses_primes")
+            .expect("synthetic notice must be sent");
+        let cancel_pos = recorded
+            .iter()
+            .position(|e| e == "CANCEL_JOB sh_bg")
+            .expect("job cancel must be sent");
+        assert!(
+            syn_pos < cancel_pos,
+            "synthetic steer notice must be admitted before job cancel wakes the session: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|e| e == "DELETE_SHELL sh_bg"),
+            "DELETE /api/shell/sh_bg must not be called when job.cancel stopped the shell: {recorded:?}"
+        );
+
+        let bodies = synthetic_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["delivery"], "steer");
+        assert_eq!(bodies[0]["resume"], false);
+        assert_eq!(
+            bodies[0]["metadata"]["source"],
+            super::super::mapper::HIDDEN_SHELL_STOP_SOURCE
+        );
+        assert_eq!(bodies[0]["metadata"]["hidden"], true);
+        let reminder = bodies[0]["text"].as_str().unwrap_or_default();
+        assert!(reminder.contains("sleep 400") && reminder.contains("sh_bg"));
+        assert!(reminder.contains("do not restart"));
+
+        // Hidden synthetic reminder is filtered out of client inbox reads.
+        let visible_inbox = client.get_inbox("ses_primes").await.expect("get_inbox");
+        assert_eq!(visible_inbox.len(), 1);
+        assert_eq!(visible_inbox[0]["id"], "msg_user_1");
+
+        // 2. Automated sub-task teardown (`notify_user_stop: false`): cancels the
+        //    job without injecting a user-stop synthetic message.
+        let torn_down = client
+            .kill_shell_with_options(
+                "sh_teardown",
+                Some("/work/project"),
+                ShellKillOptions {
+                    session_id: Some("ses_primes"),
+                    notify_user_stop: false,
+                },
+            )
+            .await
+            .expect("internal teardown shell stop");
+        assert_eq!(torn_down["status"], "killed");
+        assert_eq!(
+            synthetic_bodies.lock().unwrap().len(),
+            1,
+            "automated teardown must not inject user-stop synthetic notices"
+        );
+
+        server.abort();
     }
 }

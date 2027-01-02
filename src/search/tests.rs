@@ -107,6 +107,7 @@ fn a_task_session_is_indexed_without_its_plumbing() {
         role,
         part,
         seq: 0,
+        created_ms: None,
         updated_ms: 1,
         ordinal: 0,
         attachments: None,

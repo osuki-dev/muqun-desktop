@@ -281,6 +281,8 @@ pub struct TimelineItem {
     pub role: TimelineRole,
     pub part: AgentPart,
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<u64>,
     pub updated_ms: u64,
     /// Position within the message. Exact once the message has been read back
     /// from OpenCode; while streaming it is the event's own ordinal.
@@ -707,6 +709,7 @@ mod display_block_tests {
             role,
             part: AgentPart::Text { text: text.into() },
             seq: idx as u64,
+            created_ms: None,
             updated_ms: 1,
             ordinal: 0,
             attachments: None,
@@ -739,6 +742,7 @@ mod display_block_tests {
                 time: ToolTime::default(),
             }),
             seq: idx as u64,
+            created_ms: None,
             updated_ms: 1,
             ordinal: 0,
             attachments: None,
@@ -758,6 +762,7 @@ mod display_block_tests {
                 duration_ms: None,
             },
             seq: idx as u64,
+            created_ms: None,
             updated_ms: 1,
             ordinal: 0,
             attachments: None,

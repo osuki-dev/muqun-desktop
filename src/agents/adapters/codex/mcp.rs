@@ -217,6 +217,7 @@ pub(super) async fn call_timeline(
                     role: TimelineRole::Assistant,
                     part,
                     seq: 0,
+                    created_ms: None,
                     updated_ms: 0,
                     ordinal: 0,
                     attachments: None,

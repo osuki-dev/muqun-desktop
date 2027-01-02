@@ -390,14 +390,14 @@ pub fn inspect_session_git_info(directory: &str) -> Option<SessionGitInfo> {
         (rx, stale)
     };
 
-    let wait_fn = || rx.recv_timeout(GIT_PROBE_WAIT);
-    let recv_res = if tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(wait_fn)
-    } else {
-        wait_fn()
-    };
+    // Wait directly on the bounded (<= 200ms on first hung mount, < 0.2ms on
+    // healthy repos) probe channel without `tokio::task::block_in_place`.
+    // In Tokio's multi-thread scheduler, `block_in_place` permanently converts
+    // the calling core worker OS thread into an ephemeral blocking-pool thread
+    // that exits after `thread_keep_alive` (10s), churning worker threads on
+    // every 2s cache refresh and firing Linux thread-bound `PR_SET_PDEATHSIG`
+    // in any child processes ever forked on that thread.
+    let recv_res = rx.recv_timeout(GIT_PROBE_WAIT);
 
     match recv_res {
         Ok(res) => res,

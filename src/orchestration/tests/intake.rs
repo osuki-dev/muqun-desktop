@@ -391,7 +391,7 @@ async fn a_session_switch_write_sends_one_frame_and_an_unchanged_one_none() {
     let event = events.try_recv().unwrap();
     assert!(matches!(
         &event,
-        OrchestrationEvent::SessionSwitch { asid, enabled: true } if asid == "s1"
+        OrchestrationEvent::SessionSwitch { asid, enabled: Some(true) } if asid == "s1"
     ));
     assert!(
         events.try_recv().is_err(),
@@ -1008,4 +1008,166 @@ async fn image_only_attachment_prompt_is_accepted_for_run_and_plain_routing() {
     let _ = std::fs::remove_file(&shot_path);
     assert_eq!(status_plain, StatusCode::OK, "{ans_plain}");
     assert_eq!(ans_plain, json!({"routed": "plain"}));
+}
+
+#[tokio::test]
+async fn session_switch_null_clears_override_and_session_pools_apply_to_first_run() {
+    use crate::orchestration::events::OrchestrationEvent;
+
+    let state = state();
+    let mut lead = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+    let mut bot = FakeAgent::new("codex");
+    bot.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    state.agent_runtime.attach_for_test(bot.manager()).await;
+
+    // Configure global pools to opencode-only.
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        "/api/orchestrations/settings",
+        json!({
+            "enabled": true,
+            "shepherd_pool": [{"agent": "opencode"}],
+            "agent_pool": [{"agent": "opencode"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 1. Before any run exists in `s1`, read and configure session-scoped pools.
+    let pools_path = "/api/orchestrations/sessions/s1/pools";
+    let (status, initial_pools) = call(&state, "token", "GET", pools_path, json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        initial_pools,
+        json!({
+            "rev": 0,
+            "independent": false,
+            "shepherd_pool": [{"agent": "opencode"}],
+            "agent_pool": [{"agent": "opencode"}]
+        })
+    );
+
+    let (status, saved_pools) = call(
+        &state,
+        "token",
+        "PUT",
+        pools_path,
+        json!({
+            "base_rev": 0,
+            "independent": true,
+            "shepherd_pool": [{"agent": "opencode", "model": "session-lead"}],
+            "agent_pool": [{"agent": "codex", "model": "session-bot"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved_pools["rev"], 1);
+    assert_eq!(saved_pools["independent"], true);
+
+    // Stale `base_rev` returns 409 with current stored Pools.
+    let (status, conflict) = call(
+        &state,
+        "token",
+        "PUT",
+        pools_path,
+        json!({
+            "base_rev": 0,
+            "independent": false,
+            "shepherd_pool": [],
+            "agent_pool": []
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["rev"], 1);
+    assert_eq!(conflict["independent"], true);
+
+    // Unknown session returns 404.
+    let (status, _) = call(
+        &state,
+        "token",
+        "GET",
+        "/api/orchestrations/sessions/unknown-session/pools",
+        json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 2. Switch `s1` off (`false`), then reset to follow global (`null`) while
+    //    keeping `s1`'s pre-configured pools intact.
+    let switch_path = "/api/orchestrations/sessions/s1";
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        switch_path,
+        json!({"enabled": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Missing `enabled` key (`{}`) is still rejected with 400.
+    let (status, _) = call(&state, "token", "PUT", switch_path, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut events = state.orchestration_events.subscribe();
+    let (status, cleared) = call(
+        &state,
+        "token",
+        "PUT",
+        switch_path,
+        json!({"enabled": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared, json!({"asid": "s1", "enabled": null}));
+
+    let event = events
+        .try_recv()
+        .expect("clearing a stored switch emits one frame");
+    assert!(matches!(
+        &event,
+        OrchestrationEvent::SessionSwitch { asid, enabled: None } if asid == "s1"
+    ));
+    let frame: serde_json::Value =
+        serde_json::from_str(&crate::agents::ws_routes::orchestration_event_frame(&event)).unwrap();
+    assert_eq!(frame["data"], json!({"asid": "s1", "enabled": null}));
+
+    // Repeating `{"enabled": null}` when already unset emits no duplicate frame.
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        switch_path,
+        json!({"enabled": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(events.try_recv().is_err());
+
+    // Session pools survived the switch reset.
+    let (status, read_pools) = call(&state, "token", "GET", pools_path, json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read_pools["rev"], 1);
+    assert_eq!(read_pools["independent"], true);
+
+    // 3. The very first orchestration run in `s1` is allowed (no longer `shepherd_off`)
+    //    and uses `s1`'s pre-configured pools!
+    let mut first = routed_body("first-with-session-pools", "Implement and test the feature");
+    first["asid"] = json!("s1");
+    let (status, started) = call(&state, "token", "POST", "/api/orchestrations", first).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["routed"], "run");
+    assert_eq!(
+        started["shepherd_pool"],
+        json!([{"agent": "opencode", "model": "session-lead"}])
+    );
+    assert_eq!(
+        started["agent_pool"],
+        json!([{"agent": "codex", "model": "session-bot"}])
+    );
 }

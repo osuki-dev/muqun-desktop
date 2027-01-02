@@ -1886,6 +1886,7 @@ fn edited(path: &str) -> crate::agents::domain::TimelineItem {
         }),
         seq: 1,
         // Written during the Lead's attempt.
+        created_ms: None,
         updated_ms: crate::tasks::domain::now_ms() + 60_000,
         ordinal: 0,
         attachments: None,
@@ -3244,6 +3245,7 @@ async fn a_lead_that_completed_while_its_bot_works_hears_it_and_the_gate_runs_af
             text: "The Bot finished".into(),
         },
         seq: 1,
+        created_ms: None,
         updated_ms: task.updated_ms + 1,
         ordinal: 0,
         attachments: None,

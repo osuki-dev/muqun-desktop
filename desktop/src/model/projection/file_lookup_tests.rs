@@ -182,6 +182,7 @@ fn ran_on(id: &str, machine: &str, server_id: &str) -> TimelineItem {
         role: TimelineRole::Assistant,
         part: AgentPart::Tool(call),
         seq: 1,
+        created_ms: None,
         updated_ms: 0,
         ordinal: 0,
         attachments: None,
