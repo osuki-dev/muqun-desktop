@@ -904,7 +904,7 @@ impl TaskService {
                     });
             }
         }
-        if let Some(parent_asid) = inherited_parent_asid {
+        if let Some(ref parent_asid) = inherited_parent_asid {
             let _ = crate::orchestration::record_session_parent(
                 &state.db,
                 opened.asid.0.clone(),
@@ -918,20 +918,58 @@ impl TaskService {
                 .merge_session_fields(
                     &opened.asid,
                     crate::agents::adapters::memory_mirror::SessionPatch {
-                        parent_id: Some(parent_asid),
+                        parent_id: Some(parent_asid.clone()),
                         ..Default::default()
                     },
                 )
                 .await;
         }
+        let failover_note = earlier.last().and_then(|prev| {
+            let switched = prev.agent != agent_id
+                || prev.model != spec.model
+                || prev.variant != spec.variant
+                || prev.machine != spec.machine;
+            if !switched {
+                return None;
+            }
+            let fmt_exec = |agent: &str, model: Option<&str>| match model {
+                Some(m) if !m.is_empty() => format!("{agent} ({m})"),
+                _ => agent.to_owned(),
+            };
+            let from_desc = fmt_exec(&prev.agent, prev.model.as_deref());
+            let to_desc = fmt_exec(agent_id, spec.model.as_deref());
+            if let Some(ref parent_asid) = inherited_parent_asid {
+                self.record_unread_failover(
+                    parent_asid,
+                    task,
+                    n,
+                    &prev.agent,
+                    prev.model.as_deref(),
+                    agent_id,
+                    spec.model.as_deref(),
+                    prev.end_reason.as_deref(),
+                );
+            }
+            Some(format!(
+                "Automatic pool failover (attempt {n}): switched from {from_desc} to {to_desc}"
+            ))
+        });
         let working = TaskChange {
             to: TaskState::Working,
             source: SOURCE.into(),
-            note: Some(format!("attempt {n}: {agent_id}")),
+            note: Some(
+                failover_note
+                    .clone()
+                    .unwrap_or_else(|| format!("attempt {n}: {agent_id}")),
+            ),
             ..TaskChange::default()
         };
         if stored.state == TaskState::Working {
-            self.republish(&stored).await;
+            if let Some(ref note) = failover_note {
+                self.note_progress(state, task, note).await;
+            } else {
+                self.republish(&stored).await;
+            }
         } else if let Err(error) = self.move_to(task, working).await {
             tracing::debug!(task = %task.0, %error, "a new attempt's task did not move to working");
         }
@@ -1553,7 +1591,7 @@ impl TaskService {
                     return Some(between(&row, "ended: quota"));
                 }
                 if error.name == "AcpUnexpectedCancel"
-                    && self.used_unexpected_cancel_auto_resume(&task.id)
+                    && self.exhausted_unexpected_cancel_auto_resume(&task.id)
                     && crate::orchestration::kernel::effects::has_alternative_bot_candidate(
                         state,
                         &run,

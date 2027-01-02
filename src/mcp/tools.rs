@@ -972,6 +972,12 @@ impl DelegateArgs {
             acceptance,
             isolation,
             allow_escalation: self.allow_escalation,
+            pinned_agent: self
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         })
     }
 
@@ -2267,13 +2273,29 @@ impl MuqunMcp {
         else {
             return;
         };
-        if unread_entries.is_empty() {
+        let failovers = self.state.tasks.take_unread_failovers(&caller_asid);
+        if unread_entries.is_empty() && failovers.is_empty() {
             return;
         }
         let Some(mut value) = result.structured_content.clone() else {
             return;
         };
         if !value.is_object() {
+            return;
+        }
+        if !failovers.is_empty() {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("unread_task_failovers".into(), Value::Array(failovers));
+            }
+        }
+        if unread_entries.is_empty() {
+            let serialized = value.to_string();
+            result.structured_content = Some(value);
+            if result.content.is_empty() {
+                result.content.push(ContentBlock::text(serialized));
+            } else {
+                result.content[0] = ContentBlock::text(serialized);
+            }
             return;
         }
         let base_len = value.to_string().len();
@@ -3685,9 +3707,11 @@ impl MuqunMcp {
                 &mut caller,
             )
             .await;
+            let mut named_spec = spec.clone();
+            named_spec.pinned_agent = Some(bot.spec.agent.clone());
             request.spec = run_id
                 .is_some()
-                .then(|| spec.clone())
+                .then_some(named_spec)
                 .filter(|spec| *spec != WorkSpec::default());
             let request_cwd = request.cwd.clone();
             let local_bot = crate::fleet::manifest::is_self(
