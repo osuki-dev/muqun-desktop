@@ -241,19 +241,47 @@ struct Live {
     /// Latest `task.seq` for which a peer mirror's full completion detail
     /// (`answer`, `WorkResult`, `report`) has been hydrated and cached locally.
     peer_hydrated_seq: HashMap<TaskId, u64>,
-    /// Bounded 1/1 automatic same-session recovery state for delegated sub-tasks
-    /// whose ACP turn ended with an unrequested `stopReason = "cancelled"`
+    /// Bounded multi-step automatic same-session recovery state for delegated
+    /// sub-tasks whose ACP turn ended with an unrequested `stopReason = "cancelled"`
     /// (`AcpUnexpectedCancel`).
-    unexpected_cancel_auto_resume: HashMap<TaskId, AutoResumePhase>,
+    unexpected_cancel_auto_resume: HashMap<TaskId, AutoResumeState>,
+    /// Recent unrequested ACP cancels `(agent_id, at)` used to detect simultaneous
+    /// provider-wide stream resets and stagger same-session restarts.
+    recent_unexpected_cancels: VecDeque<(String, std::time::Instant)>,
+    /// One-shot unread child failover notices queued for parent Lead session `asid`,
+    /// piggybacked onto the Lead's next MCP tool response.
+    unread_failovers: HashMap<String, Vec<Value>>,
 }
 
+pub(crate) const MAX_UNEXPECTED_CANCEL_AUTO_RESUMES: u8 = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AutoResumePhase {
-    /// Background task is recycling/reopening the session and submitting the
-    /// single automatic continuation prompt.
-    InFlight,
-    /// Single automatic continuation has been consumed for this unfinished task.
-    Used,
+struct AutoResumeState {
+    used: u8,
+    in_flight: bool,
+}
+
+fn unexpected_cancel_backoff_ms(attempt: u8, burst_rank: usize, unit_ms: u64) -> u64 {
+    let rank = (burst_rank.min(5)) as u64;
+    let (base_units, stagger_units): (u64, u64) = match attempt {
+        0 | 1 => (4, 3),
+        2 => (15, 4),
+        _ => (30, 5),
+    };
+    base_units
+        .saturating_add(rank.saturating_mul(stagger_units))
+        .saturating_mul(unit_ms)
+}
+
+fn unexpected_cancel_backoff_unit_ms() -> u64 {
+    #[cfg(test)]
+    {
+        5
+    }
+    #[cfg(not(test))]
+    {
+        1000
+    }
 }
 
 /// Compact summary of a settled child task whose latest outcome has not yet
@@ -1570,12 +1598,21 @@ impl TaskService {
         false
     }
 
-    pub(crate) fn used_unexpected_cancel_auto_resume(&self, task_id: &TaskId) -> bool {
+    pub(crate) fn exhausted_unexpected_cancel_auto_resume(&self, task_id: &TaskId) -> bool {
         self.live
             .lock()
             .ok()
             .and_then(|live| live.unexpected_cancel_auto_resume.get(task_id).copied())
-            == Some(AutoResumePhase::Used)
+            .is_some_and(|st| st.used >= MAX_UNEXPECTED_CANCEL_AUTO_RESUMES && !st.in_flight)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unexpected_cancel_auto_resume_count(&self, task_id: &TaskId) -> (u8, bool) {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.unexpected_cancel_auto_resume.get(task_id).copied())
+            .map_or((0, false), |st| (st.used, st.in_flight))
     }
 
     pub(crate) fn clear_unexpected_cancel_auto_resume(&self, task_id: &TaskId) {
@@ -1584,10 +1621,58 @@ impl TaskService {
         }
     }
 
-    /// On the first unrequested `AcpUnexpectedCancel` (non-429) of an active
-    /// `Working` delegated sub-task, hold `Working` and spawn a single
-    /// automatic same-session continuation (`1/1`) after the ACP driver
-    /// finishes recycling/parking the cancelled process.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_unread_failover(
+        &self,
+        parent_asid: &str,
+        task_id: &TaskId,
+        attempt: u32,
+        from_agent: &str,
+        from_model: Option<&str>,
+        to_agent: &str,
+        to_model: Option<&str>,
+        reason: Option<&str>,
+    ) {
+        if parent_asid.is_empty() {
+            return;
+        }
+        let Ok(mut live) = self.live.lock() else {
+            return;
+        };
+        if live.unread_failovers.len() >= 512 && !live.unread_failovers.contains_key(parent_asid) {
+            live.unread_failovers.clear();
+        }
+        let queue = live
+            .unread_failovers
+            .entry(parent_asid.to_owned())
+            .or_default();
+        if queue.len() >= 32 {
+            queue.remove(0);
+        }
+        queue.push(serde_json::json!({
+            "task_id": task_id.0,
+            "attempt": attempt,
+            "from_agent": from_agent,
+            "from_model": from_model,
+            "to_agent": to_agent,
+            "to_model": to_model,
+            "reason": reason,
+        }));
+    }
+
+    pub(crate) fn take_unread_failovers(&self, parent_asid: &str) -> Vec<Value> {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|mut live| live.unread_failovers.remove(parent_asid))
+            .unwrap_or_default()
+    }
+
+    /// On up to [`MAX_UNEXPECTED_CANCEL_AUTO_RESUMES`] unrequested
+    /// `AcpUnexpectedCancel` (non-429) interruptions of an active `Working`
+    /// delegated sub-task, hold `Working`, wait a staggered cooldown (longer on
+    /// repeated or simultaneous provider-wide cancels), and resume in the same
+    /// session after the ACP driver finishes parking the cancelled process.
     pub(crate) async fn claim_or_hold_unexpected_cancel_auto_resume(
         &self,
         state: &AppState,
@@ -1618,31 +1703,95 @@ impl TaskService {
             } if bound_asid == asid => agent_id.clone(),
             _ => return false,
         };
-        {
+        let (attempt_num, delay_ms) = {
             let Ok(mut live) = self.live.lock() else {
                 return false;
             };
-            match live.unexpected_cancel_auto_resume.get(&task.id).copied() {
-                Some(AutoResumePhase::InFlight) => return true,
-                Some(AutoResumePhase::Used) => return false,
-                None => {
-                    live.unexpected_cancel_auto_resume
-                        .insert(task.id.clone(), AutoResumePhase::InFlight);
-                }
+            let current = live
+                .unexpected_cancel_auto_resume
+                .get(&task.id)
+                .copied()
+                .unwrap_or(AutoResumeState {
+                    used: 0,
+                    in_flight: false,
+                });
+            if current.in_flight {
+                return true;
             }
-        }
+            if current.used >= MAX_UNEXPECTED_CANCEL_AUTO_RESUMES {
+                return false;
+            }
+            let next_attempt = current.used + 1;
+            let now = std::time::Instant::now();
+            const BURST_WINDOW: Duration = Duration::from_secs(5);
+            while live
+                .recent_unexpected_cancels
+                .front()
+                .is_some_and(|(_, at)| now.duration_since(*at) > BURST_WINDOW)
+            {
+                live.recent_unexpected_cancels.pop_front();
+            }
+            let burst_rank = live
+                .recent_unexpected_cancels
+                .iter()
+                .filter(|(kind, _)| kind == &agent_id)
+                .count();
+            if live.recent_unexpected_cancels.len() >= 64 {
+                live.recent_unexpected_cancels.pop_front();
+            }
+            live.recent_unexpected_cancels
+                .push_back((agent_id.clone(), now));
+            live.unexpected_cancel_auto_resume.insert(
+                task.id.clone(),
+                AutoResumeState {
+                    used: current.used,
+                    in_flight: true,
+                },
+            );
+            let delay_ms = unexpected_cancel_backoff_ms(
+                next_attempt,
+                burst_rank,
+                unexpected_cancel_backoff_unit_ms(),
+            );
+            (next_attempt, delay_ms)
+        };
 
         let state_clone = state.clone();
         let task_id = task.id.clone();
         let asid_owned = asid.to_owned();
         let original_err = err.clone();
+        let max_attempts = MAX_UNEXPECTED_CANCEL_AUTO_RESUMES;
+        let delay_secs = (delay_ms / 1000).max(1);
         self.note_progress(
             state,
             &task_id,
-            "Auto-resuming interrupted turn in same session (1/1) after unrequested cancel",
+            &format!(
+                "Auto-resuming interrupted turn in same session ({attempt_num}/{max_attempts}) after {delay_secs}s cooldown"
+            ),
         )
         .await;
         tokio::spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            {
+                let Some(current) = state_clone.tasks.task(&task_id).await.ok().flatten() else {
+                    if let Ok(mut live) = state_clone.tasks.live.lock() {
+                        if let Some(st) = live.unexpected_cancel_auto_resume.get_mut(&task_id) {
+                            st.in_flight = false;
+                        }
+                    }
+                    return;
+                };
+                if current.state != TaskState::Working {
+                    if let Ok(mut live) = state_clone.tasks.live.lock() {
+                        if let Some(st) = live.unexpected_cancel_auto_resume.get_mut(&task_id) {
+                            st.in_flight = false;
+                        }
+                    }
+                    return;
+                }
+            }
             let resume_outcome = tokio::time::timeout(Duration::from_secs(30), async {
                 let manager = state_clone
                     .agent_runtime
@@ -1667,12 +1816,16 @@ impl TaskService {
                         return Ok(false);
                     }
                 }
-                let display = "[Muqun automatic recovery (1/1): continuing interrupted turn]";
-                let wire = "[Muqun automatic recovery (1/1): your previous turn ended unexpectedly with stopReason=cancelled without a stop request. Continue the assigned task from your current progress in this conversation, verify any partial changes, and call tasks.complete (outcome \"done\" or \"blocked\") when finished.]";
+                let display = format!(
+                    "[Muqun automatic recovery ({attempt_num}/{max_attempts}): continuing interrupted turn]"
+                );
+                let wire = format!(
+                    "[Muqun automatic recovery ({attempt_num}/{max_attempts}): your previous turn ended unexpectedly with stopReason=cancelled without a stop request. Continue the assigned task from your current progress in this conversation, verify any partial changes, and call tasks.complete (outcome \"done\" or \"blocked\") when finished.]"
+                );
                 let sid = AgentSessionId(asid_owned.clone());
                 manager
                     .prompts()
-                    .send_prompt_with_display(&sid, wire, display, &[], None)
+                    .send_prompt_with_display(&sid, &wire, &display, &[], None)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(true)
@@ -1680,8 +1833,13 @@ impl TaskService {
             .await;
 
             if let Ok(mut live) = state_clone.tasks.live.lock() {
-                live.unexpected_cancel_auto_resume
-                    .insert(task_id.clone(), AutoResumePhase::Used);
+                live.unexpected_cancel_auto_resume.insert(
+                    task_id.clone(),
+                    AutoResumeState {
+                        used: attempt_num,
+                        in_flight: false,
+                    },
+                );
             }
 
             let err_detail = match resume_outcome {
@@ -1703,7 +1861,7 @@ impl TaskService {
                 let combined_err = AgentErrorInfo {
                     name: original_err.name.clone(),
                     message: format!(
-                        "{}; automatic same-session resume (1/1) failed: {resume_err}",
+                        "{}; automatic same-session resume ({attempt_num}/{max_attempts}) failed: {resume_err}",
                         original_err.message
                     ),
                     status: original_err.status,
@@ -4885,6 +5043,7 @@ impl TaskService {
                         return Err(TaskError::from(err));
                     }
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
+                    self.clear_unexpected_cancel_auto_resume(&task.id);
                     self.on_turn_sent(&task.id).await;
                     let effective_delivery_state = if task.state == TaskState::Waiting {
                         "started_new_turn"
@@ -5203,6 +5362,7 @@ impl TaskService {
                         return Err(TaskError::from(err));
                     }
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
+                    self.clear_unexpected_cancel_auto_resume(&task.id);
                     self.on_turn_sent(&task.id).await;
                     self.take_queued_sends(&reopened.id);
                     self.take_steered_send(&reopened.id);
@@ -11224,9 +11384,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn unexpected_cancel_backoff_staggers_concurrent_provider_bursts() {
+        assert_eq!(unexpected_cancel_backoff_ms(1, 0, 1000), 4_000);
+        assert_eq!(unexpected_cancel_backoff_ms(1, 1, 1000), 7_000);
+        assert_eq!(unexpected_cancel_backoff_ms(1, 2, 1000), 10_000);
+        assert_eq!(unexpected_cancel_backoff_ms(2, 0, 1000), 15_000);
+        assert_eq!(unexpected_cancel_backoff_ms(2, 2, 1000), 23_000);
+        assert_eq!(unexpected_cancel_backoff_ms(3, 0, 1000), 30_000);
+        assert_eq!(unexpected_cancel_backoff_ms(3, 2, 1000), 40_000);
+    }
+
     #[tokio::test]
-    async fn unexpected_cancel_auto_resumes_same_session_once_then_settles_failed_on_second_cancel()
-    {
+    async fn unexpected_cancel_auto_resumes_same_session_three_times_with_backoff_before_failing() {
         let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
         let open_required = agent.open_required_sessions.clone();
         let prompts = agent.prompts.clone();
@@ -11234,8 +11404,6 @@ mod tests {
         agent.preparation_log = Some(prep_log.clone());
         let (state, id) = delegated(agent).await;
 
-        // Simulate recycled ACP process requiring `prepare_selected_session` before the next prompt.
-        open_required.lock().unwrap().insert(ASID.into());
         let unexpected_cancel = AgentDomainEvent::StatusChanged {
             asid: AgentSessionId(ASID.into()),
             status: AgentSessionStatus::Failed,
@@ -11248,23 +11416,38 @@ mod tests {
             seq: 10,
         };
 
-        // First unrequested cancel holds `Working` and spawns 1/1 same-session auto-resume.
-        assert!(!state.tasks.follow(&state, &unexpected_cancel).await);
-        assert_eq!(
-            state.tasks.get_for_test(&id).await.state,
-            TaskState::Working
-        );
+        for attempt in 1..=MAX_UNEXPECTED_CANCEL_AUTO_RESUMES {
+            open_required.lock().unwrap().insert(ASID.into());
+            assert!(!state.tasks.follow(&state, &unexpected_cancel).await);
+            assert_eq!(
+                state.tasks.get_for_test(&id).await.state,
+                TaskState::Working
+            );
 
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if state.tasks.used_unexpected_cancel_auto_resume(&id) {
-                    break;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let (used, in_flight) = state.tasks.unexpected_cancel_auto_resume_count(&id);
+                    if used == attempt && !in_flight {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("1/1 auto-resume must complete");
+            })
+            .await
+            .expect("staggered same-session auto-resume must complete");
+
+            let expected_marker = format!(
+                "Muqun automatic recovery ({attempt}/{MAX_UNEXPECTED_CANCEL_AUTO_RESUMES})"
+            );
+            assert!(
+                prompts
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|p| p.contains(&expected_marker)),
+                "expected {expected_marker} continuation prompt on same session"
+            );
+        }
 
         assert!(
             prep_log
@@ -11274,20 +11457,9 @@ mod tests {
                 .any(|(explicit, s)| *explicit && s == ASID),
             "prepare_selected_session must reopen same ASID"
         );
-        assert!(
-            prompts
-                .lock()
-                .unwrap()
-                .last()
-                .is_some_and(|p| p.contains("Muqun automatic recovery (1/1)")),
-            "continuation prompt must be sent to the same session"
-        );
-        assert_eq!(
-            state.tasks.get_for_test(&id).await.state,
-            TaskState::Working
-        );
+        assert!(state.tasks.exhausted_unexpected_cancel_auto_resume(&id));
 
-        // Second unrequested cancel on the same unfinished task must NOT loop; it settles Failed immediately.
+        // Fourth unrequested cancel on the same unfinished turn settles Failed immediately.
         assert!(state.tasks.follow(&state, &unexpected_cancel).await);
         let settled = state.tasks.get_for_test(&id).await;
         assert_eq!(settled.state, TaskState::Failed);

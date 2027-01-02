@@ -71,6 +71,8 @@ pub(crate) struct WorkSpec {
     pub isolation: Isolation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_escalation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_agent: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

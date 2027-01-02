@@ -272,7 +272,7 @@ async fn pick(
         Ok(current) => current,
         Err(error) => return failed(format!("current model pools could not be read: {error}")),
     };
-    let (strong, fast) = match current {
+    let (mut strong, mut fast) = match current {
         Some(current) => (
             candidates::probe_specs(state, current.request.shepherd_pool, true).await,
             candidates::probe_specs(state, current.request.agent_pool, false).await,
@@ -282,16 +282,17 @@ async fn pick(
             candidates::probe_worker_pool(state, &run.request).await,
         ),
     };
+    let item = run.state.items.iter().find(|item| item.task_id == task_id);
+    if let Some(pinned) = item.and_then(|item| item.spec.pinned_agent.as_deref()) {
+        strong.retain(|entry| entry.spec.agent.eq_ignore_ascii_case(pinned));
+        fast.retain(|entry| entry.spec.agent.eq_ignore_ascii_case(pinned));
+    }
     let pools = Pools {
         strong: strong.iter().map(|s| s.spec.clone()).collect(),
         fast: fast.iter().map(|s| s.spec.clone()).collect(),
     };
     let health: Vec<_> = strong.into_iter().chain(fast).collect();
-    let allow_escalation = run
-        .state
-        .items
-        .iter()
-        .find(|item| item.task_id == task_id)
+    let allow_escalation = item
         .and_then(|item| item.spec.allow_escalation)
         .unwrap_or(true);
     match handoff::next_candidate(&pools, &health, tier, exclude) {
@@ -1679,5 +1680,97 @@ async fn start_review(
     };
     ActionOutcome::Done {
         detail: json!({ "task_id": task_id.0, "fingerprint": fingerprint, "asid": asid, "reviewer": reviewer }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestration::kernel::types::{Input, WorkSpec};
+    use crate::orchestration::ReviewerSpec;
+    use crate::test_support::{test_state, FakeAgent};
+
+    #[tokio::test]
+    async fn pinned_agent_delegation_never_fails_over_to_another_agent() {
+        let state = test_state("admin", vec![]);
+        let grok = FakeAgent::new("grok").with_sessions(&[("g1", 1)]);
+        let claude = FakeAgent::new("claude").with_sessions(&[("c1", 1)]);
+        state.agent_runtime.attach_for_test(grok.manager()).await;
+        state.agent_runtime.attach_for_test(claude.manager()).await;
+
+        let spec_entry = |agent: &str, model: &str| ReviewerSpec {
+            agent: agent.into(),
+            model: Some(model.into()),
+            variant: None,
+            machine: None,
+        };
+        let mut req = crate::orchestration::tests::request();
+        req.client_ref = "pinned-agent-check".into();
+        req.agent_pool = vec![
+            spec_entry("grok", "grok/default"),
+            spec_entry("claude", "claude/default"),
+        ];
+        req.shepherd_pool = vec![spec_entry("claude", "claude/opus")];
+        let (run, _) = crate::orchestration::store::reserve(&state.db, "owner".into(), req)
+            .await
+            .unwrap();
+        let run_id = run.id.clone();
+        crate::orchestration::kernel::submit(
+            &state,
+            &run_id,
+            Input::ItemCreated {
+                task_id: "t_pinned".into(),
+                role: Role::Bot,
+                title: "Pinned Grok Bot".into(),
+                spec: WorkSpec {
+                    pinned_agent: Some("grok".into()),
+                    ..Default::default()
+                },
+                agent: Some(spec_entry("grok", "grok/default")),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        crate::orchestration::kernel::submit(
+            &state,
+            &run_id,
+            Input::ItemCreated {
+                task_id: "t_unpinned".into(),
+                role: Role::Bot,
+                title: "Pool Bot".into(),
+                spec: WorkSpec::default(),
+                agent: Some(spec_entry("grok", "grok/default")),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let make_row = |task_id: &str| crate::tasks::attempts::AttemptRow {
+            task_id: task_id.into(),
+            n: 1,
+            agent: "grok".into(),
+            model: Some("grok/default".into()),
+            variant: None,
+            machine: None,
+            cwd: None,
+            asid: Some("g1".into()),
+            started_ms: 1,
+            ended_ms: None,
+            end_reason: None,
+            end_requested: None,
+        };
+
+        assert!(
+            !has_alternative_bot_candidate(&state, &run_id, "t_pinned", &make_row("t_pinned"))
+                .await,
+            "explicitly pinned agent_id=\"grok\" must never fail over to claude"
+        );
+        assert!(
+            has_alternative_bot_candidate(&state, &run_id, "t_unpinned", &make_row("t_unpinned"))
+                .await,
+            "unpinned pool Bot may still fail over to claude/default"
+        );
     }
 }
