@@ -196,6 +196,7 @@ mod tests {
                         text: format!("row-{i}:{}", "a".repeat(body_len)),
                     },
                     seq: (i + 1) as u64,
+                    created_ms: None,
                     updated_ms: 1000 + i as u64,
                     ordinal: i as u64,
                     generation: None,

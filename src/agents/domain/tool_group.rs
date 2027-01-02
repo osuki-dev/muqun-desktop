@@ -714,6 +714,7 @@ pub fn compact_header_item(item: &TimelineItem) -> TimelineItem {
         role: item.role,
         part,
         seq: item.seq,
+        created_ms: item.created_ms,
         updated_ms: item.updated_ms,
         ordinal: item.ordinal,
         attachments: None,
@@ -784,10 +785,14 @@ pub fn build_tool_group_from_refs(
     let mut span: Option<(u64, u64)> = None;
     let mut max_seq = first.seq;
     let mut max_updated_ms = first.updated_ms;
+    let mut min_created_ms: Option<u64> = None;
 
     for &item in visible {
         max_seq = max_seq.max(item.seq);
         max_updated_ms = max_updated_ms.max(item.updated_ms);
+        if let Some(created) = item.created_ms {
+            min_created_ms = Some(min_created_ms.map_or(created, |cur| cur.min(created)));
+        }
         if matches!(item.part, AgentPart::Reasoning { .. }) {
             thoughts = thoughts.saturating_add(1);
         } else {
@@ -856,6 +861,7 @@ pub fn build_tool_group_from_refs(
             surfaced,
         }),
         seq: max_seq,
+        created_ms: min_created_ms,
         updated_ms: max_updated_ms,
         ordinal: first.ordinal,
         attachments: None,
@@ -937,6 +943,7 @@ mod tests {
             role,
             part: AgentPart::Text { text: text.into() },
             seq: 1,
+            created_ms: None,
             updated_ms: 100,
             ordinal,
             attachments: None,
@@ -956,6 +963,7 @@ mod tests {
                 duration_ms: Some(250),
             },
             seq: 2,
+            created_ms: None,
             updated_ms: 200,
             ordinal,
             attachments: None,
@@ -972,6 +980,7 @@ mod tests {
             role: TimelineRole::Assistant,
             part: AgentPart::Tool(call),
             seq,
+            created_ms: None,
             updated_ms: 300 + seq,
             ordinal,
             attachments: None,

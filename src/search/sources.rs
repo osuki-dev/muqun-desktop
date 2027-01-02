@@ -445,6 +445,7 @@ pub(crate) mod codex {
             role,
             part,
             seq: 0,
+            created_ms: None,
             updated_ms: at,
             ordinal: 0,
             attachments: None,

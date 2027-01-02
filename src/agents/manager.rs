@@ -1921,6 +1921,10 @@ impl AgentManager {
             .and_then(Value::as_str)
             .unwrap_or("running")
             .to_string();
+        let created_ms = info
+            .pointer("/time/started")
+            .and_then(Value::as_u64)
+            .filter(|&t| t > 0);
         let updated_ms = info
             .pointer("/time/completed")
             .or_else(|| info.pointer("/time/started"))
@@ -1941,6 +1945,7 @@ impl AgentManager {
                 truncated: false,
             },
             seq: 0,
+            created_ms,
             updated_ms,
             ordinal: 0,
             attachments: None,

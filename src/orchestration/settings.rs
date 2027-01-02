@@ -240,6 +240,26 @@ pub(crate) async fn forget_session_switch(
     .await
 }
 
+/// Clear only the per-session orchestration switch override for `(agent, asid)`
+/// so the conversation follows the global `enabled` setting again while keeping
+/// any configured per-session model pool overrides intact. Returns `true` when
+/// a stored switch existed and was removed.
+pub(crate) async fn clear_session_switch(
+    db: &SqliteStore,
+    agent: &str,
+    asid: &str,
+) -> anyhow::Result<bool> {
+    let (agent, asid) = (agent.to_owned(), asid.to_owned());
+    db.call(move |db| {
+        let removed = db.execute(
+            "DELETE FROM orchestration_session_switches WHERE agent=?1 AND asid=?2",
+            params![agent, asid],
+        )?;
+        Ok(removed > 0)
+    })
+    .await
+}
+
 /// Store the switch of session `asid` of agent `agent`. `true` when that
 /// changed what was stored, including a first value for a session that had
 /// none.

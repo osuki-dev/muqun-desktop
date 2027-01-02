@@ -156,6 +156,7 @@ pub struct AgentCatalogQuery {
 pub struct AgentTargetQuery {
     pub agent_id: Option<String>,
     pub asid: Option<String>,
+    pub directory: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -164,6 +165,7 @@ pub struct ShellOutputQuery {
     pub limit: Option<usize>,
     pub agent_id: Option<String>,
     pub asid: Option<String>,
+    pub directory: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5750,6 +5752,33 @@ async fn resolve_worktree_manager(
     .await
 }
 
+async fn resolve_shell_directory(
+    manager: &crate::agents::manager::AgentManager,
+    directory: Option<&str>,
+    asid: Option<&str>,
+) -> Option<String> {
+    if let Some(expanded) = expand_directory_param(directory) {
+        return Some(expanded);
+    }
+    let asid = asid.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some(dir) = manager
+        .mirror()
+        .session_info(&AgentSessionId(asid.to_owned()))
+        .await
+        .and_then(|info| info.directory)
+        .filter(|d| !d.trim().is_empty())
+    {
+        return Some(dir);
+    }
+    manager
+        .sessions()
+        .get_session(asid)
+        .await
+        .ok()
+        .and_then(|info| info.directory)
+        .filter(|d| !d.trim().is_empty())
+}
+
 async fn list_agent_shells(
     State(state): State<AppState>,
     Query(query): Query<AgentCatalogQuery>,
@@ -5762,9 +5791,11 @@ async fn list_agent_shells(
         query.asid.as_deref(),
     )
     .await?;
+    let directory =
+        resolve_shell_directory(&manager, query.directory.as_deref(), query.asid.as_deref()).await;
     let shells = manager
         .agent()
-        .list_shells(expand_directory_param(query.directory.as_deref()).as_deref())
+        .list_shells(directory.as_deref())
         .await
         .map_err(agent_error)?;
     Ok(Json(content_envelope(json!(shells))))
@@ -5783,9 +5814,11 @@ async fn get_agent_shell(
         query.asid.as_deref(),
     )
     .await?;
+    let directory =
+        resolve_shell_directory(&manager, query.directory.as_deref(), query.asid.as_deref()).await;
     let shell = manager
         .agent()
-        .get_shell(&shell_id)
+        .get_shell(&shell_id, directory.as_deref())
         .await
         .map_err(agent_error)?;
     Ok(Json(content_envelope(shell)))
@@ -5804,9 +5837,11 @@ async fn get_agent_shell_output(
         query.asid.as_deref(),
     )
     .await?;
+    let directory =
+        resolve_shell_directory(&manager, query.directory.as_deref(), query.asid.as_deref()).await;
     let output = manager
         .agent()
-        .get_shell_output(&shell_id, query.cursor, query.limit)
+        .get_shell_output(&shell_id, directory.as_deref(), query.cursor, query.limit)
         .await
         .map_err(agent_error)?;
     Ok(Json(content_envelope(output)))
@@ -5825,9 +5860,11 @@ async fn kill_agent_shell(
         query.asid.as_deref(),
     )
     .await?;
+    let directory =
+        resolve_shell_directory(&manager, query.directory.as_deref(), query.asid.as_deref()).await;
     let shell = manager
         .agent()
-        .kill_shell(&shell_id)
+        .kill_shell(&shell_id, directory.as_deref())
         .await
         .map_err(agent_error)?;
     Ok(Json(content_envelope(
@@ -9087,6 +9124,7 @@ mod tests {
             role: crate::agents::domain::TimelineRole::Assistant,
             part: crate::agents::domain::AgentPart::Text { text: text.clone() },
             seq: 0,
+            created_ms: None,
             updated_ms: 0,
             ordinal: 0,
             attachments: None,
@@ -9515,6 +9553,7 @@ mod tests {
                     text: format!("User prompt {turn}"),
                 },
                 seq: idx as u64 + 1,
+                created_ms: None,
                 updated_ms: 100 + idx as u64,
                 ordinal: 0,
                 attachments: None,
@@ -9531,6 +9570,7 @@ mod tests {
                     text: format!("Assistant answer {turn}"),
                 },
                 seq: idx as u64 + 1,
+                created_ms: None,
                 updated_ms: 100 + idx as u64,
                 ordinal: 0,
                 attachments: None,
@@ -9549,6 +9589,7 @@ mod tests {
                 text: "Run full audit".into(),
             },
             seq: idx as u64 + 1,
+            created_ms: None,
             updated_ms: 100 + idx as u64,
             ordinal: 0,
             attachments: None,
@@ -9594,6 +9635,7 @@ mod tests {
                     },
                 }),
                 seq: (idx + call_idx) as u64 + 1,
+                created_ms: None,
                 updated_ms: 500 + call_idx as u64,
                 ordinal: call_idx as u64,
                 attachments: None,
@@ -9732,6 +9774,7 @@ mod tests {
                     text: format!("Question {turn}"),
                 },
                 seq,
+                created_ms: None,
                 updated_ms: seq,
                 ordinal: 0,
                 attachments: None,
@@ -9763,6 +9806,7 @@ mod tests {
                         time: ToolTime::default(),
                     }),
                     seq,
+                    created_ms: None,
                     updated_ms: seq,
                     ordinal: k as u64,
                     attachments: None,
@@ -9780,6 +9824,7 @@ mod tests {
                     text: format!("Answer {turn}"),
                 },
                 seq,
+                created_ms: None,
                 updated_ms: seq,
                 ordinal: 0,
                 attachments: None,
@@ -10086,6 +10131,7 @@ mod tests {
                 text: "Can we inspect the local styles without touching the old task?".into(),
             },
             seq: 55,
+            created_ms: None,
             updated_ms: crate::tasks::domain::now_ms() + 10_000,
             ordinal: 55,
             attachments: None,
@@ -10132,6 +10178,7 @@ mod tests {
                         text: format!("{prefix} message {i}"),
                     },
                     seq: (i + 1) as u64,
+                    created_ms: None,
                     updated_ms: base_ms + i as u64,
                     ordinal: 0,
                     attachments: None,
@@ -10282,8 +10329,9 @@ mod tests {
 
     #[tokio::test]
     async fn scoped_shell_routes_target_requested_agent_or_session_when_primary_differs() {
-        let opencode =
+        let mut opencode =
             crate::test_support::FakeAgent::new("opencode").with_sessions(&[("oc-shell-ses", 1)]);
+        opencode.sessions[0].directory = Some("/work/custom".into());
         let codex =
             crate::test_support::FakeAgent::new("codex").with_sessions(&[("cx-shell-ses", 1)]);
         let state = state_with(vec![opencode, codex]).await;
@@ -10327,12 +10375,14 @@ mod tests {
             Query(AgentTargetQuery {
                 agent_id: None,
                 asid: Some("oc-shell-ses".into()),
+                directory: None,
             }),
             device_headers(),
         )
         .await
         .expect("get_agent_shell with asid");
         assert_eq!(shell_info["data"]["id"], "sh_1");
+        assert_eq!(shell_info["data"]["directory"], "/work/custom");
 
         let Json(output) = get_agent_shell_output(
             State(state.clone()),
@@ -10341,20 +10391,23 @@ mod tests {
                 cursor: Some(0),
                 limit: Some(50),
                 agent_id: Some("opencode".into()),
-                asid: None,
+                asid: Some("oc-shell-ses".into()),
+                directory: None,
             }),
             device_headers(),
         )
         .await
         .expect("get_agent_shell_output with agent_id");
         assert_eq!(output["data"]["output"], "ok\n");
+        assert_eq!(output["data"]["directory"], "/work/custom");
 
         let Json(killed) = kill_agent_shell(
             State(state.clone()),
             Path("sh_1".into()),
             Query(AgentTargetQuery {
                 agent_id: Some("opencode".into()),
-                asid: None,
+                asid: Some("oc-shell-ses".into()),
+                directory: None,
             }),
             device_headers(),
         )
@@ -10362,6 +10415,7 @@ mod tests {
         .expect("kill_agent_shell with agent_id");
         assert_eq!(killed["data"]["killed"], true);
         assert_eq!(killed["data"]["shell"]["status"], "stopped");
+        assert_eq!(killed["data"]["shell"]["directory"], "/work/custom");
 
         // 3. Legacy unparameterized request falls back to attached shell-capable OpenCode
         //    instead of failing with 501 on primary Codex.
@@ -10440,6 +10494,7 @@ mod tests {
             Query(AgentTargetQuery {
                 agent_id: None,
                 asid: Some("oc-wt-ses".into()),
+                directory: None,
             }),
             device_headers(),
             Json(CreateWorktreeBody {

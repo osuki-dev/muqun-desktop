@@ -1971,7 +1971,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         // A read needs none of the Gateway's tools.
         let params = json!({ "cwd": directory, "sessionId": id, "mcpServers": [] });
-        let mut projection = Projection::new(P::REQUIRE_MESSAGE_ID);
+        let mut projection = Projection::new_replay(P::REQUIRE_MESSAGE_ID);
         let result = async {
             let request = client
                 .start_request("session/load", params)
@@ -4172,7 +4172,11 @@ impl<P: AcpProvider> AcpDriver<P> {
             .map_err(AgentError::RequestFailed)?;
         let response = request.wait_with_timeout(RPC_TIMEOUT);
         tokio::pin!(response);
-        let mut projection = Projection::new(P::REQUIRE_MESSAGE_ID);
+        let mut projection = if acp_id.is_some() {
+            Projection::new_replay(P::REQUIRE_MESSAGE_ID)
+        } else {
+            Projection::new(P::REQUIRE_MESSAGE_ID)
+        };
         let mut deferred = Vec::new();
         let mut deferred_bytes: usize = 0;
         // Drain as the full load replays, instead of leaving the bounded transport
@@ -4315,6 +4319,19 @@ impl<P: AcpProvider> AcpDriver<P> {
                 return Err(error);
             }
         }
+        if !new_session
+            && P::LIVE_TIMELINE
+            && state
+                .projection
+                .rows
+                .values()
+                .any(|row| row.created_ms.is_none())
+        {
+            if let Ok(native_items) = P::live_timeline(directory, &native_id, &self.stop).await {
+                state.projection.backfill_timestamps(&native_items);
+            }
+        }
+        state.projection.set_replaying(false);
         if state.projection.elided() > 0 {
             tracing::info!(
                 session = %id,

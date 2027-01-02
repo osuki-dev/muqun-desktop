@@ -445,7 +445,7 @@ fn tail_snapshot_of(
 }
 
 pub(super) fn timeline_of(snapshot: &NativeSnapshot) -> Vec<crate::agents::domain::TimelineItem> {
-    let mut projection = crate::agents::adapters::acp::mapper::Projection::new(false);
+    let mut projection = crate::agents::adapters::acp::mapper::Projection::new_replay(false);
     for entry in &snapshot.entries {
         let replies: Vec<_> = entry["replies"]
             .as_array()

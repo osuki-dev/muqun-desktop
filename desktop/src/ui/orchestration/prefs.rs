@@ -436,6 +436,25 @@ pub(super) fn store_session_switch(s: &mut UiState, asid: &str, enabled: bool) {
     }
 }
 
+/// Clear a local per-session override when a gateway announces `{"enabled": null}`
+/// so the conversation follows the global switch again without pushing a stale
+/// override back on the next poll.
+pub(super) fn clear_session_switch(s: &mut UiState, asid: &str) {
+    if asid.is_empty() || asid.starts_with("new-") {
+        return;
+    }
+    if s.cfg.ui.mao.enabled {
+        s.orchestration.enabled_sessions.insert(asid.to_string());
+    } else {
+        s.orchestration.enabled_sessions.remove(asid);
+    }
+    if s.cfg.ui.mao.session_overrides.contains_key(asid) {
+        let mut next = s.cfg.ui.mao.clone();
+        next.session_overrides.remove(asid);
+        save_mao_prefs(s, next);
+    }
+}
+
 /// The local copy of the per-session switches: the value for a gateway that
 /// keeps none, and for when the gateway cannot be reached.
 fn keep_session_switch(s: &mut UiState, asid: &str, enabled: bool) {

@@ -69,8 +69,12 @@ async fn scope(db: &SqliteStore, run: &Run) -> anyhow::Result<(String, String)> 
     .await
 }
 
-pub(crate) async fn read(db: &SqliteStore, run: &Run) -> anyhow::Result<Pools> {
-    let (agent, asid) = scope(db, run).await?;
+pub(crate) async fn read_for_session(
+    db: &SqliteStore,
+    agent: &str,
+    asid: &str,
+) -> anyhow::Result<Pools> {
+    let (agent, asid) = (agent.to_owned(), asid.to_owned());
     let mut value = db
         .call(move |db| {
             let raw: Option<String> = db
@@ -92,6 +96,61 @@ pub(crate) async fn read(db: &SqliteStore, run: &Run) -> anyhow::Result<Pools> {
         value.agent_pool = global.agent_pool;
     }
     Ok(value)
+}
+
+pub(crate) async fn read(db: &SqliteStore, run: &Run) -> anyhow::Result<Pools> {
+    let (agent, asid) = scope(db, run).await?;
+    read_for_session(db, &agent, &asid).await
+}
+
+/// Compare-and-set per-session model pools before or during runs.
+pub(crate) async fn write_for_session(
+    db: &SqliteStore,
+    agent: &str,
+    asid: &str,
+    patch: Patch,
+) -> anyhow::Result<bool> {
+    let (agent, asid) = (agent.to_owned(), asid.to_owned());
+    db.call(move |db| {
+        let tx = db.transaction()?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT body FROM orchestration_pool_overrides WHERE agent=?1 AND asid=?2",
+                params![agent, asid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let rev = raw
+            .map(|raw| serde_json::from_str::<Pools>(&raw))
+            .transpose()?
+            .unwrap_or_default()
+            .rev;
+        if rev != patch.base_rev {
+            return Ok(false);
+        }
+        let value = Pools {
+            rev: rev + 1,
+            independent: patch.independent,
+            shepherd_pool: if patch.independent {
+                patch.shepherd_pool
+            } else {
+                Vec::new()
+            },
+            agent_pool: if patch.independent {
+                patch.agent_pool
+            } else {
+                Vec::new()
+            },
+        };
+        tx.execute(
+            "INSERT INTO orchestration_pool_overrides(agent,asid,body) VALUES(?1,?2,?3)
+            ON CONFLICT(agent,asid) DO UPDATE SET body=excluded.body",
+            params![agent, asid, serde_json::to_string(&value)?],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    })
+    .await
 }
 
 /// Compare-and-set; a stale device never overwrites a newer scope choice.
@@ -145,8 +204,10 @@ pub(crate) async fn write(db: &SqliteStore, run: &Run, patch: Patch) -> anyhow::
     .await
 }
 
-pub(crate) async fn effective(db: &SqliteStore, run: &Run) -> anyhow::Result<settings::Settings> {
-    let local = read(db, run).await?;
+async fn effective_from_local(
+    db: &SqliteStore,
+    local: Pools,
+) -> anyhow::Result<settings::Settings> {
     if local.independent {
         Ok(settings::Settings {
             rev: local.rev | (1 << 63),
@@ -163,8 +224,30 @@ pub(crate) async fn effective(db: &SqliteStore, run: &Run) -> anyhow::Result<set
     }
 }
 
+pub(crate) async fn effective(db: &SqliteStore, run: &Run) -> anyhow::Result<settings::Settings> {
+    let local = read(db, run).await?;
+    effective_from_local(db, local).await
+}
+
+async fn pre_run_override_for_asid(db: &SqliteStore, asid: &str) -> anyhow::Result<Option<Pools>> {
+    let target = asid.to_owned();
+    db.call(move |db| {
+        let mut stmt = db.prepare("SELECT body FROM orchestration_pool_overrides WHERE asid=?1")?;
+        let rows = stmt
+            .query_map([target], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if rows.len() == 1 {
+            return Ok(Some(serde_json::from_str::<Pools>(&rows[0])?));
+        }
+        Ok(None)
+    })
+    .await
+}
+
 /// Ordinary continuations after a run ended still use that conversation's
-/// scope. Durable parent links also cover warm Bots without an active run.
+/// scope. Durable parent links also cover warm Bots without an active run, and
+/// pre-configured session pools (`PUT /api/orchestrations/sessions/{asid}/pools`)
+/// apply even before the conversation's first run.
 pub(crate) async fn for_caller(
     db: &SqliteStore,
     asid: Option<&str>,
@@ -174,6 +257,14 @@ pub(crate) async fn for_caller(
         return effective(db, &run).await;
     }
     if let Some(asid) = asid {
+        if let Some(mut local) = pre_run_override_for_asid(db, asid).await? {
+            if !local.independent {
+                let global = settings::read(db).await?;
+                local.shepherd_pool = global.shepherd_pool;
+                local.agent_pool = global.agent_pool;
+            }
+            return effective_from_local(db, local).await;
+        }
         let parents = store::all_session_parents(db).await?;
         let mut current = asid;
         let mut seen = std::collections::HashSet::new();
@@ -183,6 +274,14 @@ pub(crate) async fn for_caller(
             };
             if let Some(run) = store::latest_for_caller(db, Some(parent), None).await? {
                 return effective(db, &run).await;
+            }
+            if let Some(mut local) = pre_run_override_for_asid(db, parent).await? {
+                if !local.independent {
+                    let global = settings::read(db).await?;
+                    local.shepherd_pool = global.shepherd_pool;
+                    local.agent_pool = global.agent_pool;
+                }
+                return effective_from_local(db, local).await;
             }
             current = parent;
         }

@@ -179,6 +179,10 @@ pub struct OpencodeDriver {
     /// Remembered session directories so `get_vcs_diff` avoids an extra
     /// `GET /api/session/{id}` roundtrip when the session was already loaded.
     session_dirs: Mutex<HashMap<String, String>>,
+    /// Remembered background shell directories from `list_shells(directory)` so
+    /// subsequent `get_shell`, `get_shell_output`, or `kill_shell` calls omit no
+    /// `location[directory]` even when a client sends only `shell_id`.
+    shell_dirs: Mutex<HashMap<String, String>>,
     /// Latest context usage observed from `get_timeline` messages so opening a
     /// session populates `info.context_usage` without an extra `/context` read.
     context_usage: Mutex<HashMap<String, crate::agents::domain::SessionContextUsage>>,
@@ -221,6 +225,7 @@ impl OpencodeDriver {
             catalog_cache: Mutex::new(HashMap::new()),
             earlier: Mutex::new(HashMap::new()),
             session_dirs: Mutex::new(HashMap::new()),
+            shell_dirs: Mutex::new(HashMap::new()),
             context_usage: Mutex::new(HashMap::new()),
             rate_limit: Mutex::new(None),
             limits_epoch: AtomicU64::new(0),
@@ -489,6 +494,40 @@ impl OpencodeDriver {
         if let Ok(mut primed) = self.primed.lock() {
             primed.insert(session_id.to_string());
         }
+    }
+
+    fn remember_shell_dirs(&self, requested_dir: Option<&str>, shells: &[Value]) {
+        let mut map = self.shell_dirs.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() > 512 {
+            map.clear();
+        }
+        let fallback = requested_dir.map(str::trim).filter(|d| !d.is_empty());
+        for shell in shells {
+            let Some(id) = shell.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let dir = shell
+                .get("cwd")
+                .or_else(|| shell.get("directory"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .or(fallback);
+            if let Some(dir) = dir {
+                map.insert(id.to_owned(), dir.to_owned());
+            }
+        }
+    }
+
+    fn effective_shell_dir(&self, shell_id: &str, requested_dir: Option<&str>) -> Option<String> {
+        if let Some(dir) = requested_dir.map(str::trim).filter(|d| !d.is_empty()) {
+            return Some(dir.to_owned());
+        }
+        self.shell_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(shell_id)
+            .cloned()
     }
 
     fn cached_catalog(&self, key: &str) -> Option<AgentCatalog> {
@@ -1044,7 +1083,7 @@ impl AgentPort for OpencodeDriver {
                         continue;
                     }
                     if let Some(shell_id) = shell.get("id").and_then(Value::as_str) {
-                        if let Err(error) = self.client.kill_shell(shell_id).await {
+                        if let Err(error) = self.client.kill_shell(shell_id, dir.as_deref()).await {
                             tracing::debug!(
                                 session_id,
                                 shell_id,
@@ -1597,24 +1636,53 @@ impl AgentPort for OpencodeDriver {
         &'a self,
         directory: Option<&'a str>,
     ) -> AgentFuture<'a, Vec<serde_json::Value>> {
-        Box::pin(async move { self.client.list_shells(directory).await })
+        Box::pin(async move {
+            let shells = self.client.list_shells(directory).await?;
+            self.remember_shell_dirs(directory, &shells);
+            Ok(shells)
+        })
     }
 
-    fn get_shell<'a>(&'a self, shell_id: &'a str) -> AgentFuture<'a, serde_json::Value> {
-        Box::pin(async move { self.client.get_shell(shell_id).await })
+    fn get_shell<'a>(
+        &'a self,
+        shell_id: &'a str,
+        directory: Option<&'a str>,
+    ) -> AgentFuture<'a, serde_json::Value> {
+        Box::pin(async move {
+            let dir = self.effective_shell_dir(shell_id, directory);
+            self.client.get_shell(shell_id, dir.as_deref()).await
+        })
     }
 
     fn get_shell_output<'a>(
         &'a self,
         shell_id: &'a str,
+        directory: Option<&'a str>,
         cursor: Option<u64>,
         limit: Option<usize>,
     ) -> AgentFuture<'a, serde_json::Value> {
-        Box::pin(async move { self.client.get_shell_output(shell_id, cursor, limit).await })
+        Box::pin(async move {
+            let dir = self.effective_shell_dir(shell_id, directory);
+            self.client
+                .get_shell_output(shell_id, dir.as_deref(), cursor, limit)
+                .await
+        })
     }
 
-    fn kill_shell<'a>(&'a self, shell_id: &'a str) -> AgentFuture<'a, serde_json::Value> {
-        Box::pin(async move { self.client.kill_shell(shell_id).await })
+    fn kill_shell<'a>(
+        &'a self,
+        shell_id: &'a str,
+        directory: Option<&'a str>,
+    ) -> AgentFuture<'a, serde_json::Value> {
+        Box::pin(async move {
+            let dir = self.effective_shell_dir(shell_id, directory);
+            let res = self.client.kill_shell(shell_id, dir.as_deref()).await?;
+            self.shell_dirs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(shell_id);
+            Ok(res)
+        })
     }
 
     fn get_inbox<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, Vec<serde_json::Value>> {

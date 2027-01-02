@@ -297,6 +297,7 @@ mod tests {
             role,
             part,
             seq: 0,
+            created_ms: None,
             updated_ms: 1_000,
             ordinal: 0,
             attachments: None,

@@ -439,6 +439,10 @@ fn map_message_with_budget(
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("assistant");
+    let created_ms = msg
+        .pointer("/time/created")
+        .and_then(Value::as_u64)
+        .filter(|&t| t > 0);
     let updated_ms = msg
         .pointer("/time/completed")
         .or_else(|| msg.pointer("/time/streamed"))
@@ -462,6 +466,7 @@ fn map_message_with_budget(
                 role,
                 part: $part,
                 seq: 0,
+                created_ms,
                 updated_ms,
                 ordinal: $ordinal,
                 attachments: $attachments,
@@ -3016,5 +3021,39 @@ mod catalog_tests {
             map_saved_permission(&json!({ "action": "bash" })).is_none(),
             "an entry with no id is nothing the delete route could name"
         );
+    }
+
+    #[test]
+    fn map_message_records_created_ms_separately_from_completed_updated_ms() {
+        let asid = AgentSessionId("ses_time".to_string());
+        let rows = map_message(
+            &json!({
+                "id": "msg_1",
+                "type": "assistant",
+                "time": {
+                    "created": 1_700_000_001_000u64,
+                    "completed": 1_700_000_009_500u64
+                },
+                "parts": [
+                    { "type": "text", "text": "Finished answer" }
+                ]
+            }),
+            &asid,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].created_ms, Some(1_700_000_001_000));
+        assert_eq!(rows[0].updated_ms, 1_700_000_009_500);
+
+        let untimed = map_message(
+            &json!({
+                "id": "msg_2",
+                "type": "user",
+                "text": "No time object"
+            }),
+            &asid,
+        );
+        assert_eq!(untimed.len(), 1);
+        assert_eq!(untimed[0].created_ms, None);
+        assert_eq!(untimed[0].updated_ms, 0);
     }
 }

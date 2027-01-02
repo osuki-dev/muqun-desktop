@@ -1350,12 +1350,32 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                 "parameters":[{"name":"asid","in":"path","required":true,"schema":{"type":"string"}}],
                 "responses":{"200":{"description":"{asid, enabled}: enabled is true, false, or null when no device has set it for this session. A switch belongs to the agent that owns the session."},"400":{"description":"invalid_request: invalid session id"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"session_not_found: no connected agent owns this session"}}
             },"put": {
-                "summary":"Switch orchestration on or off for one agent session; a start in a session switched off is refused with shepherd_off",
+                "summary":"Switch orchestration on, off, or back to global (null, capability agent_orchestration_session_switch_v2) for one agent session; a start in a session switched off is refused with shepherd_off",
                 "parameters":[{"name":"asid","in":"path","required":true,"schema":{"type":"string"}}],
                 "requestBody": json_body(json!({"type":"object","additionalProperties":false,
                     "required":["enabled"],
-                    "properties":{"enabled":{"type":"boolean"}}})),
-                "responses":{"200":{"description":"{asid, enabled} as stored. A write that changes the stored value sends subscribe_orchestrations sockets one orchestration.settings frame with seq 0 and data {asid, enabled}; one that changes nothing sends none. The switch is forgotten when the session is deleted."},"400":{"description":"invalid_request: invalid session id or body"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"session_not_found: no connected agent owns this session; nothing is stored"}}
+                    "properties":{"enabled":{"type":["boolean","null"]}}})),
+                "responses":{"200":{"description":"{asid, enabled} as stored (null when reset to follow global settings). A write that changes the stored value sends subscribe_orchestrations sockets one orchestration.settings frame with seq 0 and data {asid, enabled}; one that changes nothing sends none. The switch is forgotten when the session is deleted."},"400":{"description":"invalid_request: invalid session id or body"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"session_not_found: no connected agent owns this session; nothing is stored"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/sessions/{asid}/pools",
+            json!({"get": {
+                "summary":"Read the Lead and Bot model pools scoped to one agent session, including before its first orchestration run; requires agent_orchestration_session_pools_v1",
+                "parameters":[{"name":"asid","in":"path","required":true,"schema":{"type":"string"}}],
+                "responses":{"200":{"description":"Pools {rev, independent, shepherd_pool, agent_pool}. When independent is false, shepherd_pool and agent_pool reflect the current global settings."},"400":{"description":"invalid_request: invalid session id"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"session_not_found: no connected agent owns this session"}}
+            },"put": {
+                "summary":"Configure or reset independent Lead and Bot model pools for one agent session; honored on the session's first orchestration run and subsequent runs (requires agent_orchestration_session_pools_v1)",
+                "parameters":[{"name":"asid","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,
+                    "required":["base_rev","independent","shepherd_pool","agent_pool"],
+                    "properties":{
+                        "base_rev":{"type":"integer","minimum":0},
+                        "independent":{"type":"boolean"},
+                        "shepherd_pool":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["agent"],"properties":{"agent":{"type":"string","minLength":1},"model":{"type":"string"},"variant":{"type":"string"},"machine":{"type":"string"}}}},
+                        "agent_pool":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["agent"],"properties":{"agent":{"type":"string","minLength":1},"model":{"type":"string"},"variant":{"type":"string"},"machine":{"type":"string"}}}}
+                    }})),
+                "responses":{"200":{"description":"Pools {rev, independent, shepherd_pool, agent_pool} after the write"},"400":{"description":"invalid_request: invalid session id, revision, or model pools"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"session_not_found: no connected agent owns this session"},"409":{"description":"base_rev is not the stored rev; the body is the stored Pools"}}
             }}),
         ),
         (

@@ -284,7 +284,7 @@ pub(super) fn tail_timeline_at(
         .filter_map(Result::ok)
         .collect();
     rows.reverse();
-    let mut projection = crate::agents::adapters::acp::mapper::Projection::new(false);
+    let mut projection = crate::agents::adapters::acp::mapper::Projection::new_replay(false);
     for (kind, payload) in rows {
         if stop.is_cancelled() {
             break;

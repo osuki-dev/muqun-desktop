@@ -80,6 +80,10 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
             "/api/orchestrations/sessions/{asid}",
             get(intake::read_session_switch).put(intake::write_session_switch),
         )
+        .route(
+            "/api/orchestrations/sessions/{asid}/pools",
+            get(pools::read_session).put(pools::write_session),
+        )
 }
 
 pub(super) fn internal(error: impl std::fmt::Display) -> (StatusCode, Json<Value>) {

@@ -314,6 +314,25 @@ async fn start_run(
             request.shepherd_pool = local.shepherd_pool;
             request.agent_pool = local.agent_pool;
         }
+    } else if let Some(asid) = request.asid.as_deref() {
+        let agent = if !request.coordinator.trim().is_empty() {
+            Some(request.coordinator.clone())
+        } else {
+            state
+                .agent_runtime
+                .manager_for_session(asid)
+                .await
+                .map(|m| m.agent().kind().to_owned())
+        };
+        if let Some(agent) = agent {
+            let local = crate::orchestration::pools::read_for_session(&state.db, &agent, asid)
+                .await
+                .map_err(internal)?;
+            if local.independent {
+                request.shepherd_pool = local.shepherd_pool;
+                request.agent_pool = local.agent_pool;
+            }
+        }
     }
     // Optional Named Bot leading this run: resolve its profile so its primary
     // model, configured fallback chain, role persona, and session identity
@@ -1031,7 +1050,7 @@ async fn start_run(
                                 let _ = state.orchestration_events.send(
                                     crate::orchestration::events::OrchestrationEvent::SessionSwitch {
                                         asid: asid.clone(),
-                                        enabled: true,
+                                        enabled: Some(true),
                                     },
                                 );
                             }

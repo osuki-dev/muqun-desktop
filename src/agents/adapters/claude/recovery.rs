@@ -138,6 +138,7 @@ struct Record {
     is_meta: bool,
     #[serde(default)]
     is_compact_summary: bool,
+    timestamp: Option<String>,
     origin: Option<Value>,
     attachment: Option<Value>,
     message: Option<Message>,
@@ -280,6 +281,7 @@ struct Chained {
     uuid: String,
     node: Node,
     kind: Option<String>,
+    timestamp: Option<String>,
     message_id: Option<String>,
     content: Option<Value>,
 }
@@ -371,6 +373,7 @@ fn main_chain_mode(
             uuid: uuid.clone(),
             node,
             kind: record.kind.clone(),
+            timestamp: record.timestamp.clone(),
             message_id: record.message.as_ref().and_then(|m| m.id.clone()),
             content: if settled {
                 None
@@ -442,14 +445,23 @@ fn inspect_file(
 /// thinking, tool calls with their results.
 fn replay_updates(chain: &[Chained]) -> Vec<Value> {
     let mut updates = Vec::new();
+    let stamp = |mut v: Value, ts: &Option<String>| {
+        if let Some(ts) = ts {
+            v["timestamp"] = json!(ts);
+        }
+        v
+    };
     for record in chain {
         if let Node::Human(text) | Node::CompactSummary(text) = &record.node {
             if matches!(record.kind.as_deref(), Some("user" | "attachment")) {
-                updates.push(json!({
-                    "sessionUpdate": "user_message_chunk",
-                    "messageId": record.uuid,
-                    "content": {"type": "text", "text": text},
-                }));
+                updates.push(stamp(
+                    json!({
+                        "sessionUpdate": "user_message_chunk",
+                        "messageId": record.uuid,
+                        "content": {"type": "text", "text": text},
+                    }),
+                    &record.timestamp,
+                ));
                 continue;
             }
         }
@@ -492,12 +504,15 @@ fn replay_updates(chain: &[Chained]) -> Vec<Value> {
                             );
                         }
                     }
-                    updates.push(json!({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": part["tool_use_id"],
-                        "status": if part["is_error"] == true { "failed" } else { "completed" },
-                        "content": content_blocks,
-                    }));
+                    updates.push(stamp(
+                        json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": part["tool_use_id"],
+                            "status": if part["is_error"] == true { "failed" } else { "completed" },
+                            "content": content_blocks,
+                        }),
+                        &record.timestamp,
+                    ));
                 }
             }
             (Some("assistant"), _) => {
@@ -507,28 +522,37 @@ fn replay_updates(chain: &[Chained]) -> Vec<Value> {
                     .unwrap_or_else(|| record.uuid.clone());
                 for part in &parts {
                     match part["type"].as_str() {
-                        Some("text") => updates.push(json!({
-                            "sessionUpdate": "agent_message_chunk",
-                            "messageId": message,
-                            "content": {"type": "text", "text": part["text"]},
-                        })),
+                        Some("text") => updates.push(stamp(
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "messageId": message,
+                                "content": {"type": "text", "text": part["text"]},
+                            }),
+                            &record.timestamp,
+                        )),
                         Some("thinking")
                             if part["thinking"].as_str().is_some_and(|t| !t.is_empty()) =>
                         {
-                            updates.push(json!({
-                                "sessionUpdate": "agent_thought_chunk",
-                                "messageId": message,
-                                "content": {"type": "text", "text": part["thinking"]},
-                            }))
+                            updates.push(stamp(
+                                json!({
+                                    "sessionUpdate": "agent_thought_chunk",
+                                    "messageId": message,
+                                    "content": {"type": "text", "text": part["thinking"]},
+                                }),
+                                &record.timestamp,
+                            ))
                         }
-                        Some("tool_use") => updates.push(json!({
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": part["id"],
-                            "title": part["name"],
-                            "name": part["name"],
-                            "status": "in_progress",
-                            "rawInput": part["input"],
-                        })),
+                        Some("tool_use") => updates.push(stamp(
+                            json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": part["id"],
+                                "title": part["name"],
+                                "name": part["name"],
+                                "status": "in_progress",
+                                "rawInput": part["input"],
+                            }),
+                            &record.timestamp,
+                        )),
                         _ => {}
                     }
                 }
@@ -620,6 +644,7 @@ fn tail_chain_from(
             uuid: uuid.clone(),
             node,
             kind: record.kind.clone(),
+            timestamp: record.timestamp.clone(),
             message_id: record.message.as_ref().and_then(|m| m.id.clone()),
             content: record.message.and_then(|m| m.content),
         };
@@ -673,7 +698,7 @@ pub(crate) async fn tail_timeline(
             return Ok(Vec::new());
         };
         let chain = tail_chain_from(&path, &id, PREVIEW_TAIL_BYTES, &stop)?;
-        let mut projection = crate::agents::adapters::acp::mapper::Projection::new(false);
+        let mut projection = crate::agents::adapters::acp::mapper::Projection::new_replay(false);
         for update in replay_updates(&chain) {
             let _ = projection.update(&update);
         }
@@ -705,7 +730,7 @@ pub(crate) async fn live_timeline(
             return Ok(Vec::new());
         };
         let chain = main_chain(&path, &id, &stop, false)?;
-        let mut projection = crate::agents::adapters::acp::mapper::Projection::new(false);
+        let mut projection = crate::agents::adapters::acp::mapper::Projection::new_replay(false);
         for update in replay_updates(&chain) {
             // A record this reader cannot render is skipped, not fatal.
             let _ = projection.update(&update);
@@ -739,7 +764,7 @@ pub(super) async fn offline_subagent_timeline(
             return Ok(Some(Vec::new()));
         }
         let chain = main_chain_mode(&path, &id, &stop, false, true)?;
-        let mut projection = crate::agents::adapters::acp::mapper::Projection::new(false);
+        let mut projection = crate::agents::adapters::acp::mapper::Projection::new_replay(false);
         for update in replay_updates(&chain) {
             let _ = projection.update(&update);
         }

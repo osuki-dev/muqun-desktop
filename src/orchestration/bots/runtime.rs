@@ -721,7 +721,7 @@ async fn ensure_home_locked(
                                 .orchestration_events
                                 .send(OrchestrationEvent::SessionSwitch {
                                     asid: info.asid.0.clone(),
-                                    enabled: true,
+                                    enabled: Some(true),
                                 });
                     }
                 }
@@ -1059,7 +1059,7 @@ async fn launch_bot_task_locked(
                                 .orchestration_events
                                 .send(OrchestrationEvent::SessionSwitch {
                                     asid: bound_asid.clone(),
-                                    enabled: desired_shepherd,
+                                    enabled: Some(desired_shepherd),
                                 });
                     }
                 }
@@ -1087,7 +1087,7 @@ async fn launch_bot_task_locked(
                         .orchestration_events
                         .send(OrchestrationEvent::SessionSwitch {
                             asid: bound_asid.clone(),
-                            enabled,
+                            enabled: Some(enabled),
                         });
                 }
             }
@@ -1886,7 +1886,7 @@ pub(crate) async fn start_bot(
                     .orchestration_events
                     .send(OrchestrationEvent::SessionSwitch {
                         asid: asid.clone(),
-                        enabled: true,
+                        enabled: Some(true),
                     });
             }
         }
@@ -2043,7 +2043,7 @@ pub(crate) async fn start_bot(
                     .orchestration_events
                     .send(OrchestrationEvent::SessionSwitch {
                         asid: bound_asid.clone(),
-                        enabled: false,
+                        enabled: Some(false),
                     });
             }
         }

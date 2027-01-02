@@ -1425,6 +1425,7 @@ async fn committing_a_rollback_takes_the_rows_after_it_off_the_timeline() {
             text: "x".to_string(),
         },
         seq: 0,
+        created_ms: None,
         updated_ms: 0,
         ordinal: 0,
         attachments: None,

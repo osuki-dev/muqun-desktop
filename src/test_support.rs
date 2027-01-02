@@ -2276,51 +2276,67 @@ impl agents::ports::agent::AgentPort for FakeAgent {
     fn get_shell<'a>(
         &'a self,
         shell_id: &'a str,
+        directory: Option<&'a str>,
     ) -> agents::ports::agent::AgentFuture<'a, serde_json::Value> {
         let supported = self.kind == "opencode";
         let id = shell_id.to_owned();
-        self.record(&format!("get_shell {id}"));
+        let dir = directory.map(str::to_owned);
+        self.record(&format!("get_shell {id} {}", dir.as_deref().unwrap_or("-")));
         Box::pin(async move {
             if !supported {
                 return Err(agents::ports::agent::AgentError::Unsupported(
                     "get_shell".into(),
                 ));
             }
-            Ok(serde_json::json!({ "id": id, "status": "running" }))
+            Ok(serde_json::json!({ "id": id, "status": "running", "directory": dir }))
         })
     }
     fn get_shell_output<'a>(
         &'a self,
         shell_id: &'a str,
+        directory: Option<&'a str>,
         cursor: Option<u64>,
         limit: Option<usize>,
     ) -> agents::ports::agent::AgentFuture<'a, serde_json::Value> {
         let supported = self.kind == "opencode";
         let id = shell_id.to_owned();
-        self.record(&format!("get_shell_output {id} {:?} {:?}", cursor, limit));
+        let dir = directory.map(str::to_owned);
+        self.record(&format!(
+            "get_shell_output {id} {} {:?} {:?}",
+            dir.as_deref().unwrap_or("-"),
+            cursor,
+            limit
+        ));
         Box::pin(async move {
             if !supported {
                 return Err(agents::ports::agent::AgentError::Unsupported(
                     "get_shell_output".into(),
                 ));
             }
-            Ok(serde_json::json!({ "id": id, "output": "ok\n", "next_cursor": 3 }))
+            Ok(
+                serde_json::json!({ "id": id, "output": "ok\n", "next_cursor": 3, "directory": dir }),
+            )
         })
     }
     fn kill_shell<'a>(
         &'a self,
         shell_id: &'a str,
+        directory: Option<&'a str>,
     ) -> agents::ports::agent::AgentFuture<'a, serde_json::Value> {
         let supported = self.kind == "opencode";
         let id = shell_id.to_owned();
-        self.record(&format!("kill_shell {id}"));
+        let dir = directory.map(str::to_owned);
+        self.record(&format!(
+            "kill_shell {id} {}",
+            dir.as_deref().unwrap_or("-")
+        ));
         Box::pin(async move {
             if !supported {
                 return Err(agents::ports::agent::AgentError::Unsupported(
                     "kill_shell".into(),
                 ));
             }
-            Ok(serde_json::json!({ "id": id, "status": "stopped" }))
+            Ok(serde_json::json!({ "id": id, "status": "stopped", "directory": dir }))
         })
     }
 }

@@ -35,8 +35,12 @@ impl Timeline {
         self.rows.values()
     }
 
-    pub fn insert(&mut self, row: TimelineItem) {
-        self.remove(&row.id);
+    pub fn insert(&mut self, mut row: TimelineItem) {
+        if let Some(prev) = self.remove(&row.id) {
+            if row.created_ms.is_none() {
+                row.created_ms = prev.created_ms;
+            }
+        }
         self.order.insert(order_key(&row));
         self.rows.insert(row.id.clone(), row);
     }
@@ -125,6 +129,7 @@ mod tests {
                 text: "value".into(),
             },
             seq: 0,
+            created_ms: None,
             updated_ms: 0,
             attachments: None,
             image_assets: None,

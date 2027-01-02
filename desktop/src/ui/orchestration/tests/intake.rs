@@ -931,6 +931,18 @@ fn a_switch_change_from_another_device_applies() {
     let commands = sent(&mut rx);
     assert!(orchestration_requests(&commands).is_empty());
     assert_eq!(submits(&commands).len(), 1);
+
+    // Clearing the per-session switch (`enabled: null`) removes the local
+    // override and restores the global setting without sending a write back.
+    s.cfg.ui.mao.enabled = true;
+    on_gateway_settings(
+        &mut s,
+        "local",
+        serde_json::json!({"asid": "s1", "enabled": null}),
+    );
+    assert_eq!(s.cfg.ui.mao.session_overrides.get("s1"), None);
+    assert!(is_session_mao_enabled(&s, "s1"));
+    assert!(orchestration_requests(&sent(&mut rx)).is_empty());
 }
 
 #[test]

@@ -356,7 +356,7 @@ pub(crate) fn orchestration_settings_frame(
 /// has no `rev`, so a client that reads every settings frame as the
 /// gateway-wide settings drops this one instead of taking `enabled` for the
 /// gateway's switch.
-pub(crate) fn orchestration_session_switch_frame(asid: &str, enabled: bool) -> String {
+pub(crate) fn orchestration_session_switch_frame(asid: &str, enabled: Option<bool>) -> String {
     format!(
         r#"{{"t":"orchestration","seq":0,"event":"orchestration.settings","data":{}}}"#,
         serde_json::json!({"asid": asid, "enabled": enabled})

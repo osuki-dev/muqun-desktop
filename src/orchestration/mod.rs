@@ -52,6 +52,12 @@ pub(crate) const STRICT_HANDOVER_CAPABILITY: &str = "agent_orchestration_strict_
 /// `GET`/`PUT /api/orchestrations/sessions/{asid}` and the
 /// `orchestration.settings` frame that names a session.
 pub(crate) const SESSION_SWITCH_CAPABILITY: &str = "agent_orchestration_session_switch_v1";
+/// `PUT /api/orchestrations/sessions/{asid}` accepts `{"enabled": null}` to
+/// clear a session override and follow the global setting again.
+pub(crate) const SESSION_SWITCH_V2_CAPABILITY: &str = "agent_orchestration_session_switch_v2";
+/// `GET`/`PUT /api/orchestrations/sessions/{asid}/pools`: per-session Lead and
+/// Bot model pools configurable before a conversation's first run.
+pub(crate) const SESSION_POOLS_CAPABILITY: &str = "agent_orchestration_session_pools_v1";
 /// Pause, resume and the items' retry and skip; every command route honours
 /// `client_ref`; `attention.actions` offers the step-2 actions.
 pub(crate) const CONTROL_V2_CAPABILITY: &str = "agent_orchestration_control_v2";

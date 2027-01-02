@@ -1205,20 +1205,29 @@ pub trait AgentPort: Send + Sync {
         Box::pin(async { Err(AgentError::Unsupported("list_shells".into())) })
     }
 
-    fn get_shell<'a>(&'a self, _shell_id: &'a str) -> AgentFuture<'a, serde_json::Value> {
+    fn get_shell<'a>(
+        &'a self,
+        _shell_id: &'a str,
+        _directory: Option<&'a str>,
+    ) -> AgentFuture<'a, serde_json::Value> {
         Box::pin(async { Err(AgentError::Unsupported("get_shell".into())) })
     }
 
     fn get_shell_output<'a>(
         &'a self,
         _shell_id: &'a str,
+        _directory: Option<&'a str>,
         _cursor: Option<u64>,
         _limit: Option<usize>,
     ) -> AgentFuture<'a, serde_json::Value> {
         Box::pin(async { Err(AgentError::Unsupported("get_shell_output".into())) })
     }
 
-    fn kill_shell<'a>(&'a self, _shell_id: &'a str) -> AgentFuture<'a, serde_json::Value> {
+    fn kill_shell<'a>(
+        &'a self,
+        _shell_id: &'a str,
+        _directory: Option<&'a str>,
+    ) -> AgentFuture<'a, serde_json::Value> {
         Box::pin(async { Err(AgentError::Unsupported("kill_shell".into())) })
     }
 

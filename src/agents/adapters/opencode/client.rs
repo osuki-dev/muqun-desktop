@@ -133,8 +133,16 @@ impl OpencodeClient {
     }
 
     pub async fn delete(&self, path: &str) -> Result<Value, AgentError> {
+        self.delete_with_query(path, &[]).await
+    }
+
+    pub async fn delete_with_query(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+    ) -> Result<Value, AgentError> {
         let url = format!("{}{path}", self.endpoint.url);
-        let req = self.authed_req(self.http.delete(&url));
+        let req = self.authed_req(self.http.delete(&url).query(query));
         let resp = req
             .send()
             .await
@@ -1193,18 +1201,28 @@ impl OpencodeClient {
             .unwrap_or_default())
     }
 
-    pub async fn get_shell(&self, shell_id: &str) -> Result<Value, AgentError> {
-        let res = self.get_plain(&format!("/api/shell/{shell_id}")).await?;
+    pub async fn get_shell(
+        &self,
+        shell_id: &str,
+        directory: Option<&str>,
+    ) -> Result<Value, AgentError> {
+        let res = self
+            .get(
+                &format!("/api/shell/{shell_id}"),
+                &location_query(directory),
+            )
+            .await?;
         Ok(res.get("data").cloned().unwrap_or(res))
     }
 
     pub async fn get_shell_output(
         &self,
         shell_id: &str,
+        directory: Option<&str>,
         cursor: Option<u64>,
         limit: Option<usize>,
     ) -> Result<Value, AgentError> {
-        let mut query: Vec<(String, String)> = Vec::new();
+        let mut query = location_query(directory);
         if let Some(c) = cursor {
             query.push(("cursor".to_string(), c.to_string()));
         }
@@ -1219,48 +1237,189 @@ impl OpencodeClient {
 
     /// Stop a background shell and return its final state.
     ///
-    /// OpenCode's `DELETE` answers 204 yet leaves a reparented child running,
-    /// so when the shell is still `running` afterwards the Gateway signals
-    /// the verified pid itself: SIGTERM, then SIGKILL after 2 s. A shell
-    /// OpenCode has already dropped comes back as `{"id", "status": "gone"}`.
-    /// If it still runs, the error names the pid.
-    pub async fn kill_shell(&self, shell_id: &str) -> Result<Value, AgentError> {
-        self.delete(&format!("/api/shell/{shell_id}")).await?;
-        let mut shell = match self.get_shell(shell_id).await {
-            Ok(s) => s,
-            Err(_) => return Ok(json!({ "id": shell_id, "status": "gone" })),
-        };
+    /// All `/api/shell*` routes in OpenCode 2.5+ are location-scoped, and
+    /// `DELETE /api/shell/{id}` (`Shell.remove`) deletes the shell record while
+    /// local `opencode-pty` children may outlive the HTTP call. We inspect the
+    /// shell before `DELETE` to capture and verify its OS PID + start token +
+    /// dedicated process group, execute `DELETE` with `location[directory]`,
+    /// verify both the OpenCode record and the OS process have actually stopped
+    /// (escalating `SIGTERM` -> `SIGKILL`), and return an error if the process
+    /// still runs.
+    pub async fn kill_shell(
+        &self,
+        shell_id: &str,
+        directory: Option<&str>,
+    ) -> Result<Value, AgentError> {
         let service_pid = self.endpoint.pid;
-        let decide = |shell: &Value| {
-            let info = shell_kill::shell_pid(shell).and_then(shell_kill::read_proc_info);
-            shell_kill::should_force_kill(shell, service_pid, info.as_ref())
+        let before = match self.get_shell(shell_id, directory).await {
+            Ok(s) => Some(s),
+            Err(err) if is_not_found_error(&err) => None,
+            Err(err) => return Err(err),
         };
-        let Some(pid) = shell_kill::shell_pid(&shell) else {
-            return Ok(shell);
-        };
-        if decide(&shell).is_none() {
-            return if shell_kill::is_running(&shell) {
-                Err(AgentError::RequestFailed(format!(
-                    "shell {shell_id} is still running; pid {pid} is not a child of OpenCode, so the Gateway left it alone"
-                )))
+        let pre_target = before.as_ref().and_then(|shell| {
+            let pid = shell_kill::shell_pid(shell)?;
+            let proc_info = shell_kill::read_proc_info(pid);
+            let verified =
+                shell_kill::should_force_kill(shell, service_pid, proc_info.as_ref()).is_some();
+            let pgid = if verified {
+                proc_info.as_ref().and_then(|info| {
+                    shell_kill::dedicated_process_group(pid, service_pid, info.ppid)
+                })
             } else {
-                Ok(shell)
+                None
             };
+            let start_token = proc_info.as_ref().and_then(|info| info.start_token);
+            Some((pid, start_token, verified, pgid))
+        });
+
+        self.delete_with_query(
+            &format!("/api/shell/{shell_id}"),
+            &location_query(directory),
+        )
+        .await?;
+
+        let read_after = || async {
+            match self.get_shell(shell_id, directory).await {
+                Ok(s) => Ok(Some(s)),
+                Err(err) if is_not_found_error(&err) => Ok(None),
+                Err(err) => Err(err),
+            }
+        };
+
+        let mut after = read_after().await?;
+        let candidate_shell = after
+            .as_ref()
+            .filter(|s| shell_kill::shell_pid(s).is_some())
+            .or(before.as_ref())
+            .cloned();
+        let Some(pid) = pre_target
+            .map(|(pid, _, _, _)| pid)
+            .or_else(|| candidate_shell.as_ref().and_then(shell_kill::shell_pid))
+        else {
+            if let Some(s) = after {
+                if shell_kill::is_running(&s) {
+                    return Err(AgentError::RequestFailed(format!(
+                        "shell {shell_id} is still reported as running without a pid"
+                    )));
+                }
+                return Ok(s);
+            }
+            return Ok(json!({ "id": shell_id, "status": "gone" }));
+        };
+
+        let mut expected_start = pre_target.and_then(|(_, tok, _, _)| tok);
+        let mut verified = pre_target.is_some_and(|(_, _, v, _)| v);
+        let mut dedicated_pgid = pre_target.and_then(|(_, _, _, pg)| pg);
+
+        if !verified {
+            let probe = running_probe(shell_id, pid, candidate_shell.as_ref());
+            let info = shell_kill::read_proc_info(pid);
+            if shell_kill::should_force_kill(&probe, service_pid, info.as_ref()).is_some() {
+                verified = true;
+                if expected_start.is_none() {
+                    expected_start = info.as_ref().and_then(|i| i.start_token);
+                }
+                if dedicated_pgid.is_none() {
+                    dedicated_pgid = info.as_ref().and_then(|i| {
+                        shell_kill::dedicated_process_group(pid, service_pid, i.ppid)
+                    });
+                }
+            }
         }
+
+        // Fast path: give OpenCode's own `terminatePipe` a brief moment to
+        // reap the child before sending duplicate signals.
+        for attempt in 0..3 {
+            let proc_alive = shell_kill::same_process_alive(pid, expected_start);
+            let record_running = after.as_ref().is_some_and(shell_kill::is_running);
+            if !proc_alive && !record_running {
+                return Ok(after.unwrap_or_else(|| json!({ "id": shell_id, "status": "gone" })));
+            }
+            if !proc_alive && !verified {
+                break;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                after = read_after().await?;
+            }
+        }
+
+        let proc_alive = shell_kill::same_process_alive(pid, expected_start);
+        if !proc_alive {
+            if let Some(s) = after {
+                if !shell_kill::is_running(&s) {
+                    return Ok(s);
+                }
+                // Record lags behind an already-exited OS process on non-procfs platforms
+                // (or right as OpenCode observes the exit). On Linux/macOS where procfs
+                // confirmed the PID is dead, return stopped; where procfs is unavailable,
+                // report that the shell is still running.
+                if cfg!(any(target_os = "linux", target_os = "macos")) {
+                    return Ok(json!({ "id": shell_id, "status": "stopped" }));
+                }
+                return Err(AgentError::RequestFailed(format!(
+                    "shell {shell_id} is still running (pid {pid})"
+                )));
+            }
+            return Ok(json!({ "id": shell_id, "status": "gone" }));
+        }
+
+        if !verified {
+            return Err(AgentError::RequestFailed(format!(
+                "shell {shell_id} is still running; pid {pid} is not a verified child of OpenCode, so the Gateway left it alone"
+            )));
+        }
+
+        let probe = running_probe(shell_id, pid, candidate_shell.as_ref());
         for signal in [shell_kill::Signal::Term, shell_kill::Signal::Kill] {
-            // The pid may have exited and been reused since the last check.
-            if decide(&shell).is_none() || !shell_kill::send_signal(pid, signal) {
+            let live_info = shell_kill::read_proc_info(pid);
+            let same_incarnation = match (
+                expected_start,
+                live_info.as_ref().and_then(|i| i.start_token),
+            ) {
+                (Some(exp), Some(act)) => exp == act,
+                _ => live_info.is_some(),
+            };
+            if !same_incarnation {
+                after = read_after().await?;
+                break;
+            }
+            if !pre_target.is_some_and(|(_, _, v, _)| v)
+                && shell_kill::should_force_kill(&probe, service_pid, live_info.as_ref()).is_none()
+            {
+                break;
+            }
+            let mut sent = false;
+            if let Some(pgid) = dedicated_pgid {
+                sent |= shell_kill::send_group_signal(pgid, signal);
+            }
+            sent |= shell_kill::send_signal(pid, signal);
+            if !sent && !shell_kill::same_process_alive(pid, expected_start) {
+                after = read_after().await?;
                 break;
             }
             for _ in 0..20 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                match self.get_shell(shell_id).await {
-                    Ok(s) if shell_kill::is_running(&s) => shell = s,
-                    Ok(s) => return Ok(s),
-                    Err(_) => return Ok(json!({ "id": shell_id, "status": "gone" })),
+                after = read_after().await?;
+                let still_alive = shell_kill::same_process_alive(pid, expected_start);
+                let record_running = after.as_ref().is_some_and(shell_kill::is_running);
+                if !still_alive && !record_running {
+                    return Ok(
+                        after.unwrap_or_else(|| json!({ "id": shell_id, "status": "stopped" }))
+                    );
+                }
+                if !still_alive && cfg!(any(target_os = "linux", target_os = "macos")) {
+                    return Ok(json!({ "id": shell_id, "status": "stopped" }));
                 }
             }
         }
+
+        if !shell_kill::same_process_alive(pid, expected_start)
+            && !after.as_ref().is_some_and(shell_kill::is_running)
+        {
+            return Ok(after.unwrap_or_else(|| json!({ "id": shell_id, "status": "stopped" })));
+        }
+
         Err(AgentError::RequestFailed(format!(
             "could not stop shell {shell_id}: pid {pid} is still running"
         )))
@@ -1309,6 +1468,28 @@ pub(crate) fn location_query(directory: Option<&str>) -> Vec<(String, String)> {
         }
         _ => Vec::new(),
     }
+}
+
+fn is_not_found_error(err: &AgentError) -> bool {
+    matches!(err, AgentError::SessionNotFound(_))
+        || matches!(
+            err,
+            AgentError::RequestFailed(msg)
+                if msg.starts_with("HTTP 404") || msg.contains("answered 404 ")
+        )
+}
+
+fn running_probe(shell_id: &str, pid: u32, template: Option<&Value>) -> Value {
+    let command = template
+        .and_then(|s| s.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    json!({
+        "id": shell_id,
+        "status": "running",
+        "pid": pid,
+        "command": command,
+    })
 }
 
 /// `Model.Ref` as v2 spells it: `{providerID, id, variant?}`, with `variant`
@@ -2184,5 +2365,213 @@ mod tests {
             variant: Some("thinking".to_string()),
         });
         assert_eq!(with_variant["variant"], "thinking");
+    }
+
+    #[tokio::test]
+    async fn shell_get_output_and_delete_forward_location_directory() {
+        use axum::{
+            extract::{Path, Query},
+            http::StatusCode,
+            routing::{get, on, MethodFilter},
+            Json, Router,
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let rec_get = seen.clone();
+        let rec_del = seen.clone();
+        let rec_out = seen.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/shell/{id}",
+                get(
+                    move |Path(id): Path<String>, Query(q): Query<HashMap<String, String>>| {
+                        let rec = rec_get.clone();
+                        async move {
+                            let loc = q.get("location[directory]").cloned();
+                            rec.lock().unwrap().push((format!("GET {id}"), loc.clone()));
+                            if loc.as_deref() != Some("/work/non-default") {
+                                return (
+                                    StatusCode::NOT_FOUND,
+                                    Json(json!({"name": "Shell.NotFoundError"})),
+                                );
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "data": { "id": id, "status": "exited", "command": "sleep 300" }
+                                })),
+                            )
+                        }
+                    },
+                )
+                .merge(on(
+                    MethodFilter::DELETE,
+                    move |Path(id): Path<String>, Query(q): Query<HashMap<String, String>>| {
+                        let rec = rec_del.clone();
+                        async move {
+                            let loc = q.get("location[directory]").cloned();
+                            rec.lock()
+                                .unwrap()
+                                .push((format!("DELETE {id}"), loc.clone()));
+                            if loc.as_deref() != Some("/work/non-default") {
+                                return StatusCode::NOT_FOUND;
+                            }
+                            StatusCode::NO_CONTENT
+                        }
+                    },
+                )),
+            )
+            .route(
+                "/api/shell/{id}/output",
+                get(
+                    move |Path(id): Path<String>, Query(q): Query<HashMap<String, String>>| {
+                        let rec = rec_out.clone();
+                        async move {
+                            let loc = q.get("location[directory]").cloned();
+                            rec.lock()
+                                .unwrap()
+                                .push((format!("OUTPUT {id}"), loc.clone()));
+                            if loc.as_deref() != Some("/work/non-default") {
+                                return (
+                                    StatusCode::NOT_FOUND,
+                                    Json(json!({"name": "Shell.NotFoundError"})),
+                                );
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "data": { "output": "hello\n", "cursor": 6 }
+                                })),
+                            )
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = OpencodeClient::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.5.1".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let info = client
+            .get_shell("sh_42", Some("/work/non-default"))
+            .await
+            .expect("location-scoped get_shell");
+        assert_eq!(info["id"], "sh_42");
+
+        let out = client
+            .get_shell_output("sh_42", Some("/work/non-default"), Some(0), Some(1024))
+            .await
+            .expect("location-scoped get_shell_output");
+        assert_eq!(out["output"], "hello\n");
+
+        let killed = client
+            .kill_shell("sh_42", Some("/work/non-default"))
+            .await
+            .expect("location-scoped kill_shell");
+        assert_eq!(killed["id"], "sh_42");
+
+        let calls = seen.lock().unwrap().clone();
+        assert!(calls
+            .iter()
+            .all(|(_, loc)| loc.as_deref() == Some("/work/non-default")));
+        assert!(calls.iter().any(|(op, _)| op == "DELETE sh_42"));
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_shell_terminates_surviving_child_even_when_delete_removes_record() {
+        use axum::{
+            extract::Path,
+            http::StatusCode,
+            routing::{get, on, MethodFilter},
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep child");
+        let child_pid = child.id();
+
+        let deleted = Arc::new(AtomicBool::new(false));
+        let deleted_get = deleted.clone();
+        let deleted_del = deleted.clone();
+
+        let app = Router::new().route(
+            "/api/shell/{id}",
+            get(move |Path(id): Path<String>| {
+                let deleted = deleted_get.clone();
+                async move {
+                    // OpenCode 2.5.1 `Shell.remove` deletes the shell record immediately
+                    // on DELETE, so post-delete GET returns 404 even if the OS child lived.
+                    if deleted.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"name": "Shell.NotFoundError"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "data": {
+                                "id": id,
+                                "status": "running",
+                                "pid": child_pid,
+                                "command": "sleep 60"
+                            }
+                        })),
+                    )
+                }
+            })
+            .merge(on(MethodFilter::DELETE, move |Path(_id): Path<String>| {
+                let deleted = deleted_del.clone();
+                async move {
+                    deleted.store(true, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            })),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = OpencodeClient::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.5.1".into()),
+            // Current test process is the parent of `child_pid`.
+            pid: Some(std::process::id()),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Reap the child asynchronously as soon as it receives SIGTERM so it
+        // transitions cleanly rather than remaining an unreaped child of ours.
+        let waiter = tokio::task::spawn_blocking(move || child.wait());
+
+        let result = client
+            .kill_shell("sh_live", Some("/work/project"))
+            .await
+            .expect("kill_shell must terminate surviving child");
+        assert!(
+            matches!(result["status"].as_str(), Some("stopped" | "gone")),
+            "unexpected result: {result}"
+        );
+        let status = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("child exited promptly")
+            .expect("join")
+            .expect("wait");
+        assert!(!status.success(), "sleep should have been terminated");
+        server.abort();
     }
 }
