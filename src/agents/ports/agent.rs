@@ -78,6 +78,13 @@ pub enum AgentError {
     /// An interrupt found no turn running in the session: nothing to stop.
     /// Not a refusal -- the session is idle.
     NothingToInterrupt(String),
+    /// Structured client-facing HTTP status, error code, and human-readable
+    /// sentence mapped from an upstream agent's structured error response.
+    Classified {
+        status: u16,
+        code: String,
+        message: String,
+    },
 }
 
 impl fmt::Display for AgentError {
@@ -103,6 +110,7 @@ impl fmt::Display for AgentError {
                 f,
                 "Native interaction is unavailable; use the current terminal binding when provided"
             ),
+            Self::Classified { message, .. } => f.write_str(message),
         }
     }
 }

@@ -113,6 +113,65 @@ pub(crate) fn is_git_worktree(directory: &str) -> bool {
     false
 }
 
+fn normalize_dir_key(path: &str) -> String {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon.to_string_lossy().into_owned();
+    }
+    let trimmed = path.trim();
+    if trimmed.len() > 1 {
+        trimmed.trim_end_matches(['/', '\\']).to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn match_project_id_for_directory(
+    projects: &[Value],
+    directory: &str,
+) -> Option<String> {
+    let target = std::path::PathBuf::from(normalize_dir_key(directory));
+    let mut best_ancestor: Option<(usize, String)> = None;
+    for raw in projects {
+        let item = raw.get("data").unwrap_or(raw);
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "global")
+        else {
+            continue;
+        };
+        let mut roots: Vec<&str> = Vec::new();
+        for field in ["canonical", "worktree", "directory"] {
+            if let Some(p) = item.get(field).and_then(Value::as_str) {
+                roots.push(p);
+            }
+        }
+        if let Some(sandboxes) = item.get("sandboxes").and_then(Value::as_array) {
+            for sb in sandboxes.iter().filter_map(Value::as_str) {
+                roots.push(sb);
+            }
+        }
+        for root in roots {
+            let root = root.trim();
+            if root.is_empty() || root == "/" {
+                continue;
+            }
+            let norm = std::path::PathBuf::from(normalize_dir_key(root));
+            if norm == target {
+                return Some(id.to_owned());
+            }
+            if target.starts_with(&norm) {
+                let depth = norm.as_os_str().len();
+                if best_ancestor.as_ref().is_none_or(|(best, _)| depth > *best) {
+                    best_ancestor = Some((depth, id.to_owned()));
+                }
+            }
+        }
+    }
+    best_ancestor.map(|(_, id)| id)
+}
+
 /// How long to wait between asking `GET /api/agent` again while its answer is
 /// still filling in. About a second and a half in total, which covers the
 /// settlement measured on 2.0.1 with room to spare, and is bounded because a
@@ -183,6 +242,12 @@ pub struct OpencodeDriver {
     /// subsequent `get_shell`, `get_shell_output`, or `kill_shell` calls omit no
     /// `location[directory]` even when a client sends only `shell_id`.
     shell_dirs: Mutex<HashMap<String, String>>,
+    /// Remembered `directory -> projectID` mappings for OpenCode 2.5+ project-scoped
+    /// `/api/worktree*` routes.
+    dir_projects: Mutex<HashMap<String, String>>,
+    /// Projects whose worktree inventory has been discovered via `/api/worktree/refresh`
+    /// at least once during this driver's lifetime.
+    refreshed_worktree_projects: Mutex<HashSet<String>>,
     /// Latest context usage observed from `get_timeline` messages so opening a
     /// session populates `info.context_usage` without an extra `/context` read.
     context_usage: Mutex<HashMap<String, crate::agents::domain::SessionContextUsage>>,
@@ -226,6 +291,8 @@ impl OpencodeDriver {
             earlier: Mutex::new(HashMap::new()),
             session_dirs: Mutex::new(HashMap::new()),
             shell_dirs: Mutex::new(HashMap::new()),
+            dir_projects: Mutex::new(HashMap::new()),
+            refreshed_worktree_projects: Mutex::new(HashSet::new()),
             context_usage: Mutex::new(HashMap::new()),
             rate_limit: Mutex::new(None),
             limits_epoch: AtomicU64::new(0),
@@ -530,6 +597,100 @@ impl OpencodeDriver {
             .cloned()
     }
 
+    fn remember_dir_project(&self, directory: Option<&str>, project_id: Option<&str>) {
+        let Some(dir) = directory.map(str::trim).filter(|d| !d.is_empty()) else {
+            return;
+        };
+        let Some(pid) = project_id
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != "global")
+        else {
+            return;
+        };
+        let mut map = self.dir_projects.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() > 512 {
+            map.clear();
+        }
+        map.insert(normalize_dir_key(dir), pid.to_owned());
+    }
+
+    fn remembered_dir_project(&self, directory: &str) -> Option<String> {
+        let key = normalize_dir_key(directory);
+        self.dir_projects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    fn mark_worktree_project_refreshed(&self, project_id: &str) {
+        let mut set = self
+            .refreshed_worktree_projects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if set.len() > 512 {
+            set.clear();
+        }
+        set.insert(project_id.to_owned());
+    }
+
+    fn is_worktree_project_refreshed(&self, project_id: &str) -> bool {
+        self.refreshed_worktree_projects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(project_id)
+    }
+
+    async fn resolve_worktree_project_id(
+        &self,
+        directory: Option<&str>,
+    ) -> Result<String, AgentError> {
+        check_directory(directory)?;
+        let dir = directory
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| AgentError::InvalidRequest("directory is required".into()))?;
+        if let Some(cached) = self.remembered_dir_project(dir) {
+            return Ok(cached);
+        }
+        let projects = self
+            .client
+            .list_projects_including_archived()
+            .await
+            .map_err(|e| super::client::classify_opencode_error(e, Some("worktree")))?;
+        if let Some(pid) = match_project_id_for_directory(&projects, dir) {
+            self.remember_dir_project(Some(dir), Some(&pid));
+            return Ok(pid);
+        }
+        // Cold directory never loaded by OpenCode yet: touch a cheap location-scoped
+        // read so OpenCode's `LocationMiddleware` runs `Project.resolve` and persists it.
+        let _ = self
+            .client
+            .get("/api/vcs", &super::client::location_query(Some(dir)))
+            .await;
+        let refreshed_projects = self
+            .client
+            .list_projects_including_archived()
+            .await
+            .map_err(|e| super::client::classify_opencode_error(e, Some("worktree")))?;
+        if let Some(pid) = match_project_id_for_directory(&refreshed_projects, dir) {
+            self.remember_dir_project(Some(dir), Some(&pid));
+            return Ok(pid);
+        }
+        if !is_git_worktree(dir) {
+            return Err(AgentError::Classified {
+                status: 400,
+                code: "worktree_not_supported".into(),
+                message: "This folder is not a Git repository that supports worktrees.".into(),
+            });
+        }
+        Err(AgentError::Classified {
+            status: 404,
+            code: "project_not_found".into(),
+            message: "OpenCode could not resolve a project for this directory.".into(),
+        })
+    }
+
     fn cached_catalog(&self, key: &str) -> Option<AgentCatalog> {
         let cache = self.catalog_cache.lock().ok()?;
         let (built, catalog) = cache.get(key)?;
@@ -829,6 +990,7 @@ impl AgentPort for OpencodeDriver {
             super::child_usage::roll_up(&mut sessions).await;
             for info in &sessions {
                 self.remember_session_dir(&info.asid.0, info.directory.as_deref());
+                self.remember_dir_project(info.directory.as_deref(), info.project_id.as_deref());
             }
             Ok(sessions)
         })
@@ -861,6 +1023,10 @@ impl AgentPort for OpencodeDriver {
             let mut data = map_session_list(&page.data)?;
             self.overlay_active_sessions(&mut data).await;
             super::child_usage::roll_up(&mut data).await;
+            for info in &data {
+                self.remember_session_dir(&info.asid.0, info.directory.as_deref());
+                self.remember_dir_project(info.directory.as_deref(), info.project_id.as_deref());
+            }
             Ok(SessionPage {
                 data,
                 cursor: page.cursor,
@@ -892,6 +1058,8 @@ impl AgentPort for OpencodeDriver {
             }
             // Done at birth so the first prompt with an attachment is not also
             // the first one to pay for two extra round trips.
+            self.remember_session_dir(&info.asid.0, info.directory.as_deref());
+            self.remember_dir_project(info.directory.as_deref(), info.project_id.as_deref());
             self.prime_uploads_permission(&info.asid.0).await;
             Ok(info)
         })
@@ -922,6 +1090,7 @@ impl AgentPort for OpencodeDriver {
                 }
             }
             self.remember_session_dir(&info.asid.0, info.directory.as_deref());
+            self.remember_dir_project(info.directory.as_deref(), info.project_id.as_deref());
             Ok(info)
         })
     }
@@ -1577,7 +1746,47 @@ impl AgentPort for OpencodeDriver {
         &'a self,
         directory: Option<&'a str>,
     ) -> AgentFuture<'a, Vec<serde_json::Value>> {
-        Box::pin(async move { self.client.list_worktrees(directory).await })
+        Box::pin(async move {
+            let project_id = match self.resolve_worktree_project_id(directory).await {
+                Ok(pid) => pid,
+                Err(err) => return Err(err),
+            };
+            match self.client.list_worktrees_by_project(&project_id).await {
+                Ok(mut items) => {
+                    if items.is_empty()
+                        && !self.is_worktree_project_refreshed(&project_id)
+                        && self
+                            .client
+                            .refresh_worktrees_by_project(&project_id)
+                            .await
+                            .is_ok()
+                    {
+                        self.mark_worktree_project_refreshed(&project_id);
+                        if let Ok(refreshed) =
+                            self.client.list_worktrees_by_project(&project_id).await
+                        {
+                            items = refreshed;
+                        }
+                    }
+                    for item in &items {
+                        self.remember_dir_project(
+                            item.get("directory").and_then(Value::as_str),
+                            Some(&project_id),
+                        );
+                    }
+                    Ok(items)
+                }
+                Err(err) if super::client::is_legacy_location_worktree_error(&err) => self
+                    .client
+                    .list_worktrees(directory)
+                    .await
+                    .map_err(|e| super::client::classify_opencode_error(e, Some("worktree"))),
+                Err(err) => Err(super::client::classify_opencode_error(
+                    err,
+                    Some("worktree"),
+                )),
+            }
+        })
     }
 
     fn create_worktree<'a>(
@@ -1585,7 +1794,40 @@ impl AgentPort for OpencodeDriver {
         directory: Option<&'a str>,
         input: &'a serde_json::Value,
     ) -> AgentFuture<'a, serde_json::Value> {
-        Box::pin(async move { self.client.create_worktree(directory, input).await })
+        Box::pin(async move {
+            let project_id = self.resolve_worktree_project_id(directory).await?;
+            if !self.is_worktree_project_refreshed(&project_id)
+                && self
+                    .client
+                    .refresh_worktrees_by_project(&project_id)
+                    .await
+                    .is_ok()
+            {
+                self.mark_worktree_project_refreshed(&project_id);
+            }
+            match self
+                .client
+                .create_worktree_by_project(&project_id, input)
+                .await
+            {
+                Ok(created) => {
+                    self.remember_dir_project(
+                        created.get("directory").and_then(Value::as_str),
+                        Some(&project_id),
+                    );
+                    Ok(created)
+                }
+                Err(err) if super::client::is_legacy_location_worktree_error(&err) => self
+                    .client
+                    .create_worktree(directory, input)
+                    .await
+                    .map_err(|e| super::client::classify_opencode_error(e, Some("worktree"))),
+                Err(err) => Err(super::client::classify_opencode_error(
+                    err,
+                    Some("worktree"),
+                )),
+            }
+        })
     }
 
     fn remove_worktree<'a>(
@@ -1595,17 +1837,52 @@ impl AgentPort for OpencodeDriver {
         force: Option<bool>,
     ) -> AgentFuture<'a, ()> {
         Box::pin(async move {
-            self.client
-                .remove_worktree(directory, worktree, force.unwrap_or(false))
-                .await?;
-            Ok(())
+            let force = force.unwrap_or(false);
+            let project_id = match self.resolve_worktree_project_id(directory).await {
+                Ok(pid) => pid,
+                Err(_) => self.resolve_worktree_project_id(Some(worktree)).await?,
+            };
+            match self
+                .client
+                .remove_worktree_by_project(&project_id, worktree, force)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(err) if super::client::is_legacy_location_worktree_error(&err) => {
+                    self.client
+                        .remove_worktree(directory, worktree, force)
+                        .await
+                        .map_err(|e| super::client::classify_opencode_error(e, Some("worktree")))?;
+                    Ok(())
+                }
+                Err(err) => Err(super::client::classify_opencode_error(
+                    err,
+                    Some("worktree"),
+                )),
+            }
         })
     }
 
     fn refresh_worktrees<'a>(&'a self, directory: Option<&'a str>) -> AgentFuture<'a, ()> {
         Box::pin(async move {
-            self.client.refresh_worktrees(directory).await?;
-            Ok(())
+            let project_id = self.resolve_worktree_project_id(directory).await?;
+            match self.client.refresh_worktrees_by_project(&project_id).await {
+                Ok(_) => {
+                    self.mark_worktree_project_refreshed(&project_id);
+                    Ok(())
+                }
+                Err(err) if super::client::is_legacy_location_worktree_error(&err) => {
+                    self.client
+                        .refresh_worktrees(directory)
+                        .await
+                        .map_err(|e| super::client::classify_opencode_error(e, Some("worktree")))?;
+                    Ok(())
+                }
+                Err(err) => Err(super::client::classify_opencode_error(
+                    err,
+                    Some("worktree"),
+                )),
+            }
         })
     }
 
@@ -2744,6 +3021,269 @@ mod tests {
             let _ = unrelated_child.kill();
             let _ = unrelated_child.wait();
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn opencode_2_5_worktree_routes_resolve_project_id_seed_refresh_and_humanize_errors() {
+        use axum::{
+            extract::Query,
+            http::StatusCode,
+            routing::{get, on, post, MethodFilter},
+            Json, Router,
+        };
+        use std::collections::HashMap;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        let repo_dir = std::fs::canonicalize(repo.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let wt_dir = format!("{repo_dir}-wt-feat");
+
+        let refreshed = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+
+        let repo_for_projects = repo_dir.clone();
+        let wt_for_list = wt_dir.clone();
+        let repo_for_list = repo_dir.clone();
+        let refreshed_list = refreshed.clone();
+        let recorded_list = recorded.clone();
+
+        let wt_for_create = wt_dir.clone();
+        let recorded_create = recorded.clone();
+        let recorded_delete = recorded.clone();
+        let refreshed_refresh = refreshed.clone();
+        let recorded_refresh = recorded.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/project",
+                get(move || {
+                    let canonical = repo_for_projects.clone();
+                    async move {
+                        Json(json!([
+                            {
+                                "id": "proj_cb4a45",
+                                "canonical": canonical,
+                                "vcs": "git",
+                                "sandboxes": []
+                            }
+                        ]))
+                    }
+                }),
+            )
+            .route(
+                "/api/worktree",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let refreshed = refreshed_list.clone();
+                    let recorded = recorded_list.clone();
+                    let repo_dir = repo_for_list.clone();
+                    let wt_dir = wt_for_list.clone();
+                    async move {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(("GET /api/worktree".into(), json!(q)));
+                        let Some(pid) = q.get("projectID") else {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "_tag": "InvalidRequestError",
+                                    "message": "Missing key\n  at [\"projectID\"]",
+                                    "kind": "Query"
+                                })),
+                            );
+                        };
+                        assert_eq!(pid, "proj_cb4a45");
+                        if !refreshed.load(Ordering::SeqCst) {
+                            // OpenCode 2.5.1 returns an empty inventory before the first refresh.
+                            return (StatusCode::OK, Json(json!([])));
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!([
+                                { "directory": repo_dir },
+                                { "directory": wt_dir, "strategy": "git" }
+                            ])),
+                        )
+                    }
+                })
+                .post(move |Json(body): Json<Value>| {
+                    let recorded = recorded_create.clone();
+                    let wt_dir = wt_for_create.clone();
+                    async move {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(("POST /api/worktree".into(), body.clone()));
+                        if body.get("projectID").and_then(Value::as_str) != Some("proj_cb4a45") {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "_tag": "InvalidRequestError",
+                                    "message": "Missing key\n  at [\"projectID\"]",
+                                    "kind": "Payload"
+                                })),
+                            );
+                        }
+                        assert!(
+                            body.get("strategy").is_none(),
+                            "OpenCode 2.5.1 Worktree.CreateInput forbids strategy"
+                        );
+                        if body.get("branch").and_then(Value::as_str) == Some("missing-ref") {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "name": "WorktreeError",
+                                    "data": {
+                                        "message": "Worktree strategy git failed to create: fatal: invalid reference: missing-ref"
+                                    }
+                                })),
+                            );
+                        }
+                        (StatusCode::OK, Json(json!({ "directory": wt_dir })))
+                    }
+                })
+                .merge(on(
+                    MethodFilter::DELETE,
+                    move |Json(body): Json<Value>| {
+                        let recorded = recorded_delete.clone();
+                        async move {
+                            recorded
+                                .lock()
+                                .unwrap()
+                                .push(("DELETE /api/worktree".into(), body.clone()));
+                            if body.get("projectID").and_then(Value::as_str) != Some("proj_cb4a45")
+                            {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({
+                                        "_tag": "InvalidRequestError",
+                                        "message": "Missing key\n  at [\"projectID\"]",
+                                        "kind": "Payload"
+                                    })),
+                                );
+                            }
+                            if body.get("force").and_then(Value::as_bool) != Some(true) {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({
+                                        "name": "WorktreeError",
+                                        "data": {
+                                            "message": "fatal: '/tmp/wt' contains modified or untracked files, use --force to delete it",
+                                            "forceRequired": true
+                                        }
+                                    })),
+                                );
+                            }
+                            (StatusCode::NO_CONTENT, Json(json!({})))
+                        }
+                    },
+                )),
+            )
+            .route(
+                "/api/worktree/refresh",
+                post(move |Json(body): Json<Value>| {
+                    let refreshed = refreshed_refresh.clone();
+                    let recorded = recorded_refresh.clone();
+                    async move {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(("POST /api/worktree/refresh".into(), body.clone()));
+                        assert_eq!(
+                            body.get("projectID").and_then(Value::as_str),
+                            Some("proj_cb4a45")
+                        );
+                        refreshed.store(true, Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = OpencodeDriver::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.5.1".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // 1. First `list_worktrees` resolves `projectID`, detects empty unseeded inventory,
+        //    automatically triggers `POST /api/worktree/refresh`, and returns discovered items.
+        let items = driver
+            .list_worktrees(Some(&repo_dir))
+            .await
+            .expect("list_worktrees succeeds on OpenCode 2.5.1");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["directory"], repo_dir);
+        assert_eq!(items[1]["directory"], wt_dir);
+
+        // 2. `create_worktree` sends `{projectID, name}` without leaking `strategy` or repo `directory`.
+        let created = driver
+            .create_worktree(
+                Some(&repo_dir),
+                &json!({ "name": "feat", "strategy": "git" }),
+            )
+            .await
+            .expect("create_worktree succeeds");
+        assert_eq!(created["directory"], wt_dir);
+
+        // 3. Invalid branch error from OpenCode comes back as structured human-readable Classified error,
+        //    never raw JSON.
+        let bad_branch = driver
+            .create_worktree(Some(&repo_dir), &json!({ "branch": "missing-ref" }))
+            .await
+            .expect_err("invalid branch must fail");
+        match bad_branch {
+            AgentError::Classified {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 400);
+                assert_eq!(code, "worktree_invalid_branch");
+                assert!(!message.contains('{'), "no raw JSON in message: {message}");
+            }
+            other => panic!("expected Classified error, got {other:?}"),
+        }
+
+        // 4. Dirty worktree removal without force returns 409 `worktree_force_required`;
+        //    force=true succeeds cleanly (and resolves projectID even from remembered worktree path!).
+        let dirty_err = driver
+            .remove_worktree(Some(&repo_dir), &wt_dir, Some(false))
+            .await
+            .expect_err("dirty worktree without force must fail");
+        match dirty_err {
+            AgentError::Classified {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 409);
+                assert_eq!(code, "worktree_force_required");
+                assert!(!message.contains('{'), "no raw JSON in message: {message}");
+            }
+            other => panic!("expected Classified error, got {other:?}"),
+        }
+
+        driver
+            .remove_worktree(Some(&repo_dir), &wt_dir, Some(true))
+            .await
+            .expect("force remove_worktree succeeds");
+
+        driver
+            .refresh_worktrees(Some(&repo_dir))
+            .await
+            .expect("explicit refresh_worktrees succeeds");
 
         server.abort();
     }

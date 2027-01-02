@@ -150,6 +150,16 @@ impl OpencodeClient {
         self.handle_resp(resp, "DELETE", path).await
     }
 
+    pub async fn delete_json(&self, path: &str, body: &Value) -> Result<Value, AgentError> {
+        let url = format!("{}{path}", self.endpoint.url);
+        let req = self.authed_req(self.http.delete(&url).json(body));
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| AgentError::Network(e.to_string()))?;
+        self.handle_resp(resp, "DELETE", path).await
+    }
+
     /// `get` with no query parameters.
     pub async fn get_plain(&self, path: &str) -> Result<Value, AgentError> {
         self.get(path, &[] as &[(&str, &str)]).await
@@ -259,6 +269,27 @@ impl OpencodeClient {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// `GET /api/project?archived=true` (OpenCode 2.5+), falling back to
+    /// `GET /api/project` on older servers that do not declare `archived`.
+    pub async fn list_projects_including_archived(&self) -> Result<Vec<Value>, AgentError> {
+        match self.get("/api/project", &[("archived", "true")]).await {
+            Ok(res) => {
+                if let Some(arr) = res.as_array() {
+                    return Ok(arr.clone());
+                }
+                Ok(res
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default())
+            }
+            Err(AgentError::RequestFailed(msg)) if msg.starts_with("HTTP 400") => {
+                self.list_projects().await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// `GET /api/session`. Unlike the catalog endpoints this one takes a flat
@@ -704,14 +735,76 @@ impl OpencodeClient {
     // Worktrees
     // -----------------------------------------------------------------
 
-    /// `GET /api/worktree`: the project's worktree inventory, discovered
-    /// through the location's strategies.
-    ///
-    /// Answers a bare `Worktree.Directory[]`, not the `{data: …}` envelope the
-    /// catalog endpoints use -- checked against 2.0.1, which returns
-    /// `[{"directory": "/repo"}, {"directory": "…/probe", "strategy": "git"}]`.
-    /// The project's own root is in the list and is the one without a
-    /// `strategy`: it is not a worktree OpenCode made and cannot be removed.
+    /// OpenCode 2.5+ `GET /api/worktree?projectID=...`.
+    pub async fn list_worktrees_by_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<Value>, AgentError> {
+        let res = self
+            .get("/api/worktree", &[("projectID", project_id)])
+            .await?;
+        if let Some(arr) = res.as_array() {
+            return Ok(arr.clone());
+        }
+        Ok(res
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// OpenCode 2.5+ `POST /api/worktree` (`Worktree.CreateInput`:
+    /// `{projectID, name?, branch?, from?, directory?}`).
+    pub async fn create_worktree_by_project(
+        &self,
+        project_id: &str,
+        input: &Value,
+    ) -> Result<Value, AgentError> {
+        let mut payload = json!({ "projectID": project_id });
+        if let Some(obj) = input.as_object() {
+            for key in ["name", "branch", "from"] {
+                if let Some(val) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    payload[key] = json!(val);
+                }
+            }
+        }
+        self.post("/api/worktree", &payload).await
+    }
+
+    /// OpenCode 2.5+ `DELETE /api/worktree` (`Worktree.RemoveInput`:
+    /// `{projectID, directory, force}`).
+    pub async fn remove_worktree_by_project(
+        &self,
+        project_id: &str,
+        worktree_directory: &str,
+        force: bool,
+    ) -> Result<Value, AgentError> {
+        self.delete_json(
+            "/api/worktree",
+            &json!({
+                "projectID": project_id,
+                "directory": worktree_directory,
+                "force": force,
+            }),
+        )
+        .await
+    }
+
+    /// OpenCode 2.5+ `POST /api/worktree/refresh` (`{projectID}`).
+    pub async fn refresh_worktrees_by_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Value, AgentError> {
+        self.post("/api/worktree/refresh", &json!({ "projectID": project_id }))
+            .await
+    }
+
+    /// Legacy OpenCode 2.0.x `GET /api/worktree` scoped by `location[directory]`.
     pub async fn list_worktrees(&self, directory: Option<&str>) -> Result<Vec<Value>, AgentError> {
         let res = self
             .get("/api/worktree", &location_query(directory))
@@ -1490,6 +1583,246 @@ fn running_probe(shell_id: &str, pid: u32, template: Option<&Value>) -> Value {
         "pid": pid,
         "command": command,
     })
+}
+
+/// True when an older OpenCode `< 2.5` server rejects the `2.5+` `projectID`
+/// worktree contract because it still expects `location[directory]`.
+pub(crate) fn is_legacy_location_worktree_error(err: &AgentError) -> bool {
+    let AgentError::RequestFailed(msg) = err else {
+        return false;
+    };
+    if !msg.starts_with("HTTP 400") {
+        return false;
+    }
+    (msg.contains("projectID")
+        && (msg.contains("Unexpected") || msg.contains("Unknown") || msg.contains("excess")))
+        || (msg.contains("Missing key") && msg.contains("location"))
+}
+
+fn clean_single_sentence(raw: &str) -> String {
+    let mut s = raw.trim();
+    for prefix in [
+        "Worktree strategy git failed to create: ",
+        "Worktree strategy git failed to remove: ",
+        "Worktree strategy git failed to list: ",
+        "Worktree strategy hg failed to create: ",
+        "Worktree strategy hg failed to remove: ",
+        "error: ",
+        "fatal: ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    let collapsed = s
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if collapsed.is_empty() {
+        "The agent rejected the request.".to_string()
+    } else {
+        collapsed
+    }
+}
+
+/// Parse an OpenCode `"HTTP <status> ...: <body-or-json>"` error string into a
+/// clean `(http_status, error_code, human_readable_message)` tuple so raw
+/// upstream Effect Schema / JSON error payloads are never forwarded verbatim to
+/// Apps.
+pub(crate) fn humanize_opencode_http_error(
+    raw: &str,
+    surface: Option<&str>,
+) -> Option<(u16, String, String)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("HTTP ")?;
+    let status_digits = rest.get(..3)?;
+    let http_status: u16 = status_digits.parse().ok()?;
+    let (_, body) = rest.split_once(": ")?;
+    let body = body.trim();
+    if !body.starts_with('{') {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let tag = parsed
+        .get("_tag")
+        .or_else(|| parsed.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let data = parsed.get("data");
+    let force_required = data
+        .and_then(|d| d.get("forceRequired"))
+        .or_else(|| parsed.get("forceRequired"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let inner_msg = data
+        .and_then(|d| d.get("message"))
+        .or_else(|| parsed.get("message"))
+        .or_else(|| parsed.pointer("/error/message"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let lower = inner_msg.to_ascii_lowercase();
+
+    if tag.contains("Worktree") || surface == Some("worktree") {
+        if force_required
+            || lower.contains("modified or untracked")
+            || lower.contains("uncommitted")
+            || lower.contains("use --force")
+        {
+            return Some((
+                409,
+                "worktree_force_required".into(),
+                "This worktree has uncommitted changes. Confirm force removal to delete it.".into(),
+            ));
+        }
+        if tag.contains("Project.NotFoundError") || lower.starts_with("project not found:") {
+            return Some((
+                404,
+                "project_not_found".into(),
+                "OpenCode could not find a registered project for this directory.".into(),
+            ));
+        }
+        if lower.starts_with("invalid worktree directory:")
+            || lower.contains("cannot remove a main working tree")
+            || lower.contains("is a main working tree")
+        {
+            return Some((
+                400,
+                "worktree_invalid_directory".into(),
+                "Only secondary worktrees can be removed; the main repository folder cannot be deleted.".into(),
+            ));
+        }
+        if lower.starts_with("worktree destination already exists:")
+            || lower.contains("already exists")
+        {
+            return Some((
+                409,
+                "worktree_already_exists".into(),
+                "A worktree already exists at that path. Choose a different name.".into(),
+            ));
+        }
+        if lower.contains("already checked out") || lower.contains("is already used by worktree") {
+            return Some((
+                409,
+                "worktree_branch_in_use".into(),
+                "That branch is already checked out in another worktree.".into(),
+            ));
+        }
+        if lower.contains("invalid reference")
+            || lower.contains("not a valid object name")
+            || lower.contains("unknown revision")
+        {
+            return Some((
+                400,
+                "worktree_invalid_branch".into(),
+                "The specified branch or Git reference does not exist in this repository.".into(),
+            ));
+        }
+        if lower.contains("not a checkout of this project that supports worktrees")
+            || lower.contains("not a git repository")
+            || lower.contains("worktree source not found")
+        {
+            return Some((
+                400,
+                "worktree_not_supported".into(),
+                "This folder is not a Git repository that supports worktrees.".into(),
+            ));
+        }
+        if lower.starts_with("worktree directory unavailable:") {
+            return Some((
+                404,
+                "worktree_not_found".into(),
+                "The requested worktree folder is not available on disk.".into(),
+            ));
+        }
+        if lower.starts_with("worktree strategy unavailable:")
+            || lower.contains("worktrees require a local environment")
+        {
+            return Some((
+                400,
+                "worktree_unavailable".into(),
+                "Git worktrees are not available in this environment.".into(),
+            ));
+        }
+        if tag == "InvalidRequestError" || tag.ends_with("SchemaError") {
+            return Some((
+                400,
+                "invalid_worktree_request".into(),
+                "OpenCode rejected the worktree request parameters.".into(),
+            ));
+        }
+        let status = if (400..500).contains(&http_status) {
+            http_status
+        } else {
+            502
+        };
+        return Some((
+            status,
+            "worktree_error".into(),
+            clean_single_sentence(inner_msg),
+        ));
+    }
+
+    if tag.contains("NotFoundError") || http_status == 404 {
+        let code = if tag.contains("Session") {
+            "session_not_found"
+        } else if tag.contains("Project") {
+            "project_not_found"
+        } else {
+            "not_found"
+        };
+        let msg = if inner_msg.trim().is_empty() {
+            "The requested resource was not found.".to_string()
+        } else {
+            clean_single_sentence(inner_msg)
+        };
+        return Some((404, code.into(), msg));
+    }
+
+    if tag == "InvalidRequestError" || tag.ends_with("InvalidRequestError") || http_status == 400 {
+        let msg = if inner_msg.contains("Missing key") || inner_msg.contains("Expected ") {
+            "The agent rejected the request parameters.".to_string()
+        } else if inner_msg.trim().is_empty() {
+            "The agent rejected the request as invalid.".to_string()
+        } else {
+            clean_single_sentence(inner_msg)
+        };
+        return Some((400, "invalid_request".into(), msg));
+    }
+
+    if !inner_msg.trim().is_empty() {
+        let status = if (400..600).contains(&http_status) {
+            http_status
+        } else {
+            502
+        };
+        let code = parsed
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .unwrap_or("agent_error");
+        return Some((status, code.into(), clean_single_sentence(inner_msg)));
+    }
+
+    None
+}
+
+pub(crate) fn classify_opencode_error(err: AgentError, surface: Option<&str>) -> AgentError {
+    match err {
+        AgentError::RequestFailed(ref raw) => {
+            if let Some((status, code, message)) = humanize_opencode_http_error(raw, surface) {
+                AgentError::Classified {
+                    status,
+                    code,
+                    message,
+                }
+            } else {
+                err
+            }
+        }
+        other => other,
+    }
 }
 
 /// `Model.Ref` as v2 spells it: `{providerID, id, variant?}`, with `variant`
@@ -2573,5 +2906,33 @@ mod tests {
             .expect("wait");
         assert!(!status.success(), "sleep should have been terminated");
         server.abort();
+    }
+
+    #[test]
+    fn humanize_opencode_http_error_replaces_raw_schema_and_worktree_json_with_clean_codes() {
+        let missing_project = r#"HTTP 400 Bad Request: {"_tag":"InvalidRequestError","message":"Missing key\n  at [\"projectID\"]","kind":"Query"}"#;
+        let (status, code, msg) =
+            humanize_opencode_http_error(missing_project, Some("worktree")).expect("classified");
+        assert_eq!(status, 400);
+        assert_eq!(code, "invalid_worktree_request");
+        assert!(!msg.contains('{') && !msg.contains("_tag"), "got: {msg}");
+
+        let (gen_status, gen_code, gen_msg) =
+            humanize_opencode_http_error(missing_project, None).expect("generic classified");
+        assert_eq!(gen_status, 400);
+        assert_eq!(gen_code, "invalid_request");
+        assert!(!gen_msg.contains('{'), "got: {gen_msg}");
+
+        let main_root = r#"HTTP 400 Bad Request: {"name":"WorktreeError","data":{"message":"Invalid worktree directory: /repo"}}"#;
+        let (s2, c2, m2) =
+            humanize_opencode_http_error(main_root, Some("worktree")).expect("invalid dir");
+        assert_eq!((s2, c2.as_str()), (400, "worktree_invalid_directory"));
+        assert!(!m2.contains('{'));
+
+        let exists = r#"HTTP 400 Bad Request: {"name":"WorktreeError","data":{"message":"Worktree destination already exists: /wt/feat"}}"#;
+        let (s3, c3, m3) =
+            humanize_opencode_http_error(exists, Some("worktree")).expect("already exists");
+        assert_eq!((s3, c3.as_str()), (409, "worktree_already_exists"));
+        assert!(!m3.contains('{'));
     }
 }

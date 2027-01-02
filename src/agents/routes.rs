@@ -4476,6 +4476,27 @@ pub(super) fn agent_error(err: super::ports::agent::AgentError) -> (StatusCode, 
         super::ports::agent::AgentError::OpenRequired(message) => {
             api_error(StatusCode::CONFLICT, "session_open_required", message)
         }
+        super::ports::agent::AgentError::Classified {
+            status,
+            code,
+            message,
+        } => api_error(
+            StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY),
+            code,
+            message,
+        ),
+        super::ports::agent::AgentError::RequestFailed(raw) => {
+            if let Some((status, code, message)) =
+                crate::agents::adapters::opencode::client::humanize_opencode_http_error(raw, None)
+            {
+                return api_error(
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                    &code,
+                    &message,
+                );
+            }
+            api_error(StatusCode::BAD_GATEWAY, "agent_error", &err.to_string())
+        }
         _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &err.to_string()),
     }
 }
@@ -5054,7 +5075,7 @@ async fn forget_saved_agent_permission(
 /// made, and `DELETE` refuses it.
 async fn list_agent_worktrees(
     State(state): State<AppState>,
-    Query(mut query): Query<AgentWorktreesQuery>,
+    Query(query): Query<AgentWorktreesQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let manager = resolve_worktree_manager(
@@ -5064,11 +5085,12 @@ async fn list_agent_worktrees(
         query.asid.as_deref(),
     )
     .await?;
-    query.directory = expand_directory_param(query.directory.as_deref());
-    require_directory(query.directory.as_deref())?;
+    let directory =
+        resolve_shell_directory(&manager, query.directory.as_deref(), query.asid.as_deref()).await;
+    require_directory(directory.as_deref())?;
     let items = manager
         .agent()
-        .list_worktrees(query.directory.as_deref())
+        .list_worktrees(directory.as_deref())
         .await
         .map_err(agent_error)?;
     Ok(Json(content_envelope(json!({ "items": items }))))
@@ -5078,17 +5100,19 @@ async fn create_agent_worktree(
     State(state): State<AppState>,
     Query(query): Query<AgentTargetQuery>,
     headers: HeaderMap,
-    Json(mut body): Json<CreateWorktreeBody>,
+    Json(body): Json<CreateWorktreeBody>,
 ) -> ApiResult<Json<Value>> {
+    let effective_asid = query.asid.as_deref().or(body.asid.as_deref());
     let manager = resolve_worktree_manager(
         &state,
         &headers,
         query.agent_id.as_deref().or(body.agent_id.as_deref()),
-        query.asid.as_deref().or(body.asid.as_deref()),
+        effective_asid,
     )
     .await?;
-    body.directory = expand_directory_param(body.directory.as_deref());
-    require_directory(body.directory.as_deref())?;
+    let raw_dir = query.directory.as_deref().or(body.directory.as_deref());
+    let directory = resolve_shell_directory(&manager, raw_dir, effective_asid).await;
+    require_directory(directory.as_deref())?;
     // `Worktree.CreateInput` declares additionalProperties:false, so only the
     // fields the caller actually set are sent -- an explicit null is refused.
     let mut input = json!({});
@@ -5104,7 +5128,7 @@ async fn create_agent_worktree(
     }
     let created = manager
         .agent()
-        .create_worktree(body.directory.as_deref(), &input)
+        .create_worktree(directory.as_deref(), &input)
         .await
         .map_err(agent_error)?;
     Ok(Json(content_envelope(json!({ "worktree": created }))))
@@ -5114,17 +5138,19 @@ async fn remove_agent_worktree(
     State(state): State<AppState>,
     Query(query): Query<AgentTargetQuery>,
     headers: HeaderMap,
-    Json(mut body): Json<RemoveWorktreeBody>,
+    Json(body): Json<RemoveWorktreeBody>,
 ) -> ApiResult<Json<Value>> {
+    let effective_asid = query.asid.as_deref().or(body.asid.as_deref());
     let manager = resolve_worktree_manager(
         &state,
         &headers,
         query.agent_id.as_deref().or(body.agent_id.as_deref()),
-        query.asid.as_deref().or(body.asid.as_deref()),
+        effective_asid,
     )
     .await?;
-    body.directory = expand_directory_param(body.directory.as_deref());
-    require_directory(body.directory.as_deref())?;
+    let raw_dir = query.directory.as_deref().or(body.directory.as_deref());
+    let directory = resolve_shell_directory(&manager, raw_dir, effective_asid).await;
+    require_directory(directory.as_deref())?;
     let worktree = expand_directory_param(Some(&body.worktree)).unwrap_or_default();
     let worktree = worktree.trim();
     if worktree.is_empty() {
@@ -5136,7 +5162,7 @@ async fn remove_agent_worktree(
     }
     manager
         .agent()
-        .remove_worktree(body.directory.as_deref(), worktree, Some(body.force))
+        .remove_worktree(directory.as_deref(), worktree, Some(body.force))
         .await
         .map_err(agent_error)?;
     Ok(Json(content_envelope(json!({ "deleted": true }))))
@@ -5149,14 +5175,16 @@ async fn refresh_agent_worktrees(
     body: Option<Json<RefreshWorktreesBody>>,
 ) -> ApiResult<Json<Value>> {
     let body = body.map(|Json(b)| b).unwrap_or_default();
+    let effective_asid = query.asid.as_deref().or(body.asid.as_deref());
     let manager = resolve_worktree_manager(
         &state,
         &headers,
         query.agent_id.as_deref().or(body.agent_id.as_deref()),
-        query.asid.as_deref().or(body.asid.as_deref()),
+        effective_asid,
     )
     .await?;
-    let directory = expand_directory_param(body.directory.as_deref());
+    let raw_dir = query.directory.as_deref().or(body.directory.as_deref());
+    let directory = resolve_shell_directory(&manager, raw_dir, effective_asid).await;
     require_directory(directory.as_deref())?;
     manager
         .agent()
