@@ -11732,6 +11732,7 @@ for line in sys.stdin:
         run_git(&["init", "-q"]);
         run_git(&["config", "user.email", "test@example.com"]);
         run_git(&["config", "user.name", "Test"]);
+        let started_ms = crate::tasks::domain::now_ms().saturating_sub(2_000);
         std::fs::write(dir.path().join("lib.rs"), "pub fn v1() {}\n").unwrap();
         run_git(&["add", "."]);
         run_git(&["commit", "-q", "-m", "feat: add v1"]);
@@ -11785,7 +11786,7 @@ for line in sys.stdin:
             summary: None,
             exit_code: None,
             created_by: issued.session.principal(),
-            created_ms: now.saturating_sub(5000),
+            created_ms: started_ms,
             updated_ms: now,
             seq: 1,
             parent: None,
@@ -11816,7 +11817,7 @@ for line in sys.stdin:
             summary: None,
             exit_code: None,
             created_by: issued.session.principal(),
-            created_ms: now.saturating_sub(5000),
+            created_ms: started_ms,
             updated_ms: now,
             seq: 1,
             parent: Some(lead_task.id.clone()),
