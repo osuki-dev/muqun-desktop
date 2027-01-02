@@ -2163,6 +2163,166 @@ impl agents::ports::agent::AgentPort for FakeAgent {
             }
         })
     }
+    fn supports_worktrees(&self) -> bool {
+        self.kind == "opencode"
+    }
+    fn list_worktrees<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+    ) -> agents::ports::agent::AgentFuture<'a, Vec<serde_json::Value>> {
+        let supported = self.kind == "opencode";
+        let dir = directory.map(str::to_owned);
+        self.record(&format!("list_worktrees {}", dir.as_deref().unwrap_or("-")));
+        Box::pin(async move {
+            if !supported {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "list_worktrees".into(),
+                ));
+            }
+            Ok(vec![serde_json::json!({
+                "directory": dir.unwrap_or_else(|| "/tmp/project".into()),
+            })])
+        })
+    }
+    fn create_worktree<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        input: &'a serde_json::Value,
+    ) -> agents::ports::agent::AgentFuture<'a, serde_json::Value> {
+        let supported = self.kind == "opencode";
+        let dir = directory.map(str::to_owned);
+        let name = input
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("wt-1")
+            .to_owned();
+        self.record(&format!(
+            "create_worktree {} {name}",
+            dir.as_deref().unwrap_or("-")
+        ));
+        Box::pin(async move {
+            if !supported {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "create_worktree".into(),
+                ));
+            }
+            Ok(serde_json::json!({
+                "directory": format!("{}/{name}", dir.unwrap_or_else(|| "/tmp/project".into())),
+                "strategy": "git",
+            }))
+        })
+    }
+    fn remove_worktree<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        worktree: &'a str,
+        force: Option<bool>,
+    ) -> agents::ports::agent::AgentFuture<'a, ()> {
+        let supported = self.kind == "opencode";
+        self.record(&format!(
+            "remove_worktree {} {} {:?}",
+            directory.unwrap_or("-"),
+            worktree,
+            force
+        ));
+        Box::pin(async move {
+            if !supported {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "remove_worktree".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+    fn refresh_worktrees<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+    ) -> agents::ports::agent::AgentFuture<'a, ()> {
+        let supported = self.kind == "opencode";
+        self.record(&format!("refresh_worktrees {}", directory.unwrap_or("-")));
+        Box::pin(async move {
+            if !supported {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "refresh_worktrees".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+    fn supports_background_shells(&self) -> bool {
+        self.kind == "opencode"
+    }
+    fn list_shells<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+    ) -> agents::ports::agent::AgentFuture<'a, Vec<serde_json::Value>> {
+        let supported = self.kind == "opencode";
+        let dir = directory.map(str::to_owned);
+        self.record(&format!("list_shells {}", dir.as_deref().unwrap_or("-")));
+        Box::pin(async move {
+            if !supported {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "list_shells".into(),
+                ));
+            }
+            Ok(vec![serde_json::json!({
+                "id": "sh_1",
+                "command": "sleep 80",
+                "status": "running",
+                "directory": dir,
+            })])
+        })
+    }
+    fn get_shell<'a>(
+        &'a self,
+        shell_id: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, serde_json::Value> {
+        let supported = self.kind == "opencode";
+        let id = shell_id.to_owned();
+        self.record(&format!("get_shell {id}"));
+        Box::pin(async move {
+            if !supported {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "get_shell".into(),
+                ));
+            }
+            Ok(serde_json::json!({ "id": id, "status": "running" }))
+        })
+    }
+    fn get_shell_output<'a>(
+        &'a self,
+        shell_id: &'a str,
+        cursor: Option<u64>,
+        limit: Option<usize>,
+    ) -> agents::ports::agent::AgentFuture<'a, serde_json::Value> {
+        let supported = self.kind == "opencode";
+        let id = shell_id.to_owned();
+        self.record(&format!("get_shell_output {id} {:?} {:?}", cursor, limit));
+        Box::pin(async move {
+            if !supported {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "get_shell_output".into(),
+                ));
+            }
+            Ok(serde_json::json!({ "id": id, "output": "ok\n", "next_cursor": 3 }))
+        })
+    }
+    fn kill_shell<'a>(
+        &'a self,
+        shell_id: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, serde_json::Value> {
+        let supported = self.kind == "opencode";
+        let id = shell_id.to_owned();
+        self.record(&format!("kill_shell {id}"));
+        Box::pin(async move {
+            if !supported {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "kill_shell".into(),
+                ));
+            }
+            Ok(serde_json::json!({ "id": id, "status": "stopped" }))
+        })
+    }
 }
 
 /// A live run and attempt with a session-scoped MCP credential.

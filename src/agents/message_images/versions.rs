@@ -166,11 +166,11 @@ fn acquire_with_store(
     {
         return Err("image_version_changed");
     }
+    let raw_name = crate::platform::uploads::display_name_for_path(&source.path);
     let name = crate::platform::assets::header_safe_name(
-        source
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
+        raw_name
+            .as_deref()
+            .or_else(|| source.path.file_name().and_then(|name| name.to_str()))
             .unwrap_or("original"),
     );
     let mime = crate::sniff_asset_type(&scanned.head, &name).mime;

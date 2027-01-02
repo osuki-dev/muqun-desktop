@@ -344,10 +344,12 @@ fn normalize(
     if matches!(scope, FileScope::AccountImageView) && !image {
         return failed("image_content_unavailable");
     }
+    let display_name = crate::platform::uploads::display_name_for_path(&path);
     let asset = MessageImageAsset {
         src: url.clone(),
         asset_id: id.clone(),
         url: url.clone(),
+        name: display_name,
         mime: kind.mime.into(),
         width,
         height,
@@ -496,6 +498,7 @@ async fn attach_with_originals_dir(
     if inputs.is_empty() && read_hydrations.is_empty() {
         return;
     }
+    crate::platform::uploads::warm_upload_names_from_db(&state.db).await;
     let Ok(permit) = ADMISSION.clone().acquire_owned().await else {
         return;
     };
@@ -690,6 +693,7 @@ async fn original_response(
     {
         return Err(unavailable());
     }
+    crate::platform::uploads::warm_upload_names_from_db(&state.db).await;
     let image = super::registered_file(&state, &id)
         .await
         .ok_or_else(unavailable)?;
@@ -761,8 +765,12 @@ async fn original_response(
                 } else {
                     None
                 };
-                let name =
-                    crate::platform::assets::header_safe_name(image.path.file_name()?.to_str()?);
+                let raw_name = crate::platform::uploads::display_name_for_path(&image.path);
+                let name = crate::platform::assets::header_safe_name(
+                    raw_name
+                        .as_deref()
+                        .or_else(|| image.path.file_name()?.to_str())?,
+                );
                 Some((
                     file,
                     metadata,
@@ -2268,5 +2276,54 @@ mod tests {
             desk_rs_call.output.as_ref().and_then(Value::as_str),
             Some("1: fn one() {}\n2: fn two() {}")
         );
+    }
+
+    #[tokio::test]
+    async fn uploaded_photo_and_text_attachments_preserve_original_filenames() {
+        let state = crate::test_state("admin", vec![crate::test_device("phone", "token")]);
+        let png = png(64, 48, 3);
+        let stored_photo = crate::platform::uploads::store_upload("holiday-photo.png", &png)
+            .expect("photo upload succeeds");
+        crate::platform::uploads::persist_upload_name(
+            &state.db,
+            &stored_photo.stored_name,
+            &stored_photo.name,
+        )
+        .await;
+        let stored_note =
+            crate::platform::uploads::store_upload("v2-note.txt", b"First 20 primes and squares\n")
+                .expect("text upload succeeds");
+        crate::platform::uploads::persist_upload_name(
+            &state.db,
+            &stored_note.stored_name,
+            &stored_note.name,
+        )
+        .await;
+
+        let mut items = vec![item(vec![
+            stored_photo.path.to_string_lossy().into_owned(),
+            stored_note.path.to_string_lossy().into_owned(),
+        ])];
+
+        super::super::attach_to_items(&state, "ses-upload-names", None, &mut items).await;
+        let assets = items[0]
+            .image_assets
+            .as_ref()
+            .expect("image_assets attached");
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].name.as_deref(), Some("holiday-photo.png"));
+        assert_eq!(assets[1].name.as_deref(), Some("v2-note.txt"));
+        assert!(assets[1].mime.starts_with("text/plain"));
+
+        // Version endpoint also preserves the original filename.
+        let note_id = assets[1].asset_id.clone();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer token".parse().unwrap(),
+        );
+        let resp = read(&state, &note_id, "version", headers).await;
+        let parsed: Value = serde_json::from_slice(&bytes(resp).await).unwrap();
+        assert_eq!(parsed["data"]["asset"]["name"], "v2-note.txt");
     }
 }

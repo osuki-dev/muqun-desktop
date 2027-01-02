@@ -330,6 +330,8 @@ pub struct MessageImageAsset {
     pub asset_id: String,
     /// Gateway-relative: `/api/assets/{asset_id}/content`.
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub mime: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
@@ -363,6 +365,7 @@ impl MessageImageAsset {
             },
             asset_id: String::new(),
             url: String::new(),
+            name: None,
             mime: "application/octet-stream".into(),
             width: None,
             height: None,

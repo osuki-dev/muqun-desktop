@@ -46,6 +46,128 @@ pub(crate) const MAX_UPLOAD_NAME_CHARS: usize = 120;
 /// going to do with a file, it has done long before this.
 pub(crate) const UPLOAD_RETENTION: Duration = Duration::from_secs(48 * 60 * 60);
 pub(crate) const UPLOAD_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const MAX_REMEMBERED_UPLOAD_NAMES: usize = 4096;
+
+pub(crate) const MIGRATION: crate::platform::store::sqlite::Migration =
+    crate::platform::store::sqlite::Migration {
+        namespace: "upload_names",
+        steps: &["CREATE TABLE upload_names (
+            stored_name TEXT PRIMARY KEY,
+            original_name TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL
+        );"],
+    };
+
+static UPLOAD_NAMES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static UPLOAD_NAMES_WARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn remember_upload_name(stored_name: &str, original_name: &str) {
+    let stored = stored_name.trim();
+    let original = original_name.trim();
+    if stored.is_empty() || original.is_empty() {
+        return;
+    }
+    let mut map = UPLOAD_NAMES.lock().unwrap_or_else(|p| p.into_inner());
+    if map.len() >= MAX_REMEMBERED_UPLOAD_NAMES && !map.contains_key(stored) {
+        if let Some(evict) = map.keys().next().cloned() {
+            map.remove(&evict);
+        }
+    }
+    map.insert(stored.to_owned(), original.to_owned());
+}
+
+fn forget_upload_name(stored_name: &str) {
+    UPLOAD_NAMES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(stored_name);
+}
+
+pub(crate) async fn persist_upload_name(
+    db: &crate::platform::store::sqlite::SqliteStore,
+    stored_name: &str,
+    original_name: &str,
+) {
+    let stored = stored_name.trim().to_owned();
+    let original = original_name.trim().to_owned();
+    if stored.is_empty() || original.is_empty() {
+        return;
+    }
+    remember_upload_name(&stored, &original);
+    let now = crate::tasks::domain::now_ms() as i64;
+    let _ = db
+        .call(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO upload_names(stored_name, original_name, updated_ms)
+                 VALUES(?1, ?2, ?3)",
+                rusqlite::params![stored, original, now],
+            )?;
+            conn.execute(
+                "DELETE FROM upload_names WHERE stored_name NOT IN
+                 (SELECT stored_name FROM upload_names ORDER BY updated_ms DESC LIMIT ?1)",
+                [MAX_REMEMBERED_UPLOAD_NAMES as i64],
+            )?;
+            Ok(())
+        })
+        .await;
+}
+
+pub(crate) async fn warm_upload_names_from_db(db: &crate::platform::store::sqlite::SqliteStore) {
+    if UPLOAD_NAMES_WARMED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let loaded = db
+        .call(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT stored_name, original_name FROM upload_names
+                 ORDER BY updated_ms DESC LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map([MAX_REMEMBERED_UPLOAD_NAMES as i64], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await;
+    match loaded {
+        Ok(rows) => {
+            let mut map = UPLOAD_NAMES.lock().unwrap_or_else(|p| p.into_inner());
+            for (stored, original) in rows {
+                map.entry(stored).or_insert(original);
+            }
+        }
+        Err(_) => {
+            UPLOAD_NAMES_WARMED.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Human-facing filename for `path`: returns the original sanitized client
+/// upload filename when `path` is a Gateway upload, `None` for anonymous
+/// UUID/SHA-256 generated stems, and the sanitized basename for workspace or
+/// account files.
+pub(crate) fn display_name_for_path(path: &FsPath) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    if let Some(remembered) = UPLOAD_NAMES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(file_name)
+        .cloned()
+    {
+        return Some(remembered);
+    }
+    let stem = FsPath::new(file_name).file_stem()?.to_str()?;
+    let is_uuid = uuid::Uuid::parse_str(stem).is_ok();
+    let is_sha256 = stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_uuid || is_sha256 {
+        return None;
+    }
+    Some(sanitize_upload_name(file_name))
+}
 
 /// A file type the gateway is willing to store. Binary formats get both fields
 /// from their magic bytes; UTF-8 text earns only a small extension allow-list
@@ -108,6 +230,7 @@ pub(crate) async fn upload_file(
     };
     let stored = store_upload(&client_name, &bytes)
         .map_err(|refusal| api_error(refusal.status(), refusal.code(), &refusal.message()))?;
+    persist_upload_name(&state.db, &stored.stored_name, &stored.name).await;
 
     Ok(Json(json!({
         // `path` is for the agent, which reads the file off this host.
@@ -228,10 +351,12 @@ pub fn store_upload(client_name: &str, bytes: &[u8]) -> Result<StoredUpload, Upl
         tracing::warn!("failed to write upload {}: {err:#}", path.display());
         UploadRefusal::Storage
     })?;
+    let sanitized_name = sanitize_upload_name(client_name);
+    remember_upload_name(&stored_name, &sanitized_name);
     Ok(StoredUpload {
         path,
         stored_name,
-        name: sanitize_upload_name(client_name),
+        name: sanitized_name,
         size: bytes.len(),
         mime: kind.mime,
     })
@@ -932,9 +1057,15 @@ pub(crate) fn spawn_upload_gc(db: std::sync::Arc<crate::platform::store::sqlite:
                 continue;
             };
             let sweep_dir = dir.clone();
+            let cutoff_ms = (crate::tasks::domain::now_ms() as i64)
+                .saturating_sub(UPLOAD_RETENTION.as_millis() as i64);
             if let Err(err) = db
                 .call(move |db| {
                     let pinned = crate::agents::drafts::pinned_uploads(db)?;
+                    let _ = db.execute(
+                        "DELETE FROM upload_names WHERE updated_ms < ?1",
+                        [cutoff_ms],
+                    );
                     purge_unpinned_uploads(&sweep_dir, SystemTime::now(), &pinned)
                 })
                 .await
@@ -979,8 +1110,12 @@ fn purge_unpinned_uploads(
         {
             continue;
         }
+        let dead_name = entry.file_name().to_string_lossy().into_owned();
         match std::fs::remove_file(entry.path()) {
-            Ok(()) => removed += 1,
+            Ok(()) => {
+                forget_upload_name(&dead_name);
+                removed += 1;
+            }
             Err(err) => tracing::warn!("failed to remove {}: {err}", entry.path().display()),
         }
     }

@@ -533,9 +533,15 @@ impl OpencodeClient {
             let files: Vec<Value> = attachments
                 .iter()
                 .map(|att| {
-                    let name = std::path::Path::new(att)
-                        .file_name()
-                        .and_then(|n| n.to_str())
+                    let remembered =
+                        crate::platform::uploads::display_name_for_path(std::path::Path::new(att));
+                    let name = remembered
+                        .as_deref()
+                        .or_else(|| {
+                            std::path::Path::new(att)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                        })
                         .unwrap_or("attachment");
                     let uri = if att.starts_with("file://")
                         || att.starts_with("http://")

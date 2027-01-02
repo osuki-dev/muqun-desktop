@@ -671,10 +671,12 @@ async fn complete(
             });
             failed()
         })?;
+    let clean_name = sanitize_upload_name(&name);
+    super::uploads::persist_upload_name(&state.db, &stored_name, &clean_name).await;
     let answer = json!({
         "path": published.to_string_lossy(),
         "url": upload_url(&stored_name),
-        "name": sanitize_upload_name(&name),
+        "name": clean_name,
         "size": size,
         "mime": kind.mime
     });

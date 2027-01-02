@@ -46,6 +46,7 @@ pub(crate) const ALL_MIGRATIONS: &[Migration] = &[
     crate::orchestration::settings::SESSIONS_MIGRATION,
     crate::orchestration::bots::store::MIGRATION,
     crate::mcp::hub::auth::MIGRATION,
+    crate::platform::uploads::MIGRATION,
 ];
 
 type Boxed = Box<dyn Any + Send>;
