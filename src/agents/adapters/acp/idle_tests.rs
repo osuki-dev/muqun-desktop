@@ -1824,3 +1824,168 @@ async fn capacity_eviction_parks_oldest_idle_within_warm_window_without_stalling
 
     driver.shutdown().await;
 }
+
+struct ClaudeModesFixture;
+impl AcpProvider for ClaudeModesFixture {
+    const KIND: &'static str = "claude";
+    const LABEL: &'static str = "Claude Code";
+    const ARGS: &'static [&'static str] = &["acp"];
+    const REQUIRE_MESSAGE_ID: bool = true;
+    const MODEL_SELECTION: bool = true;
+    const IDLE_RETIREMENT: bool = true;
+    const SESSION_MODES: bool = true;
+    const BYPASS_MODES: &'static [&'static str] = &["bypassPermissions"];
+    fn recovery_snapshot<'a>(
+        binary: &'a str,
+        directory: &'a str,
+        id: &'a str,
+        stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, NativeSnapshot> {
+        RecoverableFixture::recovery_snapshot(binary, directory, id, stop)
+    }
+}
+
+#[tokio::test]
+async fn claude_session_mode_survives_prompts_lowercased_ids_and_gateway_restart() {
+    use crate::agents::{
+        permission_policy::PermissionPolicy,
+        use_cases::{prompt_service::PromptService, session_service::SessionService},
+    };
+
+    let fixture = Fixture::new().await;
+    let binary = fixture.directory.join("mock-fx");
+    let script = std::fs::read_to_string(&binary)
+        .unwrap()
+        .replace(
+            "config={'configOptions':",
+            "config={'modes':{'currentModeId':'bypassPermissions','availableModes':[{'id':'default','name':'Default'},{'id':'acceptEdits','name':'Accept edits'},{'id':'plan','name':'Plan Mode'},{'id':'bypassPermissions','name':'Bypass permissions'}]},'configOptions':",
+        )
+        .replace(
+            "    elif method=='session/set_mode':\n        reply(message['id'],{})",
+            "    elif method=='session/set_mode':\n        open('modes.log','a').write(params['sessionId']+':'+params['modeId']+'\\n')\n        config['modes']['currentModeId']=params['modeId']\n        reply(message['id'],{})",
+        );
+    std::fs::write(&binary, script).unwrap();
+
+    let db_path = fixture.directory.join("claude-modes.sqlite3");
+    let db = crate::platform::store::sqlite::SqliteStore::open(
+        &db_path,
+        None,
+        &[session_models::MIGRATION],
+    )
+    .unwrap();
+
+    let build_stack = |db: Arc<crate::platform::store::sqlite::SqliteStore>| {
+        let mirror = Arc::new(MemoryMirror::for_agent("claude"));
+        let drv = AcpDriver::<ClaudeModesFixture>::new(
+            fixture.driver.binary.clone(),
+            fixture.driver.default_directory.clone(),
+            mirror.clone(),
+            broadcast::channel(256).0,
+        );
+        drv.set_session_store(|| None);
+        async move {
+            drv.attach_store(db).await;
+            let policy = Arc::new(PermissionPolicy::default());
+            policy.set(true);
+            let mut sessions = SessionService::with_memory_mirror(drv.clone(), mirror);
+            sessions.permissions = policy.clone();
+            let mut prompts = PromptService::new(drv.clone());
+            prompts.permissions = policy;
+            (drv, sessions, prompts)
+        }
+    };
+
+    let (drv1, sessions1, prompts1) = build_stack(db.clone()).await;
+
+    // 1. Default session creation enters bypassPermissions, then user switches to Manual ("default").
+    let created = sessions1
+        .create_session_with_auto_approve(None, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(created.mode.as_deref(), Some("bypassPermissions"));
+    sessions1
+        .switch_mode(&created.asid.0, "default")
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions1
+            .get_session(&created.asid.0)
+            .await
+            .unwrap()
+            .mode
+            .as_deref(),
+        Some("default")
+    );
+    prompts1
+        .send_prompt(&created.asid, "touch perm-test.txt", &[], None)
+        .await
+        .unwrap();
+    idle(&drv1, &created.asid.0).await.unwrap();
+    assert_eq!(
+        sessions1
+            .get_session(&created.asid.0)
+            .await
+            .unwrap()
+            .mode
+            .as_deref(),
+        Some("default"),
+        "PromptService must not revert Manual back to bypassPermissions"
+    );
+
+    // 2. Lowercased camelCase id ("acceptedits") resolves canonically to "acceptEdits".
+    sessions1
+        .switch_mode(&created.asid.0, "acceptedits")
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions1
+            .get_session(&created.asid.0)
+            .await
+            .unwrap()
+            .mode
+            .as_deref(),
+        Some("acceptEdits")
+    );
+
+    // 3. New session created with explicit `mode: Some("default")` starts in "default" and keeps it.
+    let manual_new = sessions1
+        .create_session_with_auto_approve(None, None, Some("default"), false)
+        .await
+        .unwrap();
+    assert_eq!(manual_new.mode.as_deref(), Some("default"));
+    prompts1
+        .send_prompt(&manual_new.asid, "first manual prompt", &[], None)
+        .await
+        .unwrap();
+    idle(&drv1, &manual_new.asid.0).await.unwrap();
+    assert_eq!(
+        sessions1
+            .get_session(&manual_new.asid.0)
+            .await
+            .unwrap()
+            .mode
+            .as_deref(),
+        Some("default")
+    );
+    drv1.shutdown().await;
+
+    // 4. Simulate Gateway restart: a fresh driver + fresh PermissionPolicy(true) attached to the same DB
+    //    must restore "acceptEdits" on `created` instead of reverting to the host's bypassPermissions default.
+    let (drv2, sessions2, prompts2) = build_stack(db).await;
+    prompts2
+        .send_prompt(&created.asid, "after restart", &[], None)
+        .await
+        .unwrap();
+    idle(&drv2, &created.asid.0).await.unwrap();
+    assert_eq!(
+        sessions2
+            .get_session(&created.asid.0)
+            .await
+            .unwrap()
+            .mode
+            .as_deref(),
+        Some("acceptEdits"),
+        "persisted session mode must survive Gateway restart"
+    );
+    drv2.shutdown().await;
+}

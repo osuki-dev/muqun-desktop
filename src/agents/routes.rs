@@ -2020,7 +2020,7 @@ async fn do_switch_mode(
     )?;
 
     manager
-        .agent()
+        .sessions()
         .switch_mode(asid, mode)
         .await
         .map_err(|e| api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()))?;
@@ -2756,18 +2756,20 @@ async fn remember_switch(
     model: Option<&ModelRef>,
     mode: Option<&str>,
 ) {
-    let directory = manager
-        .sessions()
-        .get_session(asid)
-        .await
-        .ok()
-        .and_then(|info| info.directory);
+    let info = manager.sessions().get_session(asid).await.ok();
+    let directory = info.as_ref().and_then(|info| info.directory.as_deref());
+    let canonical_mode = mode.and_then(|requested| {
+        info.as_ref()
+            .and_then(|info| info.mode.as_deref())
+            .filter(|current| *current != "subagent")
+            .or(Some(requested))
+    });
     super::session_defaults::record(
         &state.db,
         manager.agent().kind(),
-        directory.as_deref(),
+        directory,
         model,
-        mode,
+        canonical_mode,
     )
     .await;
 }

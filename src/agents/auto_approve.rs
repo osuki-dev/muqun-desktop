@@ -89,7 +89,25 @@ pub fn elevating_modes(kind: &str) -> &'static [&'static str] {
 }
 
 pub fn is_elevating(kind: &str, mode: &str) -> bool {
-    elevating_modes(kind).contains(&mode)
+    elevating_modes(kind)
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(mode))
+}
+
+/// Session mode ids that represent the agent's blanket permission bypass
+/// (`session/set_mode`) rather than a separate permission setting.
+pub fn bypass_mode_ids(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "claude" => &["bypassPermissions"],
+        "qoder" => &["yolo", "bypassPermissions"],
+        _ => &[],
+    }
+}
+
+/// Whether the agent's bypass control shares `session/set_mode` with its
+/// selectable session modes (`default`, `acceptEdits`, `plan`, `auto`, ...).
+pub fn uses_session_mode(kind: &str) -> bool {
+    !bypass_mode_ids(kind).is_empty()
 }
 
 /// State each agent's native bypass in its discovery features.
@@ -119,12 +137,30 @@ pub fn feature(kind: &str) -> Value {
                 "pi" => "next_launch",
                 _ => "immediate",
             },
-            "modeIds": match kind {
-                "claude" => &["bypassPermissions"][..],
-                "qoder" => &["yolo", "bypassPermissions"][..],
-                _ => &[][..],
-            },
+            "modeIds": bypass_mode_ids(kind),
         }),
         None => json!({ "scope": "none" }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_based_bypass_agents_and_case_insensitive_elevation_are_detected() {
+        assert!(uses_session_mode("claude"));
+        assert!(uses_session_mode("qoder"));
+        assert!(!uses_session_mode("codex"));
+        assert!(!uses_session_mode("opencode"));
+        assert!(!uses_session_mode("copilot"));
+
+        assert!(is_elevating("claude", "bypassPermissions"));
+        assert!(is_elevating("claude", "bypasspermissions"));
+        assert!(is_elevating("claude", "auto"));
+        assert!(!is_elevating("claude", "default"));
+        assert!(!is_elevating("claude", "acceptEdits"));
+        assert!(!is_elevating("claude", "acceptedits"));
+        assert!(!is_elevating("claude", "plan"));
     }
 }

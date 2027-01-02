@@ -178,11 +178,21 @@ impl SessionService {
         mode: Option<&str>,
         auto_approve: bool,
     ) -> Result<AgentSessionInfo, AgentError> {
-        let auto_approve = self.permissions.configured().unwrap_or(auto_approve);
+        let explicit_session_mode =
+            mode.is_some() && crate::agents::auto_approve::uses_session_mode(self.agent.kind());
+        let auto_approve = if explicit_session_mode {
+            false
+        } else {
+            self.permissions.configured().unwrap_or(auto_approve)
+        };
         let mut info = self
             .agent
             .create_session_with_auto_approve(directory, model, mode, auto_approve)
             .await?;
+        if explicit_session_mode {
+            self.permissions
+                .record_session_mode(self.agent.kind(), &info.asid.0);
+        }
         self.stamp(&mut info);
         self.overlay_git_info(&mut info);
         self.observe_runtime(&mut info).await;
@@ -203,11 +213,21 @@ impl SessionService {
         auto_approve: bool,
         mcp_servers: &serde_json::Value,
     ) -> Result<AgentSessionInfo, AgentError> {
-        let auto_approve = self.permissions.configured().unwrap_or(auto_approve);
+        let explicit_session_mode =
+            mode.is_some() && crate::agents::auto_approve::uses_session_mode(self.agent.kind());
+        let auto_approve = if explicit_session_mode {
+            false
+        } else {
+            self.permissions.configured().unwrap_or(auto_approve)
+        };
         let mut info = self
             .agent
             .create_scoped_session(directory, model, mode, auto_approve, mcp_servers)
             .await?;
+        if explicit_session_mode {
+            self.permissions
+                .record_session_mode(self.agent.kind(), &info.asid.0);
+        }
         self.stamp(&mut info);
         self.observe_runtime(&mut info).await;
         self.mirror.update_session(info.clone()).await;
@@ -227,11 +247,21 @@ impl SessionService {
         auto_approve: bool,
         mcp_servers: &serde_json::Value,
     ) -> Result<AgentSessionInfo, AgentError> {
-        let auto_approve = self.permissions.configured().unwrap_or(auto_approve);
+        let explicit_session_mode =
+            mode.is_some() && crate::agents::auto_approve::uses_session_mode(self.agent.kind());
+        let auto_approve = if explicit_session_mode {
+            false
+        } else {
+            self.permissions.configured().unwrap_or(auto_approve)
+        };
         let mut info = self
             .agent
             .create_delegated_session(directory, model, mode, auto_approve, mcp_servers)
             .await?;
+        if explicit_session_mode {
+            self.permissions
+                .record_session_mode(self.agent.kind(), &info.asid.0);
+        }
         self.stamp(&mut info);
         self.observe_runtime(&mut info).await;
         self.mirror.update_session(info.clone()).await;
@@ -1093,6 +1123,13 @@ impl SessionService {
         model: &ModelRef,
     ) -> Result<(), AgentError> {
         self.agent.switch_model(&asid.0, model).await
+    }
+
+    pub async fn switch_mode(&self, asid: &str, mode: &str) -> Result<(), AgentError> {
+        self.agent.switch_mode(asid, mode).await?;
+        self.permissions
+            .record_session_mode(self.agent.kind(), asid);
+        Ok(())
     }
 
     pub async fn get_catalog(&self, directory: Option<&str>) -> Result<AgentCatalog, AgentError> {

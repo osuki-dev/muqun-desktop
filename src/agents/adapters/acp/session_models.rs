@@ -10,7 +10,8 @@ use crate::platform::store::sqlite::{Migration, SqliteStore};
 
 pub(crate) const MIGRATION: Migration = Migration {
     namespace: "acp_session_models",
-    steps: &["CREATE TABLE acp_session_models (
+    steps: &[
+        "CREATE TABLE acp_session_models (
             agent_id TEXT NOT NULL,
             asid TEXT NOT NULL,
             provider_id TEXT NOT NULL,
@@ -18,7 +19,15 @@ pub(crate) const MIGRATION: Migration = Migration {
             variant TEXT,
             updated_ms INTEGER NOT NULL,
             PRIMARY KEY (agent_id, asid)
-        );"],
+        );",
+        "CREATE TABLE acp_session_modes (
+            agent_id TEXT NOT NULL,
+            asid TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            PRIMARY KEY (agent_id, asid)
+        );",
+    ],
 };
 
 /// Sessions remembered per agent; the oldest choices are dropped first.
@@ -122,5 +131,81 @@ pub(crate) async fn forget(db: &SqliteStore, agent: &'static str, asid: &str) {
         .await;
     if let Err(error) = deleted {
         tracing::warn!(agent, "ACP session model not forgotten: {error:#}");
+    }
+}
+
+pub(crate) async fn save_mode(
+    db: &SqliteStore,
+    agent: &'static str,
+    asid: &str,
+    mode: &str,
+    updated_ms: u64,
+) {
+    let (asid, mode) = (asid.to_owned(), mode.to_owned());
+    let now = updated_ms as i64;
+    let written = db
+        .call(move |db| {
+            db.execute(
+                "INSERT OR REPLACE INTO acp_session_modes
+                 (agent_id, asid, mode, updated_ms)
+                 VALUES(?1, ?2, ?3, ?4)",
+                rusqlite::params![agent, asid, mode, now],
+            )?;
+            db.execute(
+                "DELETE FROM acp_session_modes WHERE agent_id = ?1 AND asid NOT IN
+                 (SELECT asid FROM acp_session_modes WHERE agent_id = ?1
+                  ORDER BY updated_ms DESC LIMIT ?2)",
+                rusqlite::params![agent, MAX_SESSIONS],
+            )?;
+            Ok(())
+        })
+        .await;
+    if let Err(error) = written {
+        tracing::warn!(agent, "ACP session mode not remembered: {error:#}");
+    }
+}
+
+pub(crate) async fn load_modes(
+    db: &SqliteStore,
+    agent: &'static str,
+) -> Vec<(String, String, u64)> {
+    db.call(move |db| {
+        let mut stmt = db.prepare(
+            "SELECT asid, mode, updated_ms FROM acp_session_modes
+             WHERE agent_id = ?1
+             ORDER BY updated_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![agent, MAX_SESSIONS], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(agent, "ACP session modes not read: {error:#}");
+        Vec::new()
+    })
+}
+
+pub(crate) async fn forget_mode(db: &SqliteStore, agent: &'static str, asid: &str) {
+    let asid = asid.to_owned();
+    let deleted = db
+        .call(move |db| {
+            db.execute(
+                "DELETE FROM acp_session_modes WHERE agent_id = ?1 AND asid = ?2",
+                rusqlite::params![agent, asid],
+            )?;
+            Ok(())
+        })
+        .await;
+    if let Err(error) = deleted {
+        tracing::warn!(agent, "ACP session mode not forgotten: {error:#}");
     }
 }
