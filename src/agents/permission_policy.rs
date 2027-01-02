@@ -1,22 +1,105 @@
 //! Gateway-owned permission preference, shared by session creation and delivery.
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Mutex;
 
 use super::ports::agent::{AgentError, AgentPort};
 
-/// Zero is reserved for standalone services without a Gateway configuration.
+const MAX_SESSION_MODE_OVERRIDES: usize = 4096;
+
+/// Zero in `state` is reserved for standalone services without a Gateway configuration.
 #[derive(Default)]
-pub(crate) struct PermissionPolicy(AtomicU8);
+pub(crate) struct PermissionPolicy {
+    state: AtomicU8,
+    generation: AtomicU64,
+    changed_at_ms: AtomicU64,
+    session_mode_overrides: Mutex<HashMap<String, u64>>,
+}
 
 impl PermissionPolicy {
     pub(crate) fn set(&self, enabled: bool) {
-        self.0.store(if enabled { 2 } else { 1 }, Ordering::Release);
+        let next = if enabled { 2 } else { 1 };
+        let prev = self.state.swap(next, Ordering::AcqRel);
+        if prev == 0 {
+            self.generation
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+                .ok();
+            return;
+        }
+        if prev != next {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            let now = (crate::now_unix_ms().max(1)) as u64;
+            let mut current = self.changed_at_ms.load(Ordering::Acquire);
+            loop {
+                let target = now.max(current.saturating_add(1));
+                match self.changed_at_ms.compare_exchange_weak(
+                    current,
+                    target,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+            self.session_mode_overrides
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
     }
 
     pub(crate) fn configured(&self) -> Option<bool> {
-        match self.0.load(Ordering::Acquire) {
+        match self.state.load(Ordering::Acquire) {
             0 => None,
             value => Some(value == 2),
         }
+    }
+
+    /// Record an explicit per-session mode choice (from session creation with
+    /// `mode` or `POST /api/agent-sessions/{asid}/mode`) on an adapter whose
+    /// bypass control shares `session/set_mode` (`claude`, `qoder`), so prompt
+    /// delivery preserves the user's chosen mode until the owner flips the
+    /// agent's global `auto_approve` preference.
+    pub(crate) fn record_session_mode(&self, kind: &str, asid: &str) {
+        if !super::auto_approve::uses_session_mode(kind) || asid.is_empty() {
+            return;
+        }
+        let gen = self.generation.load(Ordering::Acquire);
+        let mut overrides = self
+            .session_mode_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if overrides.len() >= MAX_SESSION_MODE_OVERRIDES && !overrides.contains_key(asid) {
+            if let Some(evict) = overrides.keys().next().cloned() {
+                overrides.remove(&evict);
+            }
+        }
+        overrides.insert(asid.to_owned(), gen);
+    }
+
+    fn has_session_mode_override(&self, agent: &dyn AgentPort, asid: &str) -> bool {
+        if !super::auto_approve::uses_session_mode(agent.kind()) {
+            return false;
+        }
+        let current_gen = self.generation.load(Ordering::Acquire);
+        {
+            let overrides = self
+                .session_mode_overrides
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if overrides.get(asid).copied() == Some(current_gen) {
+                return true;
+            }
+        }
+        let changed_at = self.changed_at_ms.load(Ordering::Acquire);
+        if let Some(chosen_at) = agent.session_mode_chosen_at(asid) {
+            if chosen_at > changed_at {
+                self.record_session_mode(agent.kind(), asid);
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) async fn apply(&self, agent: &dyn AgentPort, asid: &str) -> Result<(), AgentError> {
@@ -27,6 +110,9 @@ impl PermissionPolicy {
             return Ok(());
         };
         if bypass.scope == super::auto_approve::BypassScope::Launch {
+            return Ok(());
+        }
+        if self.has_session_mode_override(agent, asid) {
             return Ok(());
         }
         match agent.auto_approve(asid).await {
@@ -160,5 +246,102 @@ mod tests {
             .iter()
             .any(|call| call.starts_with("set_auto_approve:")));
         assert_eq!(agent.prompts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn explicit_claude_session_mode_survives_prompts_until_global_policy_flips() {
+        let agent = Arc::new(FakeAgent::new("claude"));
+        *agent.auto_approve_state.lock().unwrap() = Some(true);
+        let policy = Arc::new(PermissionPolicy::default());
+        policy.set(true);
+
+        let mut sessions = SessionService::new(
+            agent.clone(),
+            Arc::new(crate::agents::adapters::memory_mirror::MemoryMirror::for_agent("claude")),
+        );
+        sessions.permissions = policy.clone();
+        let mut prompts = PromptService::new(agent.clone());
+        prompts.permissions = policy.clone();
+
+        // Session created without an explicit mode gets the global auto-approve default.
+        let session = sessions
+            .create_session_with_auto_approve(None, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(*agent.auto_approve_state.lock().unwrap(), Some(true));
+
+        // User switches the Claude session to Manual ("default").
+        sessions
+            .switch_mode(&session.asid.0, "default")
+            .await
+            .unwrap();
+        *agent.auto_approve_state.lock().unwrap() = Some(false);
+        agent.calls.lock().unwrap().clear();
+
+        // Subsequent prompts must NOT overwrite Manual back to bypassPermissions.
+        prompts
+            .send_prompt(&session.asid, "touch perm-test.txt", &[], None)
+            .await
+            .unwrap();
+        prompts
+            .send_prompt(&session.asid, "rm perm-test.txt", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(*agent.auto_approve_state.lock().unwrap(), Some(false));
+        assert!(!agent
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("set_auto_approve:")));
+
+        // Re-saving the same `true` preference (for example unrelated config save) preserves Manual.
+        policy.set(true);
+        prompts
+            .send_prompt(&session.asid, "still manual", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(*agent.auto_approve_state.lock().unwrap(), Some(false));
+
+        // Only an actual owner toggle of the global preference overrides the session.
+        policy.set(false);
+        policy.set(true);
+        prompts
+            .send_prompt(&session.asid, "owner re-enabled global bypass", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(*agent.auto_approve_state.lock().unwrap(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn creating_claude_session_with_explicit_mode_skips_bypass_override() {
+        let agent = Arc::new(FakeAgent::new("claude"));
+        *agent.auto_approve_state.lock().unwrap() = Some(false);
+        let policy = Arc::new(PermissionPolicy::default());
+        policy.set(true);
+
+        let mut sessions = SessionService::new(
+            agent.clone(),
+            Arc::new(crate::agents::adapters::memory_mirror::MemoryMirror::for_agent("claude")),
+        );
+        sessions.permissions = policy.clone();
+        let mut prompts = PromptService::new(agent.clone());
+        prompts.permissions = policy.clone();
+
+        let session = sessions
+            .create_session_with_auto_approve(None, None, Some("default"), false)
+            .await
+            .unwrap();
+        prompts
+            .send_prompt(&session.asid, "first prompt in manual mode", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(*agent.auto_approve_state.lock().unwrap(), Some(false));
+        assert!(!agent
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("set_auto_approve:")));
     }
 }

@@ -155,6 +155,12 @@ pub(crate) const ELEVATING_MODES: [&str; 4] = [
     "https://agentclientprotocol.com/protocol/session-modes#autopilot",
 ];
 
+pub(crate) fn is_elevating_mode(mode: &str) -> bool {
+    ELEVATING_MODES
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(mode))
+}
+
 /// The catalog's defaults with the remembered choice in front: this folder's
 /// last, then this computer's last, then what the agent itself reported. A
 /// remembered model or mode the catalog no longer offers is skipped, and so
@@ -197,9 +203,20 @@ fn pick_defaults(remembered: &[Choice], catalog: &AgentCatalog) -> CatalogDefaul
     let mode = remembered
         .iter()
         .filter_map(|(_, mode)| mode.as_ref())
-        .filter(|mode| !ELEVATING_MODES.contains(&mode.as_str()))
-        .find(|mode| catalog.modes.iter().any(|offered| &offered.id == *mode))
-        .cloned()
+        .filter(|mode| !is_elevating_mode(mode))
+        .find_map(|mode| {
+            catalog
+                .modes
+                .iter()
+                .find(|offered| offered.id == *mode)
+                .or_else(|| {
+                    catalog
+                        .modes
+                        .iter()
+                        .find(|offered| offered.id.eq_ignore_ascii_case(mode))
+                })
+                .map(|offered| offered.id.clone())
+        })
         .or_else(|| catalog.defaults.mode.clone());
     CatalogDefaults { model, mode }
 }

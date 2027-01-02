@@ -568,7 +568,9 @@ pub trait AgentPort: Send + Sync {
     ) -> AgentFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
             let info = self.create_session(directory, model, mode).await?;
-            if auto_approve {
+            let preserve_explicit_mode =
+                mode.is_some() && crate::agents::auto_approve::uses_session_mode(self.kind());
+            if auto_approve && !preserve_explicit_mode {
                 let _ = self.set_auto_approve(&info.asid.0, true).await;
             }
             Ok(info)
@@ -871,6 +873,12 @@ pub trait AgentPort: Send + Sync {
     /// read from the agent; `None` where that control does not exist.
     fn auto_approve<'a>(&'a self, _session_id: &'a str) -> AgentFuture<'a, Option<bool>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Epoch timestamp (ms) when the user explicitly selected a session mode
+    /// on a mode-based bypass adapter (`claude`, `qoder`), if remembered.
+    fn session_mode_chosen_at(&self, _session_id: &str) -> Option<u64> {
+        None
     }
 
     /// Search files in workspace, optionally scoped to a directory

@@ -1091,6 +1091,10 @@ pub struct AcpDriver<P: AcpProvider> {
     /// Explicit per-session working directory overrides (`AgentPort::move_session`),
     /// backed by `acp_session_directories` in SQLite.
     directory_overrides: StdMutex<HashMap<String, String>>,
+    /// Explicit per-session mode selections (`asid -> (canonical_mode, updated_ms)`),
+    /// backed by `acp_session_modes` in SQLite so mode choices survive idle
+    /// retirement and Gateway restarts without being overwritten by global auto-approve.
+    mode_overrides: StdMutex<HashMap<String, (String, u64)>>,
     /// The shared store: launch-bypass flags, selected session models and queued prompts.
     store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
     /// Driver-wide prompt queue shared with loaded sessions and persisted in `store`.
@@ -1296,6 +1300,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             launch: StdMutex::new(None),
             launch_bypass: StdMutex::new(HashSet::new()),
             directory_overrides: StdMutex::new(HashMap::new()),
+            mode_overrides: StdMutex::new(HashMap::new()),
             store: std::sync::OnceLock::new(),
             inbox: Arc::new(StdMutex::new(Inbox::default())),
             native_ids: StdMutex::new(HashMap::new()),
@@ -1389,6 +1394,15 @@ impl<P: AcpProvider> AcpDriver<P> {
                     agent = P::KIND,
                     "ACP session directory overrides could not be loaded: {error:#}"
                 ),
+            }
+        }
+        if P::SESSION_MODES {
+            let loaded_modes = session_models::load_modes(&db, P::KIND).await;
+            if !loaded_modes.is_empty() {
+                let mut map = self.mode_overrides.lock().unwrap();
+                for (asid, mode, updated_ms) in loaded_modes {
+                    map.insert(asid, (mode, updated_ms));
+                }
             }
         }
         if P::LAUNCH_BYPASS.is_none() {
@@ -2546,20 +2560,62 @@ impl<P: AcpProvider> AcpDriver<P> {
     }
 
     /// `session/set_mode` to a mode the live session offers (its catalog's,
-    /// or `modes.availableModes` as the agent reported them). The agent
-    /// answers with a `config_option_update` or `current_mode_update`,
-    /// which moves `info.mode`.
-    async fn select_mode(&self, session: &Session, mode: &str) -> Result<(), AgentError> {
-        let offered = permission_modes(&*session.state.lock().await)
+    /// or `modes.availableModes` as the agent reported them). Exact match is
+    /// preferred, falling back to ASCII case-insensitive matching so clients
+    /// that lowercased an opaque mode id (such as `acceptEdits`) still reach
+    /// the canonical id.
+    async fn select_mode(&self, session: &Session, mode: &str) -> Result<String, AgentError> {
+        let offered = permission_modes(&*session.state.lock().await);
+        let Some(canonical) = offered
             .iter()
-            .any(|offered| offered == mode);
-        if !offered {
+            .find(|candidate| candidate.as_str() == mode)
+            .or_else(|| {
+                offered
+                    .iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(mode))
+            })
+            .cloned()
+        else {
             return Err(AgentError::InvalidRequest(format!(
                 "{} does not offer the mode {mode} in this session",
                 P::LABEL
             )));
+        };
+        self.send_set_mode(session, &canonical).await?;
+        Ok(canonical)
+    }
+
+    async fn remember_session_mode(&self, asid: &str, mode: &str) {
+        if !P::SESSION_MODES || asid.is_empty() || mode == "subagent" {
+            return;
         }
-        self.send_set_mode(session, mode).await
+        let now = (crate::now_unix_ms().max(1)) as u64;
+        let updated_ms = {
+            let mut map = self.mode_overrides.lock().unwrap();
+            let prev = map.get(asid).map(|(_, ts)| *ts).unwrap_or(0);
+            let next = now.max(prev.saturating_add(1));
+            if map.len() >= MAX_LAUNCH_BYPASS && !map.contains_key(asid) {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(key, _)| key.clone())
+                {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(asid.to_owned(), (mode.to_owned(), next));
+            next
+        };
+        if let Some(db) = self.store.get() {
+            session_models::save_mode(db, P::KIND, asid, mode, updated_ms).await;
+        }
+    }
+
+    async fn forget_session_mode(&self, asid: &str) {
+        self.mode_overrides.lock().unwrap().remove(asid);
+        if let Some(db) = self.store.get() {
+            session_models::forget_mode(db, P::KIND, asid).await;
+        }
     }
 
     async fn send_set_mode(&self, session: &Session, mode: &str) -> Result<(), AgentError> {
@@ -3726,7 +3782,33 @@ impl<P: AcpProvider> AcpDriver<P> {
                     self.select_model(&session, model).await?;
                 }
             }
+            if P::SESSION_MODES {
+                let saved_mode = self
+                    .mode_overrides
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .map(|(mode, _)| mode.clone())
+                    .or_else(|| entry.info.mode.clone().filter(|mode| mode != "subagent"));
+                if let Some(mode) = saved_mode {
+                    if session.state.lock().await.info.mode.as_deref() != Some(mode.as_str()) {
+                        let _ = self.select_mode(&session, &mode).await;
+                    }
+                }
+            }
             self.dormant.lock().unwrap().remove(id);
+        } else if P::SESSION_MODES {
+            let saved_mode = self
+                .mode_overrides
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|(mode, _)| mode.clone());
+            if let Some(mode) = saved_mode {
+                if session.state.lock().await.info.mode.as_deref() != Some(mode.as_str()) {
+                    let _ = self.select_mode(&session, &mode).await;
+                }
+            }
         }
         if P::TRANSCRIPT_USAGE {
             // Restoring the conversation must not wait for a lifetime usage
@@ -3864,9 +3946,13 @@ impl<P: AcpProvider> AcpDriver<P> {
         // applied only when this session's own list offers it; otherwise
         // the session keeps the adapter's default.
         let mode = match mode {
-            Some(mode) if crate::agents::session_defaults::ELEVATING_MODES.contains(&mode) => {
+            Some(mode) if crate::agents::session_defaults::is_elevating_mode(mode) => {
                 let state = session.state.lock().await;
-                let offered = state.catalog.modes.iter().any(|m| m.id == mode);
+                let offered = state
+                    .catalog
+                    .modes
+                    .iter()
+                    .any(|m| m.id == mode || m.id.eq_ignore_ascii_case(mode));
                 if !offered {
                     tracing::info!(
                         mode,
@@ -3877,17 +3963,25 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             other => other,
         };
+        let asid = session.state.lock().await.info.asid.0.clone();
         if let Some(mode) = mode {
-            if let Err(error) = self.select_mode(&session, mode).await {
-                let id = session.state.lock().await.info.asid.0.clone();
-                return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but mode selection failed: {error}; do not retry creation")));
+            match self.select_mode(&session, mode).await {
+                Ok(canonical) => {
+                    self.remember_session_mode(&asid, &canonical).await;
+                }
+                Err(error) => {
+                    return Err(AgentError::RequestFailed(format!(
+                        "ACP session {asid} was created, but mode selection failed: {error}; do not retry creation"
+                    )));
+                }
             }
         }
-        let info = session.state.lock().await.info.clone();
         drop(_mutation);
-        if auto_approve && !launch_bypass {
-            let _ = self.set_auto_approve(&info.asid.0, true).await;
+        let preserve_explicit_mode = mode.is_some() && !P::BYPASS_MODES.is_empty();
+        if auto_approve && !launch_bypass && !preserve_explicit_mode {
+            let _ = self.set_auto_approve(&asid, true).await;
         }
+        let info = session.state.lock().await.info.clone();
         Ok(info)
     }
 
@@ -7772,19 +7866,25 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             self.instructions.lock().unwrap().remove(id);
             self.launch_bypass.lock().unwrap().remove(id);
             self.directory_overrides.lock().unwrap().remove(id);
+            self.mode_overrides.lock().unwrap().remove(id);
             let mapped_native = self.native_ids.lock().unwrap().remove(id);
             self.save_launch_bypass(id, false).await;
             self.save_session_directory(id, None).await;
             let _ = self.queue().clear(id);
             if let Some(db) = self.store.get() {
                 session_models::forget(db, P::KIND, id).await;
+                session_models::forget_mode(db, P::KIND, id).await;
                 crate::agents::adapters::inbox::save_serialized_inbox(db, P::KIND, id, None).await;
             }
             if let Some(native) = mapped_native.filter(|n| n != id) {
                 self.launch_bypass.lock().unwrap().remove(&native);
                 self.directory_overrides.lock().unwrap().remove(&native);
+                self.mode_overrides.lock().unwrap().remove(&native);
                 self.save_launch_bypass(&native, false).await;
                 self.save_session_directory(&native, None).await;
+                if let Some(db) = self.store.get() {
+                    session_models::forget_mode(db, P::KIND, &native).await;
+                }
             }
             if let Some(metadata) = self.session_metadata.lock().await.as_mut() {
                 metadata.sessions.remove(id);
@@ -8020,7 +8120,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 return Err(AgentError::Unsupported("mode selection".into()));
             }
             let session = self.ensure_loaded(id).await?;
-            self.select_mode(&session, mode).await
+            let canonical = self.select_mode(&session, mode).await?;
+            self.remember_session_mode(id, &canonical).await;
+            Ok(())
         })
     }
     fn set_auto_approve<'a>(&'a self, id: &'a str, enabled: bool) -> AgentFuture<'a, ()> {
@@ -8066,10 +8168,13 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             )
             .map_err(|refusal| AgentError::Unsupported(format!("{} {refusal}", P::LABEL)))?;
             let Some(target) = target else {
+                self.forget_session_mode(id).await;
                 return Ok(());
             };
             session.state.lock().await.restore_mode = if enabled { current } else { None };
-            self.select_mode(&session, &target).await
+            self.select_mode(&session, &target).await?;
+            self.forget_session_mode(id).await;
+            Ok(())
         })
     }
     fn auto_approve<'a>(&'a self, id: &'a str) -> AgentFuture<'a, Option<bool>> {
@@ -8104,6 +8209,16 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                     .is_some_and(|mode| P::BYPASS_MODES.contains(&mode)),
             ))
         })
+    }
+    fn session_mode_chosen_at(&self, id: &str) -> Option<u64> {
+        if P::BYPASS_MODES.is_empty() {
+            return None;
+        }
+        self.mode_overrides
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|(_, updated_ms)| *updated_ms)
     }
     fn find_files<'a>(
         &'a self,
